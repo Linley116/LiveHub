@@ -9,7 +9,7 @@ import * as accounts from './accounts.js';
 import { proxyHandler, proxyURL } from './proxy.js';
 import { addRoom, getRoom, listRooms, removeRoom, reorderRooms, roomKey, updateRoom, updateRooms } from './store.js';
 import { listPrefs, patchPrefs } from './prefs.js';
-import { DANMAKU_MAX_LENGTH, findEcho, getDanmakuStatus, ingestDanmaku, sendDanmaku, subscribe } from './danmaku/index.js';
+import { BACKLOG_MAX, DANMAKU_MAX_LENGTH, findEcho, getDanmakuStatus, ingestDanmaku, sendDanmaku, subscribe } from './danmaku/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '..');
@@ -195,12 +195,32 @@ app.get('/api/danmaku/stream', (req, res) => {
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no',
   });
-  res.write(': connected\n\n');
+  let blocked = !res.write(': connected\n\n');
+  let status = null;
+  const pending = [];
 
+  // write(false) 已接收当前消息。等待 drain 时只保留最新状态和最近一屏弹幕。
   const send = (kind, payload) => {
-    if (res.writableEnded) return;
-    res.write(`event: ${kind}\ndata: ${JSON.stringify(payload)}\n\n`);
+    if (res.writableEnded || res.destroyed) return;
+    if (blocked) {
+      if (kind === 'status') status = payload;
+      else {
+        pending.push(payload);
+        if (pending.length > BACKLOG_MAX) pending.shift();
+      }
+      return;
+    }
+    blocked = !res.write(`event: ${kind}\ndata: ${JSON.stringify(payload)}\n\n`);
   };
+  const flush = () => {
+    blocked = false;
+    if (status) {
+      send('status', status);
+      status = null;
+    }
+    while (!blocked && pending.length) send('message', pending.shift());
+  };
+  res.on('drain', flush);
 
   let unsubscribe = () => {};
   try {
@@ -212,10 +232,11 @@ app.get('/api/danmaku/stream', (req, res) => {
   }
 
   const ping = setInterval(() => {
-    if (!res.writableEnded) res.write(': ping\n\n');
+    if (!blocked && !res.writableEnded && !res.destroyed) blocked = !res.write(': ping\n\n');
   }, 20_000);
 
-  req.on('close', () => {
+  res.once('close', () => {
+    res.off('drain', flush);
     clearInterval(ping);
     unsubscribe();
   });

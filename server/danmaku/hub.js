@@ -24,7 +24,7 @@ const canSend = (platform) => Boolean(sendModeOf(platform));
 const RETRY_BASE_MS = 1500;
 const RETRY_MAX_MS = 30_000;
 const IDLE_CLOSE_MS = 60_000;
-const BACKLOG_MAX = 60;
+export const BACKLOG_MAX = 60;
 
 const sessions = new Map();
 
@@ -89,7 +89,7 @@ async function start(session) {
   const connector = CONNECTORS[session.platform];
   emitStatus(session, 'connecting', `正在连接${connector.meta.name}弹幕…`);
   try {
-    session.handle = await connector.connect({
+    const handle = await connector.connect({
       roomId: session.roomId,
       onMessage: (msg) => emitMessage(session, msg),
       onStatus: (state, message) => emitStatus(session, state, message),
@@ -102,8 +102,15 @@ async function start(session) {
         scheduleRetry(session, err?.message);
       },
     });
-    if (!session.closed) session.retry = 0;
+    // 建连可能跨过空闲回收时刻，此时 teardown 还没有拿到可关闭的句柄。
+    if (session.closed) {
+      handle?.close?.();
+      return;
+    }
+    session.handle = handle;
+    session.retry = 0;
   } catch (err) {
+    if (session.closed) return;
     console.error(`[danmaku] ${session.platform}:${session.roomId} 连接失败:`, err.message);
     if (err.fatal) {
       emitStatus(session, 'error', err.message);
