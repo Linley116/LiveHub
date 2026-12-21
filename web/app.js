@@ -1625,6 +1625,11 @@ async function loadWatchRoom(room, options = {}) {
     player.quality = data.quality || player.qualities[0]?.id || '';
     player.qualityMode = data.qualityMode || 'remote';
     player.streams = Array.isArray(data.streams) ? data.streams : [];
+    if (room.platform === 'bilibili') {
+      const savedLine = readRoomPrefs(room.key)?.line;
+      const selected = player.streams.findIndex(s => !s.unavailable && s.lineIndex === savedLine);
+      player.line = selected < 0 ? 0 : selected;
+    }
     // 抖音这类在前端过滤档位的平台，清晰度参数不会发给服务端，
     // 上次选过什么只能这里补回去
     const rememberedQuality = options.quality ?? readRoomPrefs(room.key)?.quality;
