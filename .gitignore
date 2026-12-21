@@ -5,6 +5,10 @@ data/
 *.log
 dist/
 .workbuddy/
+.env
+.env.*
+!.env.example
+.npmrc
 
 # 本地产品文档，不公开
 PRD.md
