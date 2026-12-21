@@ -1549,6 +1549,7 @@ function renderQualityControls() {
   }
 
   const lines = currentQualityStreams();
+  if (lines.length > 1) btn.disabled = false;
   if (!Number.isInteger(player.line) || player.line < 0 || player.line >= lines.length) player.line = 0;
   $('#lineTitle').hidden = lines.length < 2;
   lineList.innerHTML = lines
@@ -1614,6 +1615,11 @@ async function loadWatchRoom(room, options = {}) {
     player.quality = data.quality || player.qualities[0]?.id || '';
     player.qualityMode = data.qualityMode || 'remote';
     player.streams = Array.isArray(data.streams) ? data.streams : [];
+    if (room.platform === 'bilibili') {
+      const savedLine = readRoomPrefs(room.key)?.line;
+      const selected = player.streams.findIndex(s => !s.unavailable && s.lineIndex === savedLine);
+      player.line = selected < 0 ? 0 : selected;
+    }
     // 抖音这类在前端过滤档位的平台，清晰度参数不会发给服务端，
     // 上次选过什么只能这里补回去
     const rememberedQuality = options.quality ?? readRoomPrefs(room.key)?.quality;
@@ -2709,9 +2715,10 @@ async function init() {
     if (!button) return;
     closePlayerPopovers();
     player.line = Number(button.dataset.line);
-    patchRoomPrefs(currentRoomKey(), { line: player.line });
+    const stream = currentQualityStreams()[player.line];
+    patchRoomPrefs(currentRoomKey(), { line: stream?.lineIndex ?? player.line });
     renderQualityControls();
-    playStream(currentQualityStreams()[player.line]);
+    playStream(stream);
   });
   $('#togglePip').addEventListener('click', togglePictureInPicture);
   // 弹幕设置面板

@@ -146,7 +146,9 @@ async function resolveStreams(result, realId, opts, headers) {
     .sort((a, b) => b - a)
     .map((qn) => ({ id: String(qn), name: qnDesc.get(qn) || `${qn}P`, qn }));
 
-  result.streams = await verifyNodes(rankStreams(streams));
+  // 手动选择保存探测前的索引，避免下一次节点响应顺序变化时选错线路。
+  const ranked = rankStreams(streams).map((stream, lineIndex) => ({ ...stream, lineIndex }));
+  result.streams = await verifyNodes(ranked);
   result.qualities = qualities;
   result.quality = String(currentQn);
   // 请求了更高的档位却被降级，说明该档位需要登录（B 站直播原画/蓝光账号门槛）
@@ -177,44 +179,67 @@ function rankStreams(list) {
   return out.slice(0, 12);
 }
 
-// 并行探测，按原有画质和线路优先级选出第一条可用线路。
-// 首选线路成功后立即取消其余探测，不等慢备用节点的 2.5 秒超时。
+async function probeNode(stream, signal) {
+  const res = await fetch(stream.url, {
+    headers: {
+      'User-Agent': UAS.web,
+      Referer: REFERER,
+      Origin: 'https://live.bilibili.com',
+      Accept: '*/*',
+    },
+    redirect: 'follow',
+    signal,
+  });
+  if (!res.ok || !res.body) {
+    res.body?.cancel().catch(() => {});
+    throw Error('节点不可用');
+  }
+  const reader = res.body.getReader();
+  try {
+    const first = await reader.read();
+    if (first.done || !first.value?.length) throw Error('节点无数据');
+    return stream;
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+}
+
+// 各档同时探测。同一档内首块先到的节点胜出，低档不能抢占正常的高档。
 async function verifyNodes(streams) {
   const flv = streams.filter(s => s.type === 'flv').slice(0, 6);
   if (flv.length < 2) return streams;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 2500);
-  const probes = flv.map(async (stream) => {
-    try {
-      const res = await fetch(stream.url, {
-        headers: {
-          'User-Agent': UAS.web,
-          Referer: REFERER,
-          Origin: 'https://live.bilibili.com',
-          Accept: '*/*',
-        },
-        redirect: 'follow',
-        signal: controller.signal,
-      });
-      if (!res.ok || !res.body) return false;
-      const reader = res.body.getReader();
-      const first = await reader.read();
-      reader.cancel().catch(() => {});
-      return !first.done && !!first.value?.length;
-    } catch {
-      return false;
-    }
-  });
+  const groups = new Map();
+  for (const s of flv) {
+    const key = `${s.qn}|${s.codec}|${s.format}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(s);
+  }
   const dead = new Set();
+  const probes = [...groups.values()].map(group => {
+    const attempts = group.map(s => probeNode(s, controller.signal).catch(err => {
+      if (!controller.signal.aborted) dead.add(s);
+      throw err;
+    }));
+    return { group, first: Promise.any(attempts).catch(() => null) };
+  });
+  const ranked = [...streams];
   try {
-    for (const [i, probe] of probes.entries()) {
-      if (await probe) break;
-      dead.add(flv[i]);
+    for (const { group, first } of probes) {
+      const winner = await first;
+      if (!winner) {
+        for (const s of group) dead.add(s);
+        continue;
+      }
+      ranked.splice(ranked.indexOf(winner), 1);
+      ranked.splice(streams.indexOf(group[0]), 0, winner);
+      break;
     }
   } finally {
     clearTimeout(timer);
     controller.abort();
   }
-  if (!dead.size) return streams;
-  return [...streams.filter(s => !dead.has(s)), ...dead];
+  const failed = ranked.filter(s => dead.has(s)).map(s => ({ ...s, unavailable: true }));
+  return [...ranked.filter(s => !dead.has(s)), ...failed];
 }
