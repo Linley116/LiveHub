@@ -13,23 +13,39 @@ const FILE = path.join(DATA_DIR, 'prefs.json');
 
 const LIMIT = 300; // 只留最近进过的房间，关注再多也不会无限膨胀
 
-let cache = null;
+let cache;
+let writeQueue = Promise.resolve();
 
-async function read() {
-  if (cache) return cache;
+async function load() {
   try {
     const data = JSON.parse(await fs.readFile(FILE, 'utf8'));
-    cache = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
-  } catch {
-    cache = {};
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw Error('偏好文件格式错误');
+    return data;
+  } catch (err) {
+    if (err.code === 'ENOENT') return {};
+    throw err;
   }
-  return cache;
+}
+
+function read() {
+  // 首次读共享同一个请求。读取失败时保留原文件，允许下次重新加载。
+  return cache ??= load().catch(err => {
+    cache = undefined;
+    throw err;
+  });
 }
 
 async function write(all) {
-  cache = all;
   await fs.mkdir(DATA_DIR, { recursive: true });
-  await fs.writeFile(FILE, JSON.stringify(all, null, 2), 'utf8');
+  const tmp = `${FILE}.${process.pid}.tmp`;
+  try {
+    await fs.writeFile(tmp, JSON.stringify(all, null, 2), 'utf8');
+    await fs.rename(tmp, FILE);
+    cache = all;
+  } catch (err) {
+    await fs.unlink(tmp).catch(() => {});
+    throw err;
+  }
 }
 
 export async function listPrefs() {
@@ -69,14 +85,21 @@ function sanitize(patch) {
 
 export async function patchPrefs(key, patch) {
   if (!key || typeof key !== 'string') return null;
-  const all = await read();
   const clean = sanitize(patch);
-  const prev = all[key] || {};
+  // 将读、合并、写盘作为一个整体排队。单次失败返回给调用方，不阻塞后续请求。
+  const task = writeQueue.then(() => savePatch(key, clean));
+  writeQueue = task.catch(() => {});
+  return task;
+}
+
+async function savePatch(key, clean) {
+  const current = await read();
+  const prev = Object.hasOwn(current, key) ? current[key] : {};
   const merged = { ...prev, ...clean };
   // 弹幕四项是一次调一项的，要合并而不是整块替换
   if (clean.danmaku) merged.danmaku = { ...(prev.danmaku || {}), ...clean.danmaku };
   merged.updatedAt = Date.now();
-  all[key] = merged;
+  const all = { ...current, [key]: merged };
 
   const keys = Object.keys(all);
   if (keys.length > LIMIT) {
