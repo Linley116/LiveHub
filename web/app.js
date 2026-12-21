@@ -1549,6 +1549,7 @@ function renderQualityControls() {
   }
 
   const lines = currentQualityStreams();
+  if (lines.length > 1) btn.disabled = false;
   if (!Number.isInteger(player.line) || player.line < 0 || player.line >= lines.length) player.line = 0;
   $('#lineTitle').hidden = lines.length < 2;
   lineList.innerHTML = lines
@@ -1565,6 +1566,16 @@ function showQualityHint(text) {
   node.hidden = !text;
 }
 
+async function loadDouyuLines(url, signal) {
+  try {
+    const data = await api(url + '&lines=extra', { signal });
+    return data.streams || [];
+  } catch {
+    // 备用加载失败时仍保留已经拿到的主线路。
+    return [];
+  }
+}
+
 async function loadWatchRoom(room, options = {}) {
   player.resolveController?.abort();
   const controller = new AbortController();
@@ -1579,8 +1590,8 @@ async function loadWatchRoom(room, options = {}) {
   showPlayerMessage('正在获取直播流…');
 
   try {
-    const url = resolveUrl(room, preferred) + (options.fresh ? '&fresh=1' : '');
-    const data = await api(url, { signal: controller.signal });
+    const url = resolveUrl(room, preferred);
+    const data = await api(url + (options.fresh ? '&fresh=1' : ''), { signal: controller.signal });
     if (requestId !== player.requestId) return;
     Object.assign(room, {
       title: data.title || room.title,
@@ -1625,12 +1636,29 @@ async function loadWatchRoom(room, options = {}) {
       player.quality = rememberedQuality;
     }
 
+    // 主线路直接播放。只有明确记住了备用线路时，才在起播前等候它。
+    const savedLine = room.platform === 'douyu' ? readRoomPrefs(room.key)?.line : 0;
+    let hint = data.qualityNote || '';
+    if (savedLine > 0) {
+      const extra = data.hasAlternates ? await loadDouyuLines(url, controller.signal) : [];
+      if (requestId !== player.requestId) return;
+      player.streams.push(...extra);
+      const selected = player.streams.findIndex(s => s.lineIndex === savedLine);
+      player.line = selected < 0 ? 0 : selected;
+      if (selected < 0) hint = [hint, '上次选择的线路不可用，已改用主线路'].filter(Boolean).join(' · ');
+    }
     renderQualityControls();
-    showQualityHint(data.qualityNote || '');
+    showQualityHint(hint);
     render();
 
     if (!player.streams.length) throw new Error('平台没有返回可用播放线路');
     playStream(currentQualityStreams()[player.line]);
+    if (data.hasAlternates && !savedLine) {
+      const extra = await loadDouyuLines(url, controller.signal);
+      if (requestId !== player.requestId || !extra.length) return;
+      player.streams.push(...extra);
+      renderQualityControls();
+    }
   } catch (error) {
     if (requestId !== player.requestId) return;
     const message = (error.message || '直播流连接失败').slice(0, 80);
@@ -2709,9 +2737,10 @@ async function init() {
     if (!button) return;
     closePlayerPopovers();
     player.line = Number(button.dataset.line);
-    patchRoomPrefs(currentRoomKey(), { line: player.line });
+    const stream = currentQualityStreams()[player.line];
+    patchRoomPrefs(currentRoomKey(), { line: stream?.lineIndex ?? player.line });
     renderQualityControls();
-    playStream(currentQualityStreams()[player.line]);
+    playStream(stream);
   });
   $('#togglePip').addEventListener('click', togglePictureInPicture);
   // 弹幕设置面板
