@@ -202,6 +202,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  */
 const FLV_JITTER_MS = Number(process.env.LIVEHUB_FLV_JITTER_MS ?? 800);
 const FLV_MAX_QUEUE = 24 * 1024 * 1024;
+const FLV_MAX_FAILURES = 6;
 /** 换线比预判的断流点提前多久 */
 const FLV_ROTATE_LOOKAHEAD_MS = Number(process.env.LIVEHUB_FLV_LOOKAHEAD_MS ?? 15000);
 /** 上游静默判定：连接活着但一个 tag 都不来多久算挂死。
@@ -484,7 +485,8 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
       }
       conn.alive = false;
       conns.delete(conn);
-      const life = Number(((Date.now() - conn.startedAt) / 1000).toFixed(1));
+      conn.endedAt ??= Date.now();
+      const life = Number(((conn.endedAt - conn.startedAt) / 1000).toFixed(1));
       log('conn_end', { connId: conn.id, why, life, bytes: conn.bytes, tags: conn.tags, wasActive: conn === active });
       if (why !== 'killed') {
         console.error(
@@ -497,6 +499,7 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
     // 主动换线用：先取消 socket，任务随即退出，不会再被当成「断流」重连
     conn.kill = () => {
       conn.alive = false;
+      conn.endedAt ??= Date.now();
       try { conn.abort?.(); } catch {}
       try { reader.cancel().catch(() => {}); } catch {}
     };
@@ -626,12 +629,12 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
       }
 
       if (!active.alive) {
-        const life = Date.now() - active.startedAt;
+        const life = active.endedAt - active.startedAt;
 
         // 秒断的连接（签名失效 / CDN 并发限制 / 房间刚下播）连续出现就别无限重连
         if (life < 3000) {
           fails += 1;
-          if (fails >= 6) break;      // 收尾，让客户端自己走重连逻辑
+          if (fails >= FLV_MAX_FAILURES) break;
           await sleep(300 * fails);
         } else {
           fails = 0;
@@ -642,24 +645,26 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
           }
         }
 
-        // 老地址的签名多半已经作废，优先用后台预取的新签名，实在没有才现解析（限时 3s）
-        const target = takeSpare() || (await refreshUrl()) || currentUrl;
-        const conn = await openFresh(target);
-        if (conn) {
-          active = conn;
-          lastTagAt = Date.now();   // 给新连接一个完整的静默观察窗口
-          prefetch();
-          log('reconnect_ok', { prevLife: life, refreshed: !!refresh, fails });
-          console.error(
-            `[flv] ${platform} 重连成功（上一段 ${(life / 1000).toFixed(0)}s` +
-            `${refresh ? '，已重新签名' : ''}）`,
-          );
-          continue;
+        // 每条断开的连接只统计一次，不能用旧连接的寿命反复清零或增加失败次数。
+        let conn;
+        while (!closed) {
+          const target = takeSpare() || (await refreshUrl()) || currentUrl;
+          conn = await openFresh(target);
+          if (conn || closed) break;
+          fails += 1;
+          log('reconnect_fail', { prevLife: life, fails });
+          if (fails >= FLV_MAX_FAILURES) break;
+          await sleep(Math.min(300 * fails, 1200));
         }
-        fails += 1;
-        log('reconnect_fail', { prevLife: life, fails });
-        if (fails >= 6) break;
-        await sleep(Math.min(300 * fails, 1200));
+        if (!conn || closed) break;
+        active = conn;
+        lastTagAt = Date.now();   // 给新连接一个完整的静默观察窗口
+        prefetch();
+        log('reconnect_ok', { prevLife: life, refreshed: !!refresh, fails });
+        console.error(
+          `[flv] ${platform} 重连成功（上一段 ${(life / 1000).toFixed(0)}s` +
+          `${refresh ? '，已重新签名' : ''}）`,
+        );
         continue;
       }
 
