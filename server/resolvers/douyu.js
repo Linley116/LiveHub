@@ -72,6 +72,7 @@ async function getStream(rid, opts = {}) {
   const res = await getJSON(`https://www.douyu.com/lapi/live/getH5PlayV1/${rid}`, {
     jar,
     method: 'POST',
+    timeout: opts.timeout,
     headers: {
       ...HEADERS,
       Referer: `https://www.douyu.com/${rid}`,
@@ -127,27 +128,20 @@ export async function resolve(roomId, opts = {}) {
     .map((r) => ({ id: String(r.rate), name: r.name, rate: Number(r.rate) }))
     .sort((a, b) => a.rate - b.rate);
 
-  const base = `${data.rtmp_url}/${data.rtmp_live}`.replace(/^http:\/\//, 'https://');
+  const base = streamUrl(data);
   result.streams.push({
     name: `${data.rtmp_cdn || '默认'} · FLV`,
     type: 'flv',
     url: base,
     rate: data.rate,
+    lineIndex: 0,
   });
 
-  // 换其他 CDN 线路，主线路异常时可切；URL 相同的线路去重
-  const seen = new Set([base]);
-  for (const c of (data.cdnsWithName || []).slice(1, 4)) {
-    try {
-      const alt = await getStream(result.roomId, { ...opts, cdn: c.cdn });
-      if (!alt.rtmp_live) continue;
-      const url = `${alt.rtmp_url}/${alt.rtmp_live}`.replace(/^http:\/\//, 'https://');
-      if (seen.has(url)) continue;
-      seen.add(url);
-      result.streams.push({ name: `${c.name} · FLV`, type: 'flv', url, rate: alt.rate });
-    } catch {
-      /* 备用线路失败不影响主流程 */
-    }
+  // 默认起播只等主线路。同一份解析结果的后续请求共享一次备用加载。
+  const cdns = (data.cdnsWithName || []).slice(1, 4);
+  if (cdns.length) {
+    let pending;
+    result.loadAlternates = () => pending ??= loadAlternates(result.roomId, data.rate, base, cdns);
   }
 
   result.qualities = qualities;
@@ -161,4 +155,27 @@ export async function resolve(roomId, opts = {}) {
     result.qualityNote = `斗鱼只下发了「${got}」，「${want}」需要登录斗鱼账号`;
   }
   return result;
+}
+
+function streamUrl(data) {
+  return `${data.rtmp_url}/${data.rtmp_live}`.replace(/^http:\/\//, 'https://');
+}
+
+async function loadAlternates(roomId, rate, base, cdns) {
+  // 用实际下发的画质，避免主线路已经回退，备用却仍然请求不可用的档位。
+  const lines = await Promise.all(cdns.map(async (c, i) => {
+    try {
+      const alt = await getStream(roomId, { rate, cdn: c.cdn, timeout: 2500 });
+      if (!alt.rtmp_url || !alt.rtmp_live) return null;
+      return { name: `${c.name} · FLV`, type: 'flv', url: streamUrl(alt), rate: alt.rate, lineIndex: i + 1 };
+    } catch {
+      return null;
+    }
+  }));
+  const seen = new Set([base]);
+  return lines.filter(line => {
+    if (!line || seen.has(line.url)) return false;
+    seen.add(line.url);
+    return true;
+  });
 }

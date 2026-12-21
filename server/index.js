@@ -447,13 +447,19 @@ app.get('/api/resolve', async (req, res) => {
   if (!PLATFORMS[platform] || !roomId) return res.status(400).json({ error: '缺少 platform 或 room 参数' });
 
   try {
-    const data = await resolveCached(platform, roomId, {
+    const { loadAlternates, ...data } = await resolveCached(platform, roomId, {
       qn: req.query.qn,
       rate: req.query.rate,
       ratio: req.query.ratio,
       quality: req.query.quality,
     }, req.query.fresh === '1');
+    // 备用只补充线路，不能修改共享缓存中的主线路，也不重复更新房间资料。
+    if (platform === 'douyu' && req.query.lines === 'extra') {
+      const streams = loadAlternates ? await loadAlternates() : [];
+      return res.json(withProxy({ roomId: data.roomId, streams }, platform));
+    }
     const payload = withProxy(data, platform);
+    if (loadAlternates) payload.hasAlternates = true;
     // 顺手更新本地缓存里的房间标题/在线状态
     const existing = await getRoom(roomKey(platform, roomId));
     if (existing && !res.destroyed) {
@@ -488,7 +494,10 @@ async function resolveFreshUrl(platform, roomId, streamName, quality) {
   const data = await resolveRoom(platform, roomId, opts);
   const list = data.streams || [];
   if (!list.length) return null;
-  const hit = streamName ? list.find((s) => s.name === streamName) : null;
+  let hit = streamName ? list.find((s) => s.name === streamName) : null;
+  if (streamName && !hit && data.loadAlternates) {
+    hit = (await data.loadAlternates()).find(s => s.name === streamName);
+  }
   return (hit || list[0]).url;
 }
 
