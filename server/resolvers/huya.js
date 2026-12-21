@@ -211,7 +211,7 @@ export async function resolve(roomId, opts = {}) {
     qualityMode: 'remote',
     streams: [],
   };
-  if (!live || !data.stream) return result;
+  if (opts.metadataOnly || !live || !data.stream) return result;
 
   result.qualities = extractQualities(data);
   const requested = Number(opts.ratio || 0);

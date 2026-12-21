@@ -92,14 +92,10 @@ export async function request(url, opts = {}) {
     if (cookie) h.Cookie = cookie;
   }
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeout);
-  let res;
-  try {
-    res = await fetch(url, { method, headers: h, body, redirect, signal: ctrl.signal });
-  } finally {
-    clearTimeout(timer);
-  }
+  // 超时覆盖读取响应体的过程，防止只发响应头的节点拖住整个目录刷新。
+  const res = await fetch(url, {
+    method, headers: h, body, redirect, signal: AbortSignal.timeout(timeout),
+  });
   if (jar) jar.store(url, res);
   return res;
 }

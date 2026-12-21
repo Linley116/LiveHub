@@ -5,6 +5,8 @@
   "type": "module",
   "description": "跨平台直播工作台：主播库 + 应用内播放器 + 桌面端平台原页互动",
   "scripts": {
+    "test": "node --test tests/*.test.js",
+    "bench": "node scripts/bench.mjs",
     "start": "node server/index.js",
     "dev": "node --watch server/index.js",
     "desktop": "electron desktop/main.cjs",

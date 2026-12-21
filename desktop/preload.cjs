@@ -29,7 +29,7 @@ contextBridge.exposeInMainWorld('livehub', {
   /** 主题变了通知主进程换窗口底色，避免拉伸窗口时露出另一个主题的颜色 */
   setTheme: (theme) => ipcRenderer.send('livehub:theme', String(theme)),
   onAccountsChanged: (handler) => {
-    const listener = () => handler();
+    const listener = (_event, platform) => handler(platform);
     ipcRenderer.on('livehub:accounts-changed', listener);
     return () => ipcRenderer.removeListener('livehub:accounts-changed', listener);
   },

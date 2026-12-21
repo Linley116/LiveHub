@@ -7,7 +7,7 @@ import express from 'express';
 import { PLATFORMS, parseInput, resolveRoom } from './resolvers/index.js';
 import * as accounts from './accounts.js';
 import { proxyHandler, proxyURL } from './proxy.js';
-import { addRoom, getRoom, listRooms, removeRoom, reorderRooms, roomKey, updateRoom } from './store.js';
+import { addRoom, getRoom, listRooms, removeRoom, reorderRooms, roomKey, updateRoom, updateRooms } from './store.js';
 import { listPrefs, patchPrefs } from './prefs.js';
 import { DANMAKU_MAX_LENGTH, findEcho, getDanmakuStatus, ingestDanmaku, sendDanmaku, subscribe } from './danmaku/index.js';
 
@@ -23,14 +23,28 @@ app.use(express.json({ limit: '2mb' }));
 const cache = new Map();
 const CACHE_TTL = 15_000;
 
-async function resolveCached(platform, roomId, opts = {}) {
-  const key = `${platform}:${roomId}:${opts.qn || opts.rate || opts.ratio || opts.quality || ''}`;
+// 同一房间同一画质的并发请求只解析一次。登出清缓存后，旧请求不能写回。
+async function resolveCached(platform, roomId, opts = {}, fresh = false) {
+  const key = JSON.stringify([platform, roomId, opts.qn, opts.rate, opts.ratio, opts.quality]);
   const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < CACHE_TTL) return hit.data;
-  const data = await resolveRoom(platform, roomId, opts);
-  cache.set(key, { at: Date.now(), data });
-  return data;
+  if (hit?.pending) return hit.pending;
+  if (!fresh && hit && Date.now() - hit.at < CACHE_TTL) return hit.data;
+
+  const entry = { pending: resolveRoom(platform, roomId, opts) };
+  if (!hit && cache.size >= 128) cache.delete(cache.keys().next().value);
+  cache.set(key, entry);
+  try {
+    const data = await entry.pending;
+    if (cache.get(key) === entry) cache.set(key, { at: Date.now(), data });
+    return data;
+  } catch (err) {
+    if (cache.get(key) === entry) cache.delete(key);
+    throw err;
+  }
 }
+
+// Express 4 不会自动把异步路由的 rejected Promise 交给错误中间件。
+const asyncRoute = (handler) => (req, res, next) => handler(req, res).catch(next);
 
 function withProxy(data, platform) {
   return {
@@ -234,21 +248,22 @@ app.put('/api/prefs', async (req, res) => {
 const REFRESH_CONCURRENCY = 3;
 const REFRESH_MIN_INTERVAL = 45_000;
 
-app.post('/api/rooms/refresh', async (req, res) => {
-  const force = !!req.body?.force;
+async function refreshCatalog(force) {
   const rooms = await listRooms();
   const now = Date.now();
   const targets = rooms.filter(
     (room) => force || !room.lastChecked || now - room.lastChecked > REFRESH_MIN_INTERVAL,
   );
 
+  const patches = new Map();
+  const snapshots = new Map(targets.map(room => [room.key, room]));
   let cursor = 0;
   const worker = async () => {
     while (cursor < targets.length) {
       const room = targets[cursor++];
       try {
-        const data = await resolveRoom(room.platform, room.roomId);
-        await updateRoom(room.key, {
+        const data = await resolveRoom(room.platform, room.roomId, { metadataOnly: true });
+        patches.set(room.key, {
           title: data.title || room.title,
           anchor: data.anchor || room.anchor,
           avatar: data.avatar || room.avatar,
@@ -261,7 +276,7 @@ app.post('/api/rooms/refresh', async (req, res) => {
         });
       } catch (err) {
         console.error(`[refresh] ${room.key} 刷新失败:`, err.message);
-        await updateRoom(room.key, { lastChecked: Date.now(), lastError: err.message });
+        patches.set(room.key, { lastChecked: Date.now(), lastError: err.message });
       }
     }
   };
@@ -270,13 +285,30 @@ app.post('/api/rooms/refresh', async (req, res) => {
     Array.from({ length: Math.min(REFRESH_CONCURRENCY, targets.length) }, () => worker()),
   );
 
+  if (patches.size) await updateRooms(patches, snapshots);
   const updated = await listRooms();
-  res.json({
+  return {
     rooms: updated.sort((a, b) => (a.order ?? 0) - (b.order ?? 0)).map(decorateRoom),
     refreshed: targets.length,
-    failed: updated.filter((room) => room.lastError).length,
-  });
-});
+    failed: [...patches.values()].filter(patch => patch.lastError).length,
+  };
+}
+
+// 多窗口同时打开时共享刷新。强制刷新排在正在执行的增量刷新后，保持总并发上限。
+let refreshTask;
+let forcedRefresh;
+app.post('/api/rooms/refresh', asyncRoute(async (req, res) => {
+  if (req.body?.force && !forcedRefresh) {
+    forcedRefresh = Promise.resolve(refreshTask)
+      .catch(() => {})
+      .then(() => refreshCatalog(true))
+      .finally(() => { forcedRefresh = null; });
+  }
+  if (!forcedRefresh && !refreshTask) {
+    refreshTask = refreshCatalog(false).finally(() => { refreshTask = null; });
+  }
+  res.json(await (forcedRefresh || refreshTask));
+}));
 
 function decorateRoom(room) {
   return {
@@ -305,16 +337,18 @@ app.post('/api/rooms', async (req, res) => {
     let pending = room.lastChecked === null;
     if (pending) {
       try {
-        const data = await resolveCached(platform, room.roomId);
+        const data = await resolveRoom(platform, room.roomId, { metadataOnly: true });
         result = await updateRoom(room.key, {
           title: data.title || room.title,
           anchor: data.anchor || '',
           avatar: data.avatar || '',
+          area: data.area || '',
           cover: data.cover || '',
           online: Number(data.online) || 0,
           live: !!data.live,
           lastChecked: Date.now(),
         });
+        if (!result) return res.status(404).json({ error: '房间已移除' });
         pending = false;
       } catch {
         // 保留基础房间记录，之后仍可从 LiveHub 内的观看页重新解析。
@@ -326,38 +360,37 @@ app.post('/api/rooms', async (req, res) => {
   }
 });
 
-app.delete('/api/rooms/:key', async (req, res) => {
+app.delete('/api/rooms/:key', asyncRoute(async (req, res) => {
   const ok = await removeRoom(req.params.key);
   res.json({ ok });
-});
+}));
 
-app.post('/api/rooms/reorder', async (req, res) => {
+app.post('/api/rooms/reorder', asyncRoute(async (req, res) => {
   const keys = Array.isArray(req.body?.keys) ? req.body.keys : [];
   res.json(await reorderRooms(keys));
-});
+}));
 
-app.patch('/api/rooms/:key', async (req, res) => {
+app.patch('/api/rooms/:key', asyncRoute(async (req, res) => {
   const patch = {};
   if (typeof req.body?.title === 'string') patch.customTitle = req.body.title.slice(0, 80);
   if (typeof req.body?.pinned === 'boolean') patch.pinned = req.body.pinned;
   const room = await updateRoom(req.params.key, patch);
   res.json(room || { error: '房间不存在' });
-});
+}));
 
 /**
  * 卡顿取证：前端检测到画面停顿时，把前后 30 秒的播放状态发过来落盘。
  * 只写本地文件、不上传，用于「用户说卡但开发环境复现不出来」时定位。
  */
 /** 快速测一次公网下行（KB/s），用于和播放器的下载速度对照 */
+let lastSpeedTestAt = 0;
 async function quickSpeedTest() {
   const LIMIT_BYTES = 6 * 1024 * 1024;
   const LIMIT_MS = 2500;
   let bytes = 0;
   try {
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), LIMIT_MS + 3000);
     const res = await fetch(`https://speed.cloudflare.com/__down?bytes=8000000&t=${Date.now()}`, {
-      signal: ctl.signal,
+      signal: AbortSignal.timeout(LIMIT_MS + 3000),
       cache: 'no-store',
     });
     const reader = res.body.getReader();
@@ -371,7 +404,6 @@ async function quickSpeedTest() {
       bytes += value.length;
       if (Date.now() - t0 > LIMIT_MS) break;
     }
-    clearTimeout(timer);
     await reader.cancel().catch(() => {});
     const secs = t0 ? (Date.now() - t0) / 1000 : 0;
     return secs > 0.3 ? Math.round(bytes / 1024 / secs) : -1;
@@ -385,11 +417,12 @@ app.post('/api/diagnostics', async (req, res) => {
     const dir = process.env.LIVEHUB_DATA_DIR || path.join(ROOT, 'data');
     await fs.mkdir(dir, { recursive: true });
     const file = path.join(dir, 'diagnostics.jsonl');
-    // 卡顿发生的那一刻，顺手测一次「公网整体速度」做对照。
-    // 只有卡顿事件才测（周期快照不测），避免无谓流量；每次最多 3MB、2 秒。
-    // 有它才能分清：是整体网络断了，还是只有这条直播流被限速。
+    // 卡顿时下载测速文件会和视频争带宽。默认只记本地指标，排障时可显式开启。
     let netKBs = null;
-    if (req.body?.kind === 'freeze' || req.body?.kind === 'waiting') {
+    if (process.env.LIVEHUB_SPEED_TEST === '1' &&
+        (req.body?.kind === 'freeze' || req.body?.kind === 'waiting') &&
+        Date.now() - lastSpeedTestAt >= 60_000) {
+      lastSpeedTestAt = Date.now();
       netKBs = await quickSpeedTest();
     }
     // 超过 3MB 就滚一份，避免无限增长
@@ -419,19 +452,20 @@ app.get('/api/resolve', async (req, res) => {
       rate: req.query.rate,
       ratio: req.query.ratio,
       quality: req.query.quality,
-    });
+    }, req.query.fresh === '1');
     const payload = withProxy(data, platform);
     // 顺手更新本地缓存里的房间标题/在线状态
-    const existing = await getRoom(payload.key);
-    if (existing) {
-      await updateRoom(payload.key, {
-        title: data.title,
-        anchor: data.anchor,
-        cover: data.cover,
+    const existing = await getRoom(roomKey(platform, roomId));
+    if (existing && !res.destroyed) {
+      await updateRoom(existing.key, {
+        lastError: '',
+        title: data.title || existing.title,
+        anchor: data.anchor || existing.anchor,
+        cover: data.cover || existing.cover,
         live: data.live,
         online: Number(data.online) || 0,
         lastChecked: Date.now(),
-      });
+      }).catch(err => console.warn('[store] 直播间资料更新失败:', err.message));
     }
     res.json(payload);
   } catch (err) {

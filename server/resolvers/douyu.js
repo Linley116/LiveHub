@@ -107,7 +107,7 @@ export async function resolve(roomId, opts = {}) {
     streams: [],
   };
   if (!room.room_id) throw new Error('房间不存在');
-  if (!result.live) return result;
+  if (opts.metadataOnly || !result.live) return result;
 
   let data;
   try {

@@ -112,9 +112,12 @@ async function handleProxy(req, res, opts = {}) {
   };
   if (req.headers.range) headers.Range = req.headers.range;
 
+  // 从请求发起时就监听客户端离开，连首包还没来的切台也要中断。
+  const client = new AbortController();
+  res.once('close', () => client.abort());
   let upstream;
   try {
-    upstream = await fetch(url.href, { headers, redirect: 'follow' });
+    upstream = await fetch(url.href, { headers, redirect: 'follow', signal: client.signal });
   } catch (err) {
     const reason = err.cause?.message || err.message || '未知网络错误';
     const code = err.cause?.code ? ` (${err.cause.code})` : '';
@@ -122,6 +125,7 @@ async function handleProxy(req, res, opts = {}) {
   }
 
   if (!upstream.ok && upstream.status !== 206) {
+    client.abort();
     console.error(
       `[proxy] ${platform} ${upstream.status} ${url.hostname}${url.pathname.slice(0, 60)}`,
       upstream.status === 403 ? '（多为签名过期，前端重连应绕过解析缓存）' : '',
@@ -159,7 +163,7 @@ async function handleProxy(req, res, opts = {}) {
       roomId && typeof opts.resolveFresh === 'function'
         ? () => opts.resolveFresh(platform, roomId, streamName, quality)
         : null;
-    return streamFlv({ url: url.href, platform, headers, res, upstream, refresh, room: roomId, line: streamName });
+    return streamFlv({ url: url.href, platform, headers, res, upstream, refresh, signal: client.signal, room: roomId, line: streamName });
   }
 
   for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'last-modified', 'etag']) {
@@ -198,8 +202,6 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  */
 const FLV_JITTER_MS = Number(process.env.LIVEHUB_FLV_JITTER_MS ?? 800);
 const FLV_MAX_QUEUE = 24 * 1024 * 1024;
-/** tag 通道上限，防止上游狂奔时把内存吃光 */
-const FLV_CHANNEL_MAX = 4000;
 /** 换线比预判的断流点提前多久 */
 const FLV_ROTATE_LOOKAHEAD_MS = Number(process.env.LIVEHUB_FLV_LOOKAHEAD_MS ?? 15000);
 /** 上游静默判定：连接活着但一个 tag 都不来多久算挂死。
@@ -227,6 +229,17 @@ export class FlvTagSplitter {
 
   push(chunk) {
     const tags = [];
+    // 已知长度的跨块 tag 只分配一次，避免每来一个小块都复制此前的整段视频。
+    if (this.pending) {
+      const n = Math.min(chunk.length, this.pending.length - this.offset);
+      chunk.copy(this.pending, this.offset, 0, n);
+      this.offset += n;
+      if (this.offset < this.pending.length) return tags;
+      tags.push(this.decode(this.pending));
+      this.pending = null;
+      chunk = chunk.subarray(n);
+    }
+    // 此时残留部分最多只有 12 字节（未读完的文件头或 tag 头）。
     this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : chunk;
 
     // 连接开头是 9 字节 FLV 文件头 + 4 字节 PreviousTagSize0，整个响应只给客户端发一次
@@ -252,12 +265,21 @@ export class FlvTagSplitter {
       const size = (this.buf[1] << 16) | (this.buf[2] << 8) | this.buf[3];
       if (size > 8 * 1024 * 1024) { this.buf = this.buf.subarray(1); continue; }
       const total = 11 + size + 4;
-      if (this.buf.length < total) break;
-      const ts = ((this.buf[7] << 24) | (this.buf[4] << 16) | (this.buf[5] << 8) | this.buf[6]) >>> 0;
-      tags.push({ type, ts, buf: this.buf.subarray(0, total) });
+      if (this.buf.length < total) {
+        this.pending = Buffer.allocUnsafe(total);
+        this.offset = this.buf.copy(this.pending);
+        this.buf = Buffer.alloc(0);
+        break;
+      }
+      tags.push(this.decode(this.buf.subarray(0, total)));
       this.buf = this.buf.subarray(total);
     }
     return tags;
+  }
+
+  decode(buf) {
+    const ts = (buf[7] * 0x1000000) + buf.readUIntBE(4, 3);
+    return { type: buf[0], ts, buf };
   }
 }
 
@@ -322,7 +344,7 @@ export class FlvTimeline {
   }
 }
 
-async function streamFlv({ url, platform, headers, res, upstream, refresh, room = '', line = '' }) {
+async function streamFlv({ url, platform, headers, res, upstream, refresh, signal, room = '', line = '' }) {
   for (const h of ['content-type', 'content-range', 'accept-ranges', 'last-modified', 'etag']) {
     const v = upstream.headers.get(h);
     if (v) res.set(h, v);
@@ -338,33 +360,44 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, room 
   // ---- 输出侧：抖动队列 ----
   const queue = [];
   let queuedBytes = 0;
-  let closed = false;
+  let closed = signal.aborted;
   let lastWriteAt = Date.now();
-  res.on('close', () => { closed = true; });
+  let blocked = false;
+  let resume;
+  const wake = () => {
+    resume?.();
+    resume = null;
+  };
+  signal.addEventListener('abort', () => { closed = true; wake(); }, { once: true });
+  const onDrain = () => { blocked = false; wake(); };
 
-  const pump = setInterval(() => {
-    if (closed) return;
-    while (queue.length && Date.now() - queue[0].at >= FLV_JITTER_MS) {
+  function pump(flush = false) {
+    while (!closed && !blocked && queue.length && (flush || Date.now() - queue[0].at >= FLV_JITTER_MS)) {
       const item = queue.shift();
       queuedBytes -= item.chunk.length;
       try {
-        res.write(item.chunk);
+        // write(false) 表示这一块已接收，下一块必须等 drain。
+        if (!res.write(item.chunk)) {
+          blocked = true;
+          res.once('drain', onDrain);
+        }
         lastWriteAt = Date.now();
       } catch {
         closed = true;
-        return;
+        res.destroy();
       }
     }
-  }, 25);
+    if (closed || (!blocked && queuedBytes < FLV_MAX_QUEUE)) wake();
+  }
+  const pumpTimer = setInterval(pump, 25);
 
   const enqueue = (chunk) => {
     queue.push({ chunk, at: Date.now() });
     queuedBytes += chunk.length;
   };
 
-  // ---- 中间：tag 通道。多条连接并行，只有 active 那条的数据会进通道 ----
+  // 多条连接并行，只有 active 那条的数据进抖动队列。
   const timeline = new FlvTimeline();
-  const channel = [];
   const conns = new Set();
   let headerSent = false;
   let finished = false;
@@ -373,22 +406,6 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, room 
   // 上游活跃度：最后一次收到 tag 的时刻。给停滞看门狗用。
   let lastTagAt = Date.now();
   let everTagged = false;
-
-  const drainTask = (async () => {
-    for (;;) {
-      if (closed) return;
-      if (channel.length) {
-        const item = channel.shift();
-        while (queuedBytes > FLV_MAX_QUEUE && !closed) await sleep(30);
-        if (closed) return;
-        const buf = timeline.accept(item.conn.seg, item.tag);
-        if (buf) enqueue(buf);
-        continue;
-      }
-      if (finished) return;
-      await sleep(8);
-    }
-  })();
 
   // 空档看门狗：客户端最怕的就是"服务端这边不出数据了"。
   // 记录每次空档的起止和当时的连接状态，下次再卡就能直接看出是谁的问题。
@@ -402,7 +419,7 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, room 
         conns: conns.size,
         activeAlive: !!active?.alive,
         activeId: active?.id ?? 0,
-        channel: channel.length,
+        blocked,
         queued: queuedBytes,
       });
     } else if (gap <= 2000 && gapStart) {
@@ -443,7 +460,7 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, room 
           if (closed) { why = 'client-closed'; break; }
           if (!value || !value.length) continue;
           conn.bytes += value.length;
-          const tags = splitter.push(Buffer.from(value));
+          const tags = splitter.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
           if (!tags.length) continue;
           conn.tags += tags.length;
           conn.lastTs = tags[tags.length - 1].ts;
@@ -451,8 +468,15 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, room 
           lastTagAt = Date.now();
           everTagged = true;
           silentFails = 0;
-          for (const tag of tags) channel.push({ conn, tag });
-          while (channel.length > FLV_CHANNEL_MAX && !closed) await sleep(12);
+          for (const tag of tags) {
+            const buf = timeline.accept(conn.seg, tag);
+            if (buf) enqueue(buf);
+          }
+          // 直接暂停上游读取，去掉原先每 8ms 轮询的第二条队列。
+          if (blocked || queuedBytes >= FLV_MAX_QUEUE) {
+            await new Promise(resolve => { resume = resolve; });
+            lastTagAt = Date.now();
+          }
         }
       } catch (err) {
         // 被服务端掐断（undici 抛 TypeError: terminated）/ 被自己 abort，都走下面统一收尾
@@ -483,14 +507,21 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, room 
   let currentUrl = url;
 
   const openFresh = async (target = currentUrl) => {
+    if (closed) return null;
     const ac = new AbortController();
+    const timeout = setTimeout(() => ac.abort(), 8000);
     let next;
     try {
-      next = await fetch(target, { headers, redirect: 'follow', signal: ac.signal });
+      next = await fetch(target, { headers, redirect: 'follow', signal: AbortSignal.any([ac.signal, signal]) });
     } catch {
       return null;
+    } finally {
+      clearTimeout(timeout);
     }
-    if (!next || !next.ok || !next.body) return null;
+    if (closed || !next.ok || !next.body) {
+      ac.abort();
+      return null;
+    }
     const conn = startConn(next.body);
     if (conn) conn.abort = () => ac.abort();
     return conn;
@@ -544,7 +575,7 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, room 
   const waitCaughtUp = async (conn, timeoutMs) => {
     const t0 = Date.now();
     for (;;) {
-      if (!conn.alive) return false;
+      if (closed || !conn.alive) return false;
       if (timeline.lastIn < 0) return true;
       if (conn.lastTs >= timeline.lastIn) return true;
       if (Date.now() - t0 > timeoutMs) return conn.lastTs > 0;
@@ -556,7 +587,8 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, room 
   active = startConn(upstream.body);
   if (!active) {
     finished = true;
-    clearInterval(pump);
+    clearInterval(pumpTimer);
+    clearInterval(gapWatch);
     return res.end();
   }
 
@@ -571,6 +603,7 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, room 
     while (!closed) {
       await sleep(100);
       if (closed) break;
+      if (blocked || queuedBytes >= FLV_MAX_QUEUE) continue;
 
       // 停滞看门狗：上游「连接活着但不吐数据」（token 过期、CDN 挂死、链路半死）。
       // 观察期放宽一倍（CDN 冷启动慢），出过数据后 4s 没 tag 就判死——
@@ -689,21 +722,16 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, room 
     finished = true;
     clearInterval(gapWatch);
     if (gapStart) log('gap_end', { ms: Date.now() - gapStart, atEnd: true });
-    await Promise.race([drainTask, sleep(400)]);
-    clearInterval(pump);
+    clearInterval(pumpTimer);
     log('stream_end', { closed, droppedTags: timeline.dropped, lastOut: timeline.lastOut });
-    for (const conn of [...conns]) {
-      try { conn.abort?.(); } catch {}
+    for (const conn of conns) conn.kill();
+    wake();
+    while (!closed && queue.length) {
+      pump(true);
+      if (!closed && blocked) await new Promise(resolve => { resume = resolve; });
     }
-    if (!closed) {
-      // 把队列里剩下的数据排空再收尾
-      while (queue.length && !closed) {
-        const item = queue.shift();
-        try { res.write(item.chunk); } catch { break; }
-        await sleep(5);
-      }
-      try { res.end(); } catch {}
-    }
+    res.off('drain', onDrain);
+    if (!closed) res.end();
   }
 }
 

@@ -103,7 +103,7 @@ export async function resolve(roomId, opts = {}) {
     area: room.room_tag?.[0]?.tag_name || '',
     streams: [],
   };
-  if (!live) return result;
+  if (opts.metadataOnly || !live) return result;
 
   result.streams = extractStreams(room.stream_url);
   if (!result.streams.length) {

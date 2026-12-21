@@ -43,11 +43,9 @@ const player = {
   soundUserSet: false,
   // 正在恢复观看偏好的过程中，别把「恢复动作」当成用户改动再写回偏好
   applyingPrefs: false,
-  // 悬浮弹幕要等弹幕通道就绪才能开，先记着（undefined = 这次不用恢复）
-  pendingOverlay: undefined,
   // 看门狗用来判断播放位置是否倒退
   lastTime: null,
-  // 连续拿到「短分片」的次数，连续多次就退回官方页
+  // 连续拿到短分片的次数
   shortStreams: 0,
   // 连续超阈值的次数，攒够几次才追帧
   lagHits: 0,
@@ -102,10 +100,10 @@ async function api(path, options) {
 const REFRESH_INTERVAL_MS = 180_000;
 
 // 只有「会影响卡片显示」的字段变了才重渲染，避免每次轮询都闪一下
-const roomsSignature = (rooms) =>
-  rooms
-    .map((room) => `${room.key}:${room.live ? 1 : 0}:${Number(room.online) || 0}:${room.title || ''}`)
-    .join('|');
+const roomsSignature = (rooms) => JSON.stringify(rooms.map(room => [
+  room.key, room.live, room.online, room.title, room.anchor, room.avatar, room.cover, room.area,
+  room.customTitle, room.pinned, room.pending || room.lastChecked === null,
+]));
 
 function relativeTime(timestamp) {
   if (!timestamp) return '尚未检查';
@@ -588,9 +586,11 @@ function getVisibleRooms() {
   const rooms = state.rooms.filter((room) => {
     const matchesCreator = state.selectedCreator === 'all' || creatorKey(room) === state.selectedCreator;
     const matchesPlatform = state.platform === 'all' || room.platform === state.platform;
+    if (!matchesCreator || !matchesPlatform) return false;
+    if (!query) return true;
     const text = [creatorName(room), roomName(room), room.area, room.roomId, platform(room.platform).name]
       .join(' ').toLocaleLowerCase();
-    return matchesCreator && matchesPlatform && (!query || text.includes(query));
+    return text.includes(query);
   });
 
   const order = (a, b) => (a.order ?? 0) - (b.order ?? 0);
@@ -646,8 +646,9 @@ function renderCard(room) {
 
 function renderRooms() {
   const rooms = getVisibleRooms();
-  const creator = getCreators().find((item) => item.key === state.selectedCreator);
-  $('#catalogTitle').textContent = creator?.name || (state.selectedCreator === 'all' ? '全部主播' : '主播房间');
+  const creator = state.selectedCreator === 'all' ? null
+    : state.rooms.find(room => creatorKey(room) === state.selectedCreator);
+  $('#catalogTitle').textContent = creator ? creatorName(creator) : (state.selectedCreator === 'all' ? '全部主播' : '主播房间');
   const liveCount = rooms.filter((room) => room.live).length;
   $('#catalogSubtitle').textContent = `${rooms.length} 个房间 · ${liveCount} 个正在直播`;
   $('#roomGrid').innerHTML = rooms.map(renderCard).join('');
@@ -659,30 +660,31 @@ function renderRooms() {
       ? '粘贴直播间链接，主播就会出现在左侧列表和这里的房间卡片中。'
       : '试试清空搜索词，或切换主播和平台筛选。';
   }
+}
 
-  $('#roomGrid').querySelectorAll('[data-remove]').forEach((button) => {
-    button.addEventListener('click', async () => {
-      const room = state.rooms.find((item) => item.key === button.dataset.remove);
-      if (!room) return;
-      if (!(await confirmDialog({
-        title: '移除主播',
-        text: `将从主播库移除「${creatorName(room)}」的房间，随时可以重新导入。`,
-        confirmText: '移除',
-      }))) return;
-      try {
-        await api(`/api/rooms/${encodeURIComponent(room.key)}`, { method: 'DELETE' });
-        state.rooms = state.rooms.filter((item) => item.key !== room.key);
-        render();
-        toast('已从主播库移除');
-      } catch (error) {
-        toast(error.message);
-      }
-    });
-  });
+async function removeCard(event) {
+  const button = event.target.closest('[data-remove]');
+  if (!button) return;
+  const room = state.rooms.find((item) => item.key === button.dataset.remove);
+  if (!room) return;
+  if (!(await confirmDialog({
+    title: '移除主播',
+    text: `将从主播库移除「${creatorName(room)}」的房间，随时可以重新导入。`,
+    confirmText: '移除',
+  }))) return;
+  try {
+    await api(`/api/rooms/${encodeURIComponent(room.key)}`, { method: 'DELETE' });
+    state.rooms = state.rooms.filter((item) => item.key !== room.key);
+    render();
+    toast('已从主播库移除');
+  } catch (error) {
+    toast(error.message);
+  }
 }
 
 function render() {
   renderSidebar();
+  if (state.currentRoom) return;
   renderPlatformFilters();
   renderRooms();
   updateRefreshUi();
@@ -727,8 +729,11 @@ function clearPlayerEngine() {
   // 拆流时 removeAttribute('src') + load() 必然触发一次 error 事件，
   // 这不是播放故障。不挡住它，error 回调会立刻触发重连，
   // 重连又拆流又触发 error —— 每 2.5 秒转一圈，直播根本没法看。
+  player.engineEvents?.abort();
+  clearTimeout(player.clearTimer);
+  clearTimeout(player.recoverTimer);
   player.clearing = true;
-  setTimeout(() => { player.clearing = false; }, 400);
+  player.clearTimer = setTimeout(() => { player.clearing = false; }, 400);
   stopPlayWatchdog();
   if (player.hls) {
     player.hls.destroy();
@@ -748,8 +753,19 @@ function clearPlayerEngine() {
   try { video.load(); } catch {}
 }
 
+function cancelWatchRequests() {
+  player.requestId++;
+  player.resolveController?.abort();
+  clearTimeout(player.reconnectTimer);
+  player.reconnecting = false;
+  player.lowBufferSince = 0;
+  player.healthySince = 0;
+  lastReconnectAt = 0;
+}
+
 function stopWatchRoom() {
-  player.requestId += 1;
+  cancelWatchRequests();
+  clearInterval(latencyTimer);
   clearOfflineTimer();
   stopDanmaku();
   stopBufferController();
@@ -826,10 +842,14 @@ function setWatchBackdrop(room) {
 async function enterWatchRoom(room) {
   if (!room) return;
   if (state.currentRoom?.key === room.key && !$('#watchPage').hidden) return;
-  setWatchBackdrop(room);
+  cancelWatchRequests();
+  const entryId = player.requestId;
+  clearInterval(latencyTimer);
+  stopDanmaku();
+  stopBufferController();
+  stopStallProbe();
   clearOfflineTimer();
   clearPlayerEngine();
-  player.requestId += 1;
   state.currentRoom = room;
   // 侧栏高亮跟着当前房间走。不动 state.selectedCreator——那是目录的筛选条件，
   // 改了会让「返回目录」落在一个只剩该主播的列表里。
@@ -877,6 +897,7 @@ async function enterWatchRoom(room) {
   player.lastDuration = -1;
   player.durationStableAt = 0;
   await loadRoomPrefs();
+  if (entryId !== player.requestId) return;
   applyRoomPrefs(room);
   $('#playerMessage').classList.remove('is-hidden', 'is-error');
   $('#playerMessageText').textContent = '正在连接直播间…';
@@ -884,6 +905,7 @@ async function enterWatchRoom(room) {
   document.querySelector('.catalog').scrollTop = 0;
   $('#watchPage').scrollTop = 0;
   startDanmaku(room);
+  startLatencyProbe();
   startBufferController();
   startStallProbe();
   loadWatchRoom(room);
@@ -907,13 +929,10 @@ async function handleRoute() {
 
 /* ---------------- 弹幕 ---------------- */
 
-const DANMAKU_LIMIT = 150;
 const danmaku = {
   source: null,
   roomKey: null,
-  count: 0,
   shadowRoom: '',
-  unread: 0,
   canSend: false,
   // 'server' = 服务端直发，'desktop' = 桌面端在页面里代发
   sendMode: false,
@@ -930,16 +949,7 @@ const danmaku = {
 /** 发送节流。平台限频之外多留一点余量，避免用户连点把账号送进冷却 */
 const SEND_COOLDOWN_MS = 3000;
 
-const STATE_TEXT = {
-  connecting: { label: '连接中', summary: '正在连接弹幕通道' },
-  connected: { label: '已连接', summary: '实时弹幕' },
-  reconnecting: { label: '重连中', summary: '弹幕连接中断，正在重试' },
-  error: { label: '不可用', summary: '弹幕通道异常' },
-  idle: { label: '待连接', summary: '进入房间后自动连接' },
-};
-
 function startDanmaku(room) {
-  stopDanmaku();
   danmaku.roomKey = room.key;
 
   // 抖音弹幕服务端连不上（要 a_bogus 签名），桌面端开一个隐藏窗口让页面自己算，
@@ -955,12 +965,12 @@ function startDanmaku(room) {
   danmaku.source = source;
 
   source.addEventListener('status', (event) => {
-    if (danmaku.roomKey !== room.key) return;
+    if (danmaku.source !== source) return;
     applyDanmakuStatus(room, JSON.parse(event.data));
   });
 
   source.addEventListener('message', (event) => {
-    if (danmaku.roomKey !== room.key) return;
+    if (danmaku.source !== source || !player.overlay) return;
     pushDanmaku(JSON.parse(event.data));
   });
 }
@@ -979,24 +989,15 @@ function stopDanmaku() {
   danmaku.restricted = null;
   clearTimeout(danmaku.cooldownTimer);
   $('#danmakuOverlay')?.replaceChildren();
-  resetDanmakuFollow();
+  danmaku.sending = false;
 }
 
 function applyDanmakuStatus(room, status) {
   // 记住最近一次状态，账号变化时可以只重算发送能力，不用等下一次回推
   danmaku.lastStatus = status;
-  const text = STATE_TEXT[status.state] || STATE_TEXT.connecting;
-  // 播放器里不再显示连接状态角标（会压住画面）；状态只用于内部判断
-  const indicator = { textContent: '', classList: { toggle() {} } };
+  // 状态可能反复推送，恢复偏好不能把用户手动关闭的弹幕重新打开。
   $('#toggleOverlay').disabled = !status.read;
-  if (!status.read) setDanmakuOverlay(false);
-  else {
-    // 列表已经去掉，弹幕全靠悬浮显示；没记过偏好就默认打开，
-    // 否则用户进来一条弹幕都看不到
-    const wanted = player.pendingOverlay === undefined ? true : player.pendingOverlay;
-    player.pendingOverlay = undefined;
-    setDanmakuOverlay(wanted);
-  }
+  setDanmakuOverlay(Boolean(status.read) && (readRoomPrefs(room.key)?.overlay ?? true));
   applySendCapability(room, status);
 }
 
@@ -1102,6 +1103,7 @@ async function submitDanmaku() {
   const content = input.value.trim();
   if (!room || !content || !danmaku.canSend || danmaku.sending) return;
 
+  const source = danmaku.source;
   danmaku.sending = true;
   // 立刻清空输入框：发送要等服务端/桌面端校验几秒才有结果，
   // 等结果回来再清，用户会盯着自己那句话待好几秒，像没反应。
@@ -1111,6 +1113,7 @@ async function submitDanmaku() {
   // 先占位再发：斗鱼这类平台的回推 1 秒就到，而发送要等服务端校验几秒才返回。
   // 如果等发送成功才插自己的那条，回推会先被当成别人的弹幕显示，最后变成两条。
   const record = { content, at: Date.now() };
+  danmaku.selfSent = danmaku.selfSent.filter(item => record.at - item.at < 10_000);
   danmaku.selfSent.push(record);
   const optimistic = pushDanmaku(
     { user: senderName(room.platform), content, color: '', timestamp: Date.now() },
@@ -1138,6 +1141,7 @@ async function submitDanmaku() {
         body: JSON.stringify({ platform: room.platform, room: String(room.roomId), content }),
       });
     }
+    if (danmaku.source !== source) return;
     danmaku.lastSentAt = Date.now();
     // 之前判定过「本房间发不了」，现在发成功了（可能刚加了粉丝团），清掉提示
     if (danmaku.restricted) {
@@ -1147,6 +1151,7 @@ async function submitDanmaku() {
   } catch (error) {
     // 发送失败：把占位那条和去重记录一起撤掉，别留下幽灵弹幕；
     // 输入框里没有新内容时把刚才那句话还回去，方便直接重试
+    if (danmaku.source !== source) return;
     optimistic?.remove();
     danmaku.selfSent = danmaku.selfSent.filter((item) => item !== record);
     // 发言门槛（粉丝牌/等级/禁言…）：记住它，之后的输入框直接显示原因，不再让你白试。
@@ -1166,8 +1171,10 @@ async function submitDanmaku() {
     if (!input.value.trim()) input.value = content;
     toast(error.message);
   } finally {
-    danmaku.sending = false;
-    syncSendButton();
+    if (danmaku.source === source) {
+      danmaku.sending = false;
+      syncSendButton();
+    }
   }
 }
 
@@ -1191,54 +1198,12 @@ function consumeSelfEcho(msg) {
   return true;
 }
 
-/** 提示按钮的渲染节流。弹幕密集时 unread 每来一条就 +1，渲染合并到这个间隔再落地 */
-const JUMP_RENDER_MS = 260;
-let jumpRenderTimer = null;
-
-/**
- * 把 unread 同步到按钮上。hidden 和文案都只在值真的变了才写 DOM ——
- * 之前每条弹幕都无条件写一次，实测 6 秒能写出 407 次无意义的属性变更。
- */
-function renderJumpBadge() {
-  // 悬浮弹幕模式下没有列表，无需处理
-}
-
-/** 合并高频更新：期间 unread 照常累加，只是渲染慢一拍，避免数字每秒跳十几次 */
-function scheduleJumpRender() {
-  if (jumpRenderTimer) return;
-  jumpRenderTimer = setTimeout(() => {
-    jumpRenderTimer = null;
-    renderJumpBadge();
-  }, JUMP_RENDER_MS);
-}
-
-/* 是否贴着底部。留 40px 容差，手指/触控板拉到差一点点也算在底部 */
-function isDanmakuPinned() {
-  // 悬浮弹幕模式下没有列表，无需处理
-}
-
-/** 把列表拉回底部，回到「跟随最新」状态 */
-function followDanmaku() {
-  // 悬浮弹幕模式下没有列表，无需处理
-}
-
-/** 清掉未读并收起提示。收起必须立刻生效，所以不走节流、还要取消挂起的渲染 */
-function resetDanmakuFollow() {
-  clearTimeout(jumpRenderTimer);
-  jumpRenderTimer = null;
-  danmaku.unread = 0;
-  renderJumpBadge();
-}
-
 function pushDanmaku(msg, { self = false } = {}) {
   // 平台回推的「自己那条」要吃掉：B 站会带 self 标记，斗鱼/虎牙/抖音不带，
   // 只能靠「刚才发过同内容」来判断，否则自己发的会显示成两条。
   if (!self && consumeSelfEcho(msg)) return;
 
-  danmaku.count += 1;
-  // 弹幕直接飘在画面上（和主流直播网页一致）
-  if (player.overlay) spawnOverlay(msg);
-  return null;
+  return player.overlay ? spawnOverlay(msg) : null;
 }
 
 /** 判断弹幕颜色是否偏暗（用于选描边方向）：支持 #rgb / #rrggbb / rgb() */
@@ -1283,6 +1248,7 @@ function spawnOverlay(msg) {
   node.style.animationDuration = `${(duration + Math.random() * 2).toFixed(1)}s`;
   overlay.appendChild(node);
   node.addEventListener('animationend', () => node.remove(), { once: true });
+  return node;
 }
 
 /* ---------------- 观看偏好：按直播间记忆 ---------------- */
@@ -1348,6 +1314,7 @@ function flushRoomPrefs(key) {
   if (!patch) return;
   clearTimeout(roomPrefsTimer.get(key));
   roomPrefsPending.delete(key);
+  roomPrefsTimer.delete(key);
   api(`/api/prefs?room=${encodeURIComponent(key)}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
@@ -1409,9 +1376,7 @@ function applyRoomPrefs(room) {
 
   // 线路（清晰度要等服务端返回可选档位后再套用，见 loadWatchRoom）
   player.line = Number(prefs.line) || 0;
-  // 没调过这个房间就留空（undefined），等通道就绪时按「默认开启」处理：
-  // 弹幕列表已经去掉，不开悬浮就一条弹幕都看不见
-  player.pendingOverlay = typeof prefs.overlay === 'boolean' ? prefs.overlay : undefined;
+  player.userPaused = false;
   syncSoundUI();
 }
 
@@ -1584,7 +1549,7 @@ function renderQualityControls() {
   }
 
   const lines = currentQualityStreams();
-  if (player.line >= lines.length) player.line = 0;
+  if (!Number.isInteger(player.line) || player.line < 0 || player.line >= lines.length) player.line = 0;
   $('#lineTitle').hidden = lines.length < 2;
   lineList.innerHTML = lines
     .map(
@@ -1601,16 +1566,21 @@ function showQualityHint(text) {
 }
 
 async function loadWatchRoom(room, options = {}) {
+  player.resolveController?.abort();
+  const controller = new AbortController();
+  player.resolveController = controller;
   const requestId = ++player.requestId;
   // 优先用这个直播间上次选的清晰度，其次才是同平台的通用偏好
   await loadRoomPrefs();
+  if (requestId !== player.requestId) return;
   const preferred =
     options.quality ?? readRoomPrefs(room.key)?.quality ?? readQualityPreference(room.platform);
   clearPlayerEngine();
   showPlayerMessage('正在获取直播流…');
 
   try {
-    const data = await api(resolveUrl(room, preferred));
+    const url = resolveUrl(room, preferred) + (options.fresh ? '&fresh=1' : '');
+    const data = await api(url, { signal: controller.signal });
     if (requestId !== player.requestId) return;
     Object.assign(room, {
       title: data.title || room.title,
@@ -1623,10 +1593,13 @@ async function loadWatchRoom(room, options = {}) {
     });
     $('#watchTitle').textContent = roomName(room);
     $('#watchAnchor').textContent = [creatorName(room), room.area].filter(Boolean).join(' · ');
-      setWatchAvatar(room);
+    setWatchAvatar(room);
     $('#watchLiveState').textContent = data.live ? '正在直播' : '暂未开播';
     const cachedRoom = state.rooms.find((item) => item.key === room.key);
-    if (cachedRoom) Object.assign(cachedRoom, room);
+    if (cachedRoom) Object.assign(cachedRoom, {
+      title: room.title, anchor: room.anchor, cover: room.cover, area: room.area,
+      live: room.live, online: room.online, lastChecked: room.lastChecked,
+    });
     if (!data.live) {
       $('#playerMessage').classList.add('is-error');
       showPlayerMessage('主播当前未开播', 'error');
@@ -1643,7 +1616,7 @@ async function loadWatchRoom(room, options = {}) {
     player.streams = Array.isArray(data.streams) ? data.streams : [];
     // 抖音这类在前端过滤档位的平台，清晰度参数不会发给服务端，
     // 上次选过什么只能这里补回去
-    const rememberedQuality = readRoomPrefs(room.key)?.quality;
+    const rememberedQuality = options.quality ?? readRoomPrefs(room.key)?.quality;
     if (
       player.qualityMode === 'local' &&
       rememberedQuality &&
@@ -1657,7 +1630,7 @@ async function loadWatchRoom(room, options = {}) {
     render();
 
     if (!player.streams.length) throw new Error('平台没有返回可用播放线路');
-    playStream(currentQualityStreams()[0]);
+    playStream(currentQualityStreams()[player.line]);
   } catch (error) {
     if (requestId !== player.requestId) return;
     const message = (error.message || '直播流连接失败').slice(0, 80);
@@ -1667,7 +1640,7 @@ async function loadWatchRoom(room, options = {}) {
     if (room.platform === 'huya') {
       showQualityHint('虎牙直播流暂不可用，正在自动重试…');
       setTimeout(() => {
-        if (state.currentRoom?.key === room.key && !$('#watchPage').hidden) {
+        if (requestId === player.requestId && state.currentRoom?.key === room.key && !$('#watchPage').hidden) {
           player.shortStreams = 0;
           reconnectLiveStream('正在重连虎牙直播流…');
         }
@@ -1685,7 +1658,7 @@ async function changeQuality(quality) {
   if (player.qualityMode === 'local') {
     player.quality = quality;
     renderQualityControls();
-    playStream(currentQualityStreams()[0]);
+    playStream(currentQualityStreams()[player.line]);
     return;
   }
   await loadWatchRoom(room, { quality });
@@ -1695,7 +1668,7 @@ async function changeQuality(quality) {
  * 直播看门狗：
  * 1. FLV 追帧时 mpegts 可能把播放器卡在 paused（有数据但不前进），直接拉起来；
  * 2. 虎牙已把 FLV 端点改成「一次性切片」——duration 是个有限值，播完就停，
- *    这种情况反复 play() 没有意义，改成说明原因并切到内嵌平台官方页。
+ *    此时重新解析流地址，避免反复播放同一段。
  */
 // 直播位置落后直播点的容忍值。
 // 注意 HLS 直播的 buffer 本来就领先播放点十几秒（hls.js liveSyncDurationCount=3），
@@ -1715,7 +1688,7 @@ function startPlayWatchdog() {
   player.lastTime = null;
   player.watchdog = setInterval(() => {
     const video = $('#watchVideo');
-    if (!video || !state.currentRoom) return;
+    if (!video || !state.currentRoom || player.userPaused) return;
 
     const duration = Number(video.duration);
     // 虎牙的 FLV 连接会被服务端在固定时长后关掉（实测 127.7s），
@@ -1798,8 +1771,8 @@ let lastReconnectAt = 0;
 // 不做 playbackRate 微调：起播就是 1.0 倍速，视频按原速播放。
 // 只保留一件事——缓冲持续见底时降一档清晰度，避免真的卡死。
 // 缓冲厚度交给起播预缓冲（stash）和自然积累决定。
-// 起播预缓冲（KB）：码率越高、下发越不稳的平台给得越厚
-const STASH_BY_PLATFORM = { douyin: 6144, bilibili: 4096, huya: 3072, douyu: 3072 };
+// mpegts.js 的初始分发阈值按字节计，随后随吞吐量自适应调整。
+const STASH_BYTES_BY_PLATFORM = { douyin: 6144, bilibili: 4096, huya: 3072, douyu: 3072 };
 const BUF_STALL = 1.2;     // 低于此值视为见底
 const BUF_STALL_MS = 8000; // 持续这么久就降档
 
@@ -1815,7 +1788,7 @@ function stopBufferController() {
 
 function tunePlaybackRate() {
   const video = $('#watchVideo');
-  if (!video || !state.currentRoom) return;
+  if (!video || !state.currentRoom || video.paused) return;
   const ranges = video.buffered;
   if (!ranges || !ranges.length) return;
   const depth = ranges.end(ranges.length - 1) - video.currentTime;
@@ -1973,7 +1946,7 @@ function reportEvent(kind, extra = {}) {
     platform: room.platform,
     roomId: room.roomId,
     quality: player.qualities?.find((q) => String(q.id) === String(player.quality))?.name || player.quality,
-    line: player.streams?.[player.line]?.name || '',
+    line: currentQualityStreams()[player.line]?.name || '',
     engine: player.flv ? 'flv' : player.hls ? 'hls' : 'none',
     depth: +depth.toFixed(2),
     bufferLow: player.diagBufferLow === 99 ? null : player.diagBufferLow,
@@ -2084,25 +2057,21 @@ async function reconnectLiveStream(reason) {
   lastReconnectAt = Date.now();
   player.reconnecting = true;
   // 留出重连 + 起播的时间窗，期间的错误事件不再触发新一轮重连
-  setTimeout(() => { player.reconnecting = false; }, 8000);
+  player.reconnectTimer = setTimeout(() => { player.reconnecting = false; }, 8000);
 
   player.shortStreams = (player.shortStreams || 0) + 1;
-  // 连续几次都只给很短的片段，说明这条线路质量不行，退回官方页
-  if (player.shortStreams >= 4) {
-    handleFiniteStream(0, '连续多次只拿到很短的片段');
-    return;
-  }
+  // 已进入重连节流窗口，此处再调度重连会被自己的节流拦住。
+  if (player.shortStreams >= 4) player.shortStreams = 0;
 
   showQualityHint(reason || '正在重新连接直播流…');
-  player.line = 0;
-  await loadWatchRoom(room);
+  await loadWatchRoom(room, { fresh: true, quality: player.quality || undefined });
 }
 
 function handleFiniteStream(duration, note) {
   const room = state.currentRoom;
   if (!room) return;
 
-  // 片段太短（< 90s）说明重连也看不了几秒，直接给官方页兜底
+  // 连续短片段稍后重试，避免短时间内密集取流
   if (duration && duration < 90 && IS_DESKTOP) {
     player.shortStreams = 4;
   }
@@ -2111,9 +2080,10 @@ function handleFiniteStream(duration, note) {
     showQualityHint(
       `${note || `这条线路一次只下发 ${Math.round(duration)} 秒`}，正在自动重连…`,
     );
-    player.shortStreams = 0;   // 计数清零，避免一直卡在"不稳定"状态
+    player.shortStreams = 0;
+    const requestId = player.requestId;
     setTimeout(() => {
-      if (state.currentRoom?.key === room.key && !$('#watchPage').hidden) {
+      if (requestId === player.requestId && state.currentRoom?.key === room.key && !$('#watchPage').hidden) {
         reconnectLiveStream('线路不稳定，正在重新连接…');
       }
     }, 900);
@@ -2127,7 +2097,26 @@ function stopPlayWatchdog() {
   player.watchdog = null;
 }
 
-function playStream(stream) {
+// 目录页不加载播放器。首次播放只取当前格式对应的本地脚本，切台共用加载任务。
+const engineScripts = new Map();
+function loadEngine(type) {
+  if (engineScripts.has(type)) return engineScripts.get(type);
+  const task = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = type === 'hls' ? '/vendor/hls.js/hls.min.js' : '/vendor/mpegts.js/mpegts.js';
+    script.onload = resolve;
+    script.onerror = () => {
+      engineScripts.delete(type);
+      script.remove();
+      reject(new Error('播放器组件加载失败，请点击重连'));
+    };
+    document.head.append(script);
+  });
+  engineScripts.set(type, task);
+  return task;
+}
+
+async function playStream(stream) {
   if (!stream) return;
   clearOfflineTimer();
   clearPlayerEngine();
@@ -2136,7 +2125,20 @@ function playStream(stream) {
   if (!player.soundUserSet) video.muted = true;
   syncSoundUI();
   showPlayerMessage('正在连接直播流…');
+  player.engineEvents = new AbortController();
+  const { signal } = player.engineEvents;
+  try {
+    if (stream.type === 'flv' || stream.type === 'hls') await loadEngine(stream.type);
+    if (signal.aborted) return;
+    attachStream(stream, video, signal);
+  } catch (err) {
+    if (!signal.aborted) showPlayerMessage(err.message || '播放器初始化失败', 'error');
+  }
+}
+
+function attachStream(stream, video, signal) {
   const ready = () => {
+    if (signal.aborted || player.userPaused) return;
     video.play().catch(() => {});
     $('#playerStatus').textContent = '正在播放';
     $('#playerMessage').classList.add('is-hidden');
@@ -2144,7 +2146,7 @@ function playStream(stream) {
     bumpPlayerBar();
     startPlayWatchdog();
   };
-  video.addEventListener('playing', ready, { once: true });
+  video.addEventListener('playing', ready, { once: true, signal });
 
   if (stream.type === 'hls') {
     if (window.Hls && Hls.isSupported()) {
@@ -2166,6 +2168,7 @@ function playStream(stream) {
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, ready);
       hls.on(Hls.Events.ERROR, (_event, data) => {
+        if (signal.aborted) return;
         if (!data?.fatal) return void console.warn('[hls]', data?.details, data?.reason || '');
         if (player.clearing || player.reconnecting) return;
         // 抖音这类流的地址有效期有限，播久了会 manifest/分片失败；
@@ -2176,8 +2179,8 @@ function playStream(stream) {
       });
     } else {
       video.src = stream.url;
-      video.addEventListener('loadedmetadata', ready, { once: true });
-      video.addEventListener('error', () => showPlayerMessage('浏览器无法播放此 HLS 线路', 'error'), { once: true });
+      video.addEventListener('loadedmetadata', ready, { once: true, signal });
+      video.addEventListener('error', () => showPlayerMessage('浏览器无法播放此 HLS 线路', 'error'), { once: true, signal });
     }
   } else if (stream.type === 'flv' && window.mpegts && mpegts.isSupported()) {
     const flv = mpegts.createPlayer({ type: 'flv', isLive: true, url: stream.url }, {
@@ -2188,13 +2191,10 @@ function playStream(stream) {
       // 主线程一忙就供不上，画面「停住等一会儿再跳」。
       // 开回来让 mpegts 自己攒一段再喂，平稳得多；多出来的延迟用户已明确可接受。
       enableStashBuffer: true,
-      // 起播预缓冲按平台给：同一份 3MB 在不同码率下换算出的秒数差很多。
-      // 实测（家庭网络）：虎牙 3MB≈7s、斗鱼≈4.5s、B站原画≈2s、抖音原画常常 0.5~1.4s
-      // ——抖音码率最高且下发节奏最不均（同一房间缓冲能从 0.05s 跳到 18s），给厚一点。
-      stashInitialSize: STASH_BY_PLATFORM[state.currentRoom?.platform] || 3072,
+      // 保持现有 3–6 KiB 初始阈值，避免人为增加首帧等待。
+      stashInitialSize: STASH_BYTES_BY_PLATFORM[state.currentRoom?.platform] || 3072,
       lazyLoad: false,
       autoCleanupSourceBuffer: true,
-      liveBufferLatencyChasing: true,
       // 直接关掉 mpegts 自带的追帧：实测它不管把 maxLatency/minRemain 配成多少，
       // 都会把延迟压到 0~3 秒，缓冲薄得没有抗抖动空间，网络一抖就顿。
       // 直播第一优先是「不卡」，延迟稳定即可 —— 交给缓冲自然增长，
@@ -2205,7 +2205,7 @@ function playStream(stream) {
     flv.attachMediaElement(video);
     flv.load();
     flv.on(mpegts.Events.MEDIA_INFO, ready);
-    flv.on(mpegts.Events.ERROR, () => showPlayerMessage('FLV 线路中断，请点击「重连」', 'error'));
+    flv.on(mpegts.Events.ERROR, () => !signal.aborted && showPlayerMessage('FLV 线路中断，请点击「重连」', 'error'));
   } else {
     showPlayerMessage('当前浏览器不支持平台返回的播放格式', 'error');
   }
@@ -2217,7 +2217,7 @@ function setDanmakuOverlay(enabled) {
   // 「弹」字按钮：开启时高亮，关闭时压一道斜杠（样式在 CSS 里）
   $('#toggleOverlay').classList.toggle('is-on', enabled);
   $('#toggleOverlay').title = enabled ? '关闭悬浮弹幕' : '开启悬浮弹幕';
-  patchRoomPrefs(currentRoomKey(), { overlay: enabled });
+  if (!enabled) $('#danmakuOverlay').replaceChildren();
 }
 
 /* ---------------- 控制条弹出层 ---------------- */
@@ -2678,6 +2678,7 @@ async function init() {
     const value = $('#addInput').value.trim();
     if (value) addRoom(value);
   });
+  $('#roomGrid').addEventListener('click', removeCard);
   $('#searchInput').addEventListener('input', (event) => {
     state.query = event.target.value;
     renderRooms();
@@ -2690,7 +2691,10 @@ async function init() {
     location.hash = '#/';
   });
   $('#reloadPlayer').addEventListener('click', () => {
-    if (state.currentRoom) loadWatchRoom(state.currentRoom, { quality: player.quality });
+    if (state.currentRoom) {
+      player.userPaused = false;
+      loadWatchRoom(state.currentRoom, { quality: player.quality, fresh: true });
+    }
   });
   // 清晰度 + 线路合并成一个菜单：点选项直接切换，点按钮本身开合菜单
   $('#qualityBtn').addEventListener('click', () => togglePlayerPopover('qualityMenu'));
@@ -2745,9 +2749,9 @@ async function init() {
     if (event.key === 'Escape' && !$('#accountMask').hidden) closeAccounts();
   });
   // 桌面端登录成功后主进程会广播，这里刷新状态并重连当前房间解锁更高清楚度
-  window.livehub?.onAccountsChanged?.(async () => {
+  window.livehub?.onAccountsChanged?.(async (platform) => {
     await loadAccounts();
-    if (state.currentRoom && !$('#watchPage').hidden) {
+    if (state.currentRoom && state.currentRoom.platform === platform && !$('#watchPage').hidden) {
       loadWatchRoom(state.currentRoom, { quality: player.quality });
     }
   });
@@ -2758,7 +2762,7 @@ async function init() {
     // 取消静音时如果用户之前把音量拉到 0，给回一个默认值，不然还是听不见
     if (!video.muted && video.volume === 0) video.volume = 1;
     syncSoundUI();
-    if (!video.muted) video.play().catch(() => {});
+    if (!video.muted && !player.userPaused) video.play().catch(() => {});
   });
   $('#volumeRange').addEventListener('input', (event) => {
     const video = $('#watchVideo');
@@ -2770,6 +2774,7 @@ async function init() {
   });
   $('#togglePlay').addEventListener('click', () => {
     const video = $('#watchVideo');
+    player.userPaused = !video.paused;
     if (video.paused) video.play().catch(() => {});
     else video.pause();
   });
@@ -2799,12 +2804,14 @@ async function init() {
   window.addEventListener('resize', syncPlayerAspect);
   window.addEventListener('resize', () => { if (!$('#catalog')?.hidden) syncFavOverflow(); });
   setupPlayerBarAutoHide();
-  startLatencyProbe();
   loadDanmakuStyle();
   applyDanmakuStyle();
   syncDanmakuSettingsUI();
   bindPictureInPicture();
-  $('#toggleOverlay').addEventListener('click', () => setDanmakuOverlay(!player.overlay));
+  $('#toggleOverlay').addEventListener('click', () => {
+    setDanmakuOverlay(!player.overlay);
+    patchRoomPrefs(currentRoomKey(), { overlay: player.overlay });
+  });
   $('#toggleFullscreen').addEventListener('click', () => enterFullscreen());
   hijackVideoFullscreen();
   // 弹幕列表：点提示回到底部；自己滚回底部也要收起提示
@@ -2858,7 +2865,7 @@ async function init() {
   const needsRefresh = state.rooms.some(
     (room) => !room.lastChecked || Date.now() - room.lastChecked > 60_000,
   );
-  if (needsRefresh) refreshRooms({ silent: true });
+  if (needsRefresh && !state.currentRoom && !document.hidden) refreshRooms({ silent: true });
 
   setInterval(() => {
     if (document.hidden || !$('#watchPage').hidden) return;
@@ -2866,7 +2873,7 @@ async function init() {
   }, REFRESH_INTERVAL_MS);
 
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) return;
+    if (document.hidden || state.currentRoom) return;
     if (Date.now() - state.lastRefreshAt > 60_000) refreshRooms({ silent: true });
   });
 

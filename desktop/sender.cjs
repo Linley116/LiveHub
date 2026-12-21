@@ -356,6 +356,7 @@ function sendDanmaku({ platform, roomId, content }) {
 
   const entry = getSender(platform);
   const run = async () => {
+    let watcher;
     try {
       await ensureRoom(entry, roomId);
       if (await detectLoggedOut(entry)) {
@@ -368,7 +369,7 @@ function sendDanmaku({ platform, roomId, content }) {
       if (pre) return restrictedResult(conf, pre);
 
       const before = await collectNotices(entry);
-      const watcher = watchNotices(entry, before);
+      watcher = watchNotices(entry, before);
 
       const typed = await fillInput(entry, text);
       if (!typed || !String(typed).includes(text)) {
@@ -452,6 +453,8 @@ function sendDanmaku({ platform, roomId, content }) {
     } catch (err) {
       return { ok: false, error: err.message, code: err.sendCode || 'error' };
     } finally {
+      // 填写失败或页面关闭也要停止每 250ms 的轮询。
+      watcher?.stop();
       // 为了聚焦/渲染临时显示过的窗口，不管成没成功都藏回去
       if (!entry.win.isDestroyed() && entry.win.isVisible()) entry.win.hide();
     }
@@ -655,12 +658,13 @@ function watchNotices(entry, before) {
     for (const text of now) {
       if (!before.includes(text) && !seen.includes(text)) seen.push(text);
     }
-    if (!stopped) setTimeout(tick, 250);
+    if (!stopped) timer = setTimeout(tick, 250);
   };
-  setTimeout(tick, 250);
+  let timer = setTimeout(tick, 250);
   return {
     stop() {
       stopped = true;
+      clearTimeout(timer);
       return seen;
     },
   };
@@ -669,25 +673,6 @@ function watchNotices(entry, before) {
 /** 从「发送期间新出现」的文案里找门槛；找不到返回 null */
 function detectNewRestriction(fresh) {
   return matchRestriction(fresh || []);
-}
-
-/** 发送按钮是否被禁用 */
-async function diagnose(entry) {
-  const { win, conf } = entry;
-  return win.webContents
-    .executeJavaScript(`(() => {
-      const sels = ${JSON.stringify(conf.sendButtons)};
-      let disabled = null;
-      for (const s of sels) {
-        const el = document.querySelector(s);
-        if (!el) continue;
-        const cls = String(el.className && el.className.baseVal !== undefined ? el.className.baseVal : el.className || '');
-        disabled = /disabl/i.test(cls) || el.getAttribute('disabled') !== null || el.getAttribute('aria-disabled') === 'true';
-        break;
-      }
-      return { disabled };
-    })()`)
-    .catch(() => ({ disabled: null }));
 }
 
 /** 统一的失败信息：把「门槛类型」说清楚，再附上平台原文 */

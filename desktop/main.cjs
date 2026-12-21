@@ -143,7 +143,7 @@ async function syncAccount(platform) {
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.error || `同步失败（${res.status}）`);
-  mainWindow?.webContents.send('livehub:accounts-changed');
+  mainWindow?.webContents.send('livehub:accounts-changed', platform);
   return data;
 }
 
@@ -318,13 +318,15 @@ async function openLogin(platform, options = {}) {
   // 他自己关窗时下面的 closed 回调照样会把最新 cookie 同步过去。
   const hadAuthAtStart = await hasAuthCookie(platform).catch(() => false);
 
+  let loginSync;
   const timer = setInterval(async () => {
     if (win.isDestroyed()) return;
     try {
       if (!(await hasAuthCookie(platform))) return;
       if (hadAuthAtStart) return; // 打开前就登录着：留着窗口，不抢关
       clearInterval(timer);
-      await syncAccount(platform).catch((err) =>
+      loginSync = syncAccount(platform);
+      await loginSync.catch((err) =>
         console.error(`[accounts] ${platform} 同步失败:`, err.message),
       );
       setTimeout(() => {
@@ -340,13 +342,13 @@ async function openLogin(platform, options = {}) {
     clearTimeout(showFallback);
     stopAutoClick();
     loginWindows.delete(platform);
-    // 用户手动关窗也再同步一次，避免「登录了但没检测到」的情况
+    // 手动关窗补同步，自动关窗复用刚才的同步任务，避免反复重启播放器。
     try {
-      await syncAccount(platform);
+      const synced = await loginSync?.catch(() => null);
+      if (!synced) await syncAccount(platform);
     } catch {
       /* 没登录就静默跳过 */
     }
-    mainWindow?.webContents.send('livehub:accounts-changed');
   });
 
   win.loadURL(meta.loginUrl).catch((err) => {
@@ -367,7 +369,7 @@ async function logout(platform) {
   if (serverPort) {
     await fetch(`http://127.0.0.1:${serverPort}/api/accounts/${platform}`, { method: 'DELETE' });
   }
-  mainWindow?.webContents.send('livehub:accounts-changed');
+  mainWindow?.webContents.send('livehub:accounts-changed', platform);
   return { ok: true };
 }
 
@@ -439,6 +441,9 @@ async function createWindow(port) {
   await mainWindow.loadURL(`http://127.0.0.1:${port}/`);
 
   mainWindow.on('closed', () => {
+    // 隐藏页面会继续运行视频和弹幕，也会阻止 macOS 再次激活时重建主窗口。
+    shadow.closeAllShadows();
+    sender.closeAllSenders();
     mainWindow = null;
   });
 }

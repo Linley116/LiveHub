@@ -55,28 +55,19 @@ export async function resolve(roomId, opts = {}) {
   if (info.code !== 0) throw new Error(`房间信息获取失败：${info.message || info.code}`);
   const ri = info.data;
 
-  let anchor = '';
-  let avatar = '';
-  if (ri.uid) {
-    try {
-      const master = await getJSON(
-        `https://api.live.bilibili.com/live_user/v1/Master/info?uid=${ri.uid}`,
-        { jar, headers },
-      );
-      anchor = master?.data?.info?.uname || '';
-      avatar = master?.data?.info?.face || '';
-    } catch {
-      /* 主播信息非核心字段 */
-    }
-  }
+  // 主播资料与取流互不依赖，进房时并行请求。
+  const master = ri.uid ? getJSON(
+    `https://api.live.bilibili.com/live_user/v1/Master/info?uid=${ri.uid}`,
+    { jar, headers },
+  ).catch(() => null) : null;
 
   const result = {
     platform: 'bilibili',
     roomId: String(ri.room_id || realId),
     shortId: String(ri.short_id || ''),
     title: ri.title || '',
-    anchor,
-    avatar,
+    anchor: '',
+    avatar: '',
     cover: ri.user_cover || ri.keyframe || '',
     online: Number(ri.online || 0),
     live: ri.live_status === 1,
@@ -84,8 +75,16 @@ export async function resolve(roomId, opts = {}) {
     intro: ri.description || '',
     streams: [],
   };
-  if (!result.live) return result;
+  const [profile] = await Promise.all([
+    master,
+    result.live && !opts.metadataOnly ? resolveStreams(result, realId, opts, headers) : null,
+  ]);
+  result.anchor = profile?.data?.info?.uname || '';
+  result.avatar = profile?.data?.info?.face || '';
+  return result;
+}
 
+async function resolveStreams(result, realId, opts, headers) {
   const qn = Number(opts.qn) || 10000;
   const play = await getJSON(
     'https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo' +
@@ -164,7 +163,8 @@ export async function resolve(roomId, opts = {}) {
  * 实测 60 秒内停顿 10 次（缓冲甚至出现负值）；同房间换 FLV 后只有 1 次、
  * 缓冲能长到几十秒。直播场景下长连接的 FLV 明显更稳。
  */
-function rankStreams(list) {  const score = (s) => (s.codec === 'avc' ? 100 : 0) + (s.type === 'flv' ? 30 : 0) + (s.format === 'fmp4' ? 5 : 0);
+function rankStreams(list) {
+  const score = (s) => (s.codec === 'avc' ? 100 : 0) + (s.type === 'flv' ? 30 : 0) + (s.format === 'fmp4' ? 5 : 0);
   const sorted = [...list].sort((a, b) => b.qn - a.qn || score(b) - score(a));
   const seen = new Set();
   const out = [];
@@ -177,44 +177,44 @@ function rankStreams(list) {  const score = (s) => (s.codec === 'avc' ? 100 : 0)
   return out.slice(0, 12);
 }
 
-/**
- * 节点探测（借鉴 DTV 的「先验证再交付」）：B 站的 CDN 节点时不时有死的/半死的，
- * 用户手动换线点进去就是黑屏。这里对排在前面的 FLV 节点并行发一次探测——
- * 建连 + 读到第一块字节就算活，2.5s 超时。探测失败的挪到队尾（不删，
- * 手动选择的自由保留），探测请求头和代理转发用的完全一致，避免误判。
- */
+// 并行探测，按原有画质和线路优先级选出第一条可用线路。
+// 首选线路成功后立即取消其余探测，不等慢备用节点的 2.5 秒超时。
 async function verifyNodes(streams) {
-  const flvList = streams.filter((s) => s.type === 'flv').slice(0, 6);
-  if (flvList.length < 2) return streams;   // 就一条没得挑，别多此一举
-  const results = await Promise.all(
-    flvList.map(async (s) => {
-      const ac = new AbortController();
-      const timer = setTimeout(() => ac.abort(), 2500);
-      try {
-        const res = await fetch(s.url, {
-          headers: {
-            'User-Agent': UAS.web,
-            Referer: 'https://live.bilibili.com/',
-            Origin: 'https://live.bilibili.com',
-            Accept: '*/*',
-          },
-          redirect: 'follow',
-          signal: ac.signal,
-        });
-        if (!res.ok || !res.body) return [s, false];
-        const reader = res.body.getReader();
-        const first = await reader.read();
-        try { await reader.cancel(); } catch {}
-        return [s, !first.done && !!first.value?.length];
-      } catch {
-        return [s, false];
-      } finally {
-        clearTimeout(timer);
-      }
-    }),
-  );
-  const dead = new Set(results.filter(([, ok]) => !ok).map(([s]) => s));
+  const flv = streams.filter(s => s.type === 'flv').slice(0, 6);
+  if (flv.length < 2) return streams;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  const probes = flv.map(async (stream) => {
+    try {
+      const res = await fetch(stream.url, {
+        headers: {
+          'User-Agent': UAS.web,
+          Referer: REFERER,
+          Origin: 'https://live.bilibili.com',
+          Accept: '*/*',
+        },
+        redirect: 'follow',
+        signal: controller.signal,
+      });
+      if (!res.ok || !res.body) return false;
+      const reader = res.body.getReader();
+      const first = await reader.read();
+      reader.cancel().catch(() => {});
+      return !first.done && !!first.value?.length;
+    } catch {
+      return false;
+    }
+  });
+  const dead = new Set();
+  try {
+    for (const [i, probe] of probes.entries()) {
+      if (await probe) break;
+      dead.add(flv[i]);
+    }
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
   if (!dead.size) return streams;
-  console.error(`[bilibili] 节点探测：${dead.size}/${flvList.length} 个 FLV 节点无响应，已挪到队尾`);
-  return [...streams.filter((s) => !dead.has(s)), ...streams.filter((s) => dead.has(s))];
+  return [...streams.filter(s => !dead.has(s)), ...dead];
 }
