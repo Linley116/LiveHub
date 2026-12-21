@@ -1,0 +1,35 @@
+name: 报告故障
+description: 记录可复现的播放、弹幕、桌面端或数据异常
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: 这里的内容公开可见。请使用模拟数据，移除账号、Cookie、签名链接、本机路径和截图中的个人信息。
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境
+      placeholder: 版本或提交号、操作系统、桌面版或浏览器版、涉及的平台
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 从什么状态开始，执行了哪些操作，出现频率如何？
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: 实际结果
+      description: 描述可见现象和影响。可附已脱敏的错误信息。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期结果
+      description: 按相同步骤操作，看到什么结果就算修复？
+    validations:
+      required: true

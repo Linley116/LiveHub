@@ -1,0 +1,26 @@
+name: 功能或性能改进
+description: 记录希望改善的使用场景和验收方式
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: 请使用模拟数据。不要公开账号、Cookie、签名链接、本机路径或未脱敏的截图。
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与现状
+      description: 哪一步遇到了什么不便？性能问题请注明测试条件和当前耗时。
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 期望效果与验收方法
+      description: 如何验证改进有效？哪些现有行为需要保留？
+    validations:
+      required: true
+  - type: textarea
+    id: ideas
+    attributes:
+      label: 可选方案
+      description: 可以附上已尝试的方法、取舍或参考资料。
