@@ -724,29 +724,28 @@ function scheduleOfflineRetry(room) {
   }, 1000);
 }
 
-function clearPlayerEngine() {
+function clearPlayerEngine(leaving = false) {
   const video = $('#watchVideo');
   // 拆流时 removeAttribute('src') + load() 必然触发一次 error 事件，
   // 这不是播放故障。不挡住它，error 回调会立刻触发重连，
   // 重连又拆流又触发 error —— 每 2.5 秒转一圈，直播根本没法看。
   player.engineEvents?.abort();
+  player.engineEvents = null;
   clearTimeout(player.clearTimer);
   clearTimeout(player.recoverTimer);
-  player.clearing = true;
-  player.clearTimer = setTimeout(() => { player.clearing = false; }, 400);
+  clearTimeout(player.retryTimer);
+  clearTimeout(idleTimer);
+  player.clearing = !leaving;
+  if (!leaving) player.clearTimer = setTimeout(() => { player.clearing = false; }, 400);
   stopPlayWatchdog();
-  if (player.hls) {
-    player.hls.destroy();
-    player.hls = null;
-  }
-  if (player.flv) {
-    try {
-      player.flv.pause();
-      player.flv.unload();
-      player.flv.detachMediaElement();
-      player.flv.destroy();
-    } catch {}
-    player.flv = null;
+  // 引擎可能仅完成部分初始化。每一步都独立尝试，避免异常中断后续解绑。
+  const { hls, flv } = player;
+  player.hls = player.flv = null;
+  try { hls?.destroy(); } catch { console.warn('[player] HLS 销毁失败'); }
+  if (flv) {
+    for (const method of ['pause', 'unload', 'detachMediaElement', 'destroy']) {
+      try { flv[method](); } catch { console.warn('[player] FLV 清理失败', method); }
+    }
   }
   video.pause();
   video.removeAttribute('src');
@@ -756,7 +755,11 @@ function clearPlayerEngine() {
 function cancelWatchRequests() {
   player.requestId++;
   player.resolveController?.abort();
+  player.resolveController = null;
   clearTimeout(player.reconnectTimer);
+  clearTimeout(player.degradeTimer);
+  player.degrading = false;
+  player.degradeTask = null;
   player.reconnecting = false;
   player.lowBufferSince = 0;
   player.healthySince = 0;
@@ -770,7 +773,7 @@ function stopWatchRoom() {
   stopDanmaku();
   stopBufferController();
   stopStallProbe();
-  clearPlayerEngine();
+  clearPlayerEngine(true);
   player.streams = [];
   player.qualities = [];
   player.quality = '';
@@ -1672,7 +1675,8 @@ async function loadWatchRoom(room, options = {}) {
     // 虎牙自研取流偶尔会失败：提示原因并自动再试一次（不跳转到平台网页）
     if (room.platform === 'huya') {
       showQualityHint('虎牙直播流暂不可用，正在自动重试…');
-      setTimeout(() => {
+      clearTimeout(player.retryTimer);
+      player.retryTimer = setTimeout(() => {
         if (requestId === player.requestId && state.currentRoom?.key === room.key && !$('#watchPage').hidden) {
           player.shortStreams = 0;
           reconnectLiveStream('正在重连虎牙直播流…');
@@ -1871,11 +1875,11 @@ function startStallProbe() {
  */
 function startFrameProbe() {
   const video = $('#watchVideo');
-  player.frameStats = { since: Date.now(), frames: 0, over100: 0, over200: 0, maxGap: 0, last: 0 };
+  const st = { since: Date.now(), frames: 0, over100: 0, over200: 0, maxGap: 0, last: 0 };
+  player.frameStats = st;
   if (!video?.requestVideoFrameCallback) return;
   const onFrame = (now) => {
-    const st = player.frameStats;
-    if (!st) return;
+    if (player.frameStats !== st) return;
     if (st.last) {
       const gap = now - st.last;
       st.frames += 1;
@@ -1895,7 +1899,7 @@ function stopStallProbe() {
   diagTimer = null;
   diagPeriodic = null;
   const video = $('#watchVideo');
-  if (diagFrameId && video?.cancelVideoFrameCallback) {
+  if (diagFrameId != null && video?.cancelVideoFrameCallback) {
     try { video.cancelVideoFrameCallback(diagFrameId); } catch {}
   }
   diagFrameId = null;
@@ -2071,9 +2075,13 @@ function degradeQuality() {
   // 临时降档：不写偏好、不改用户设置，下次进来还是他自己选的清晰度
   player.quality = next.id;
   renderQualityControls();
-  Promise.resolve(loadWatchRoom(room, { quality: next.id })).finally(() => {
+  const task = loadWatchRoom(room, { quality: next.id });
+  player.degradeTask = task;
+  task.finally(() => {
+    if (player.degradeTask !== task) return;
+    player.degradeTask = null;
     // 给新档位一段稳定期，避免网络抖动时一路降到最低
-    setTimeout(() => { player.degrading = false; }, 20_000);
+    player.degradeTimer = setTimeout(() => { player.degrading = false; }, 20_000);
   });
 }
 
@@ -2115,7 +2123,8 @@ function handleFiniteStream(duration, note) {
     );
     player.shortStreams = 0;
     const requestId = player.requestId;
-    setTimeout(() => {
+    clearTimeout(player.retryTimer);
+    player.retryTimer = setTimeout(() => {
       if (requestId === player.requestId && state.currentRoom?.key === room.key && !$('#watchPage').hidden) {
         reconnectLiveStream('线路不稳定，正在重新连接…');
       }
@@ -2165,8 +2174,82 @@ async function playStream(stream) {
     if (signal.aborted) return;
     attachStream(stream, video, signal);
   } catch (err) {
-    if (!signal.aborted) showPlayerMessage(err.message || '播放器初始化失败', 'error');
+    if (signal.aborted) return;
+    clearPlayerEngine();
+    showPlayerMessage(err.message || '播放器初始化失败', 'error');
   }
+}
+
+// mpegts.js 的默认加载器在 Chrome 缓冲期间要等下一包才取消读取。
+// 直播停流时可能永远没有下一包，因此让本地 FLV 代理请求直接跟随引擎退出。
+function flvLoaderFor(engineSignal) {
+  const { BaseLoader, LoaderStatus, LoaderErrors } = mpegts;
+  return class LiveFlvLoader extends BaseLoader {
+    constructor(seekHandler) {
+      super('live-flv');
+      this.seekHandler = seekHandler;
+      this._needStash = true;
+    }
+    abort() {
+      this.controller?.abort();
+    }
+    destroy() {
+      this.abort();
+      super.destroy();
+    }
+    async open(source, range) {
+      this.abort();
+      if (engineSignal.aborted) return;
+      const controller = this.controller = new AbortController();
+      const { signal } = controller;
+      const cancel = () => controller.abort();
+      engineSignal.addEventListener('abort', cancel, { once: true });
+      this._status = LoaderStatus.kConnecting;
+      let reader;
+      try {
+        const { url, headers } = this.seekHandler.getConfig(source.url, range);
+        const res = await fetch(url, { headers, signal });
+        if (signal.aborted) return;
+        if (!res.ok || !res.body) {
+          controller.abort();
+          this._status = LoaderStatus.kError;
+          this.onError?.(LoaderErrors.HTTP_STATUS_CODE_INVALID, { code: res.status, msg: res.statusText });
+          return;
+        }
+        const length = Number(res.headers.get('content-length'));
+        if (length > 0) this.onContentLengthKnown?.(length);
+        reader = res.body.getReader();
+        let received = 0;
+        while (!signal.aborted) {
+          const { value, done } = await reader.read();
+          if (signal.aborted) return;
+          if (done) {
+            if (received < length) {
+              this._status = LoaderStatus.kError;
+              this.onError?.(LoaderErrors.EARLY_EOF, { code: -1, msg: 'FLV 流提前结束' });
+            } else {
+              this._status = LoaderStatus.kComplete;
+              this.onComplete?.(range.from, range.from + received - 1);
+            }
+            return;
+          }
+          this._status = LoaderStatus.kBuffering;
+          const start = range.from + received;
+          received += value.byteLength;
+          const chunk = value.byteLength === value.buffer.byteLength ? value.buffer : value.slice().buffer;
+          this.onDataArrival?.(chunk, start, received);
+        }
+      } catch (error) {
+        if (signal.aborted) return;
+        controller.abort();
+        this._status = LoaderStatus.kError;
+        this.onError?.(LoaderErrors.EXCEPTION, { code: -1, msg: error.message });
+      } finally {
+        reader?.releaseLock();
+        engineSignal.removeEventListener('abort', cancel);
+      }
+    }
+  };
 }
 
 function attachStream(stream, video, signal) {
@@ -2217,6 +2300,7 @@ function attachStream(stream, video, signal) {
     }
   } else if (stream.type === 'flv' && window.mpegts && mpegts.isSupported()) {
     const flv = mpegts.createPlayer({ type: 'flv', isLive: true, url: stream.url }, {
+      customLoader: flvLoaderFor(signal),
       // 注：mpegts 的 worker 在 Electron 渲染进程里同样建不起来（实测开了直接起播失败），
       // demux 只能留在主线程，所以高码率流的性能上限要靠在清晰度上让一步
       //
@@ -2424,6 +2508,7 @@ function syncPlayUI() {
 let idleTimer;
 /** 鼠标停下 2.6 秒后控制条隐身，别长期压着画面 */
 function bumpPlayerBar() {
+  if (!state.currentRoom) return;
   const stage = $('#watchPlayer');
   if (!stage) return;
   stage.classList.remove('is-idle');
