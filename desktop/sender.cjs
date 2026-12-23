@@ -7,6 +7,7 @@
 //
 // 每个平台复用一个隐藏窗口，窗口用 persist:<platform> 分区——和登录窗口同一个分区，
 // 所以用户在 LiveHub 里登录过一次就够了，不需要再传 cookie。
+const path = require('node:path');
 const { BrowserWindow, ipcMain } = require('electron');
 
 const PLATFORMS = {
@@ -106,6 +107,7 @@ function createSender(platform) {
     webPreferences: {
       // 和登录窗口同分区：登录态直接复用
       partition: `persist:${platform}`,
+      preload: path.join(__dirname, 'background-video.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
