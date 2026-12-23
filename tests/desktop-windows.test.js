@@ -1,0 +1,135 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { runInNewContext } from 'node:vm';
+
+const source = readFileSync(new URL('../desktop/main.cjs', import.meta.url), 'utf8');
+const require = createRequire(import.meta.url);
+
+// 运行主进程的窗口逻辑。模拟 Electron 生命周期，让 CI 无需图形环境或真实账号。
+function fixture() {
+  const windows = [], timers = new Map(), releases = [];
+  const app = Object.assign(new EventEmitter(), { whenReady: () => new Promise(() => {}) });
+  class Window extends EventEmitter {
+    constructor() {
+      super();
+      this.webContents = Object.assign(new EventEmitter(), { setWindowOpenHandler() {} });
+      windows.push(this);
+    }
+    isDestroyed() { return !!this.closed; }
+    close() { this.closed = true; this.emit('closed'); }
+    async loadURL() {
+      assert.ok(!this.closed);
+      this.loads = (this.loads || 0) + 1;
+    }
+  }
+  const deps = {
+    electron: { app, BrowserWindow: Window },
+    './shadow.cjs': { closeAllShadows: () => releases.push('shadow') },
+    './sender.cjs': { closeAllSenders: () => releases.push('sender') },
+  };
+  const schedule = (fn, ms) => { timers.set(fn, ms); return fn; };
+  const cancel = id => timers.delete(id);
+  const env = {
+    __dirname: '.', require: name => deps[name] ?? require(name),
+    setTimeout: schedule, clearTimeout: cancel, setInterval: schedule, clearInterval: cancel,
+  };
+  const api = runInNewContext(source + '\n({ createWindow, openLogin, loginWindows })', env);
+  let syncs = 0;
+  env.hasAuthCookie = async () => false;
+  env.syncAccount = async () => { syncs++; return { ok: true }; };
+  const poll = () => [...timers].find(([, ms]) => ms === 1200)?.[0];
+  return { ...api, env, windows, timers, releases, poll, syncs: () => syncs };
+}
+
+test('主文档重载、渲染进程退出和关窗均回收后台窗口，页内导航不受影响', async () => {
+  const { createWindow, windows, releases } = fixture();
+  await createWindow(0);
+  const [main] = windows;
+  main.webContents.emit('did-navigate-in-page');
+  assert.deepEqual(releases, []);
+  for (const event of ['did-navigate', 'did-navigate', 'render-process-gone']) {
+    main.webContents.emit(event);
+    assert.deepEqual(releases.splice(0), ['shadow', 'sender']);
+  }
+  main.close();
+  assert.deepEqual(releases, ['shadow', 'sender']);
+});
+
+test('初始登录态检查期间关窗，迟到的结果不会启动轮询或覆盖新窗口', async () => {
+  const { env, openLogin, windows, loginWindows, timers } = fixture();
+  const gate = Promise.withResolvers();
+  env.hasAuthCookie = () => gate.promise;
+  const opening = openLogin('douyin');
+  windows[0].close();
+  assert.equal(loginWindows.size, 0);
+  assert.equal(timers.size, 0);
+  env.hasAuthCookie = async () => false;
+  await openLogin('douyin');
+  gate.resolve(false);
+  await opening;
+  assert.equal(windows[0].loads, undefined);
+  assert.equal(loginWindows.get('douyin'), windows[1]);
+  windows[1].close();
+  assert.equal(timers.size, 0);
+});
+
+test('轮询等待期间手动关窗只同步一次，旧轮询不会重新安排关窗', async () => {
+  const { env, openLogin, windows, timers, poll, syncs } = fixture();
+  await openLogin('huya');
+  const gate = Promise.withResolvers();
+  env.hasAuthCookie = () => gate.promise;
+  const checking = poll()();
+  windows[0].close();
+  gate.resolve(true);
+  await checking;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(syncs(), 1);
+  assert.equal(timers.size, 0);
+});
+
+test('新登录成功后自动关窗，复用已完成的同步并释放全部定时器', async () => {
+  const { env, openLogin, windows, timers, poll, syncs, loginWindows } = fixture();
+  await openLogin('huya');
+  env.hasAuthCookie = async () => true;
+  await poll()();
+  const [close] = [...timers].find(([, ms]) => ms === 600);
+  timers.delete(close);
+  close();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(windows[0].closed);
+  assert.equal(syncs(), 1);
+  assert.equal(loginWindows.size, 0);
+  assert.equal(timers.size, 0);
+});
+
+test('打开前已有登录态时不自动关窗，手动关闭仍会同步', async () => {
+  const { env, openLogin, windows, timers, poll, syncs } = fixture();
+  env.hasAuthCookie = async () => true;
+  await openLogin('huya');
+  assert.equal(poll(), undefined);
+  assert.equal(windows[0].loads, 1);
+  windows[0].close();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(syncs(), 1);
+  assert.equal(timers.size, 0);
+});
+
+test('同步过程中手动关闭，不会留下延迟关窗任务', async () => {
+  const { env, openLogin, windows, timers, poll } = fixture();
+  await openLogin('huya');
+  const gate = Promise.withResolvers();
+  env.hasAuthCookie = async () => true;
+  let calls = 0;
+  env.syncAccount = () => { calls++; return gate.promise; };
+  const checking = poll()();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+  windows[0].close();
+  gate.resolve({ ok: true });
+  await checking;
+  assert.equal(calls, 1);
+  assert.equal(timers.size, 0);
+});
