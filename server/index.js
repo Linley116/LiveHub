@@ -9,6 +9,7 @@ import * as accounts from './accounts.js';
 import { proxyHandler, proxyURL } from './proxy.js';
 import { addRoom, getRoom, listRooms, removeRoom, reorderRooms, roomKey, updateRoom, updateRooms } from './store.js';
 import { listPrefs, patchPrefs } from './prefs.js';
+import { sanitizeFirstFrame } from './diagnostics.js';
 import { BACKLOG_MAX, DANMAKU_MAX_LENGTH, findEcho, getDanmakuStatus, ingestDanmaku, sendDanmaku, subscribe } from './danmaku/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -438,9 +439,11 @@ app.post('/api/diagnostics', async (req, res) => {
     const dir = process.env.LIVEHUB_DATA_DIR || path.join(ROOT, 'data');
     await fs.mkdir(dir, { recursive: true });
     const file = path.join(dir, 'diagnostics.jsonl');
+    const isFirstFrame = req.body?.kind === 'first_frame';
     // 卡顿时下载测速文件会和视频争带宽。默认只记本地指标，排障时可显式开启。
     let netKBs = null;
-    if (process.env.LIVEHUB_SPEED_TEST === '1' &&
+    if (!isFirstFrame &&
+        process.env.LIVEHUB_SPEED_TEST === '1' &&
         (req.body?.kind === 'freeze' || req.body?.kind === 'waiting') &&
         Date.now() - lastSpeedTestAt >= 60_000) {
       lastSpeedTestAt = Date.now();
@@ -454,7 +457,10 @@ app.post('/api/diagnostics', async (req, res) => {
     // at 保持 UTC（便于程序处理），另存一份本机时间，避免人工看日志时把 UTC 当成北京时间
     const now = new Date();
     const localAt = now.toLocaleString('zh-CN', { hour12: false }).replace(/\//g, '-');
-    const line = JSON.stringify({ at: now.toISOString(), localAt, netKBs, ...req.body }) + '\n';
+    const record = isFirstFrame
+      ? { at: now.toISOString(), localAt, ...sanitizeFirstFrame(req.body, PLATFORMS) }
+      : { at: now.toISOString(), localAt, netKBs, ...req.body };
+    const line = JSON.stringify(record) + '\n';
     await fs.appendFile(file, line);
     res.json({ ok: true });
   } catch (err) {

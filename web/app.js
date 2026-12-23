@@ -61,6 +61,7 @@ const player = {
   awaitingHealthyPlay: false,
   reconnectAttempt: 0,
   retryTimer: null,
+  firstFrameSession: null,
   // 用来区分「分片流结束」和「HLS 时长正常增长」
   lastDuration: -1,
   durationStableAt: 0,
@@ -280,8 +281,11 @@ function bindCreatorEvents() {
     const key = button.dataset.creator;
     button.addEventListener('click', () => {
       const target = pickCreatorRoom(key);
-      if (!target) return;
-      if (state.currentRoom?.key === target.key) return;     // 就是当前这个，别重连
+      if (!target || state.currentRoom?.key === target.key) {
+        clearPendingRoomSelect();
+        return;
+      }
+      markRoomSelect(target.key, 'sidebar');
       location.hash = `#/room/${encodeURIComponent(target.key)}`;
     });
     // 折叠态：文字没了，靠气泡补名字和当前直播标题
@@ -631,7 +635,7 @@ function renderCard(room) {
   const cardState = pending ? ' is-pending' : room.live ? ' is-live' : '';
 
   return `<article class="room-card${cardState}">
-    <a class="room-card-link" href="${escapeHTML(url)}" aria-label="在 LiveHub 内打开 ${escapeHTML(creator)} 的${escapeHTML(p.name)}直播间"></a>
+    <a class="room-card-link" href="${escapeHTML(url)}" data-room-key="${escapeHTML(room.key)}" aria-label="在 LiveHub 内打开 ${escapeHTML(creator)} 的${escapeHTML(p.name)}直播间"></a>
     <div class="room-cover">
       ${cover}
       <span class="platform-chip" style="--platform-color:${p.color}"><i></i>${escapeHTML(p.short)}</span>
@@ -667,6 +671,27 @@ function renderRooms() {
       ? '粘贴直播间链接，主播就会出现在左侧列表和这里的房间卡片中。'
       : '试试清空搜索词，或切换主播和平台筛选。';
   }
+}
+
+function handleRoomGridClick(event) {
+  if (event.target.closest('[data-remove]')) {
+    clearPendingRoomSelect();
+    return removeCard(event);
+  }
+  const link = event.target.closest('.room-card-link');
+  if (!link) return;
+  if (event.defaultPrevented || (event.button != null && event.button !== 0) ||
+      event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+    clearPendingRoomSelect();
+    return;
+  }
+  const key = link.dataset?.roomKey || decodeRouteKey(link.getAttribute('href'));
+  const room = key && state.rooms.find((item) => item.key === key);
+  if (!room || (state.currentRoom?.key === room.key && !$('#watchPage').hidden)) {
+    clearPendingRoomSelect();
+    return;
+  }
+  markRoomSelect(room.key, 'card');
 }
 
 async function removeCard(event) {
@@ -746,6 +771,7 @@ function clearPlayerEngine(leaving = false) {
   player.clearing = !leaving;
   if (!leaving) player.clearTimer = setTimeout(() => { player.clearing = false; }, 400);
   stopPlayWatchdog();
+  cancelFirstFrameProbe();
   // 引擎可能仅完成部分初始化。每一步都独立尝试，避免异常中断后续解绑。
   const { hls, flv } = player;
   player.hls = player.flv = null;
@@ -766,6 +792,7 @@ function clearRetryTimer() {
 }
 
 function cancelWatchRequests() {
+  clearFirstFrameSession();
   player.requestId++;
   player.resolveController?.abort();
   player.resolveController = null;
@@ -792,6 +819,7 @@ function stopWatchRoom() {
   stopDanmaku();
   stopBufferController();
   stopStallProbe();
+  clearPendingRoomSelect();
   clearPlayerEngine(true);
   player.streams = [];
   player.qualities = [];
@@ -861,9 +889,17 @@ function setWatchBackdrop(room) {
   node.classList.toggle('is-on', Boolean(cover));
 }
 
-async function enterWatchRoom(room) {
-  if (!room) return;
-  if (state.currentRoom?.key === room.key && !$('#watchPage').hidden) return;
+async function enterWatchRoom(room, routeMeta = null) {
+  if (!room) {
+    clearPendingRoomSelect();
+    return;
+  }
+  if (state.currentRoom?.key === room.key && !$('#watchPage').hidden) {
+    clearPendingRoomSelect();
+    return;
+  }
+  const startMeta = routeMeta || { origin: 'route', startAt: monotonicNow() };
+  clearPendingRoomSelect();
   cancelWatchRequests();
   const entryId = player.requestId;
   clearInterval(latencyTimer);
@@ -872,6 +908,7 @@ async function enterWatchRoom(room) {
   stopStallProbe();
   clearOfflineTimer();
   clearPlayerEngine();
+  player.firstFrameSession = createFirstFrameSession(room, startMeta);
   state.currentRoom = room;
   // 侧栏高亮跟着当前房间走。不动 state.selectedCreator——那是目录的筛选条件，
   // 改了会让「返回目录」落在一个只剩该主播的列表里。
@@ -918,6 +955,8 @@ async function enterWatchRoom(room) {
   player.diagBufferLow = 99;
   player.lastDuration = -1;
   player.durationStableAt = 0;
+  // 等待偏好期间，旧流的错误和网络恢复事件不能抢先开始新一轮取流。
+  player.resolving = true;
   await loadRoomPrefs();
   if (entryId !== player.requestId) return;
   applyRoomPrefs(room);
@@ -930,19 +969,25 @@ async function enterWatchRoom(room) {
   startLatencyProbe();
   startBufferController();
   startStallProbe();
-  loadWatchRoom(room);
+  loadWatchRoom(room, { fromEntry: true });
+}
+
+function decodeRouteKey(hash) {
+  const match = String(hash || '').match(/^#\/room\/(.+)$/);
+  if (!match) return null;
+  try { return decodeURIComponent(match[1]); } catch { return match[1]; }
 }
 
 async function handleRoute() {
-  const match = location.hash.match(/^#\/room\/(.+)$/);
-  if (!match) {
+  const key = decodeRouteKey(location.hash);
+  if (!key) {
+    clearPendingRoomSelect();
     if (state.currentRoom) stopWatchRoom();
     return;
   }
-  let key;
-  try { key = decodeURIComponent(match[1]); } catch { key = match[1]; }
+  const startMeta = consumeRoomSelect(key);
   const room = state.rooms.find((item) => item.key === key);
-  if (room) await enterWatchRoom(room);
+  if (room) await enterWatchRoom(room, startMeta);
   else {
     location.hash = '#/';
     toast('房间不存在，请从主播目录重新选择');
@@ -1607,6 +1652,24 @@ async function loadWatchRoom(room, options = {}) {
   const requestId = ++player.requestId;
   player.resolving = true;
   player.needsReconnect = false;
+  const activeSession = player.firstFrameSession;
+  const ffSession = activeSession && !activeSession.recorded && activeSession.roomKey === room.key
+    ? activeSession : null;
+  if (options.isReconnect) {
+    if (ffSession) {
+      ffSession.retried = true;
+      ffSession.retries += 1;
+      ffSession.attemptId += 1;
+      ffSession.resolveStartAt = null;
+      ffSession.resolveEndAt = null;
+      ffSession.protocol = '';
+    }
+  } else if (options.fromEntry) {
+    if (ffSession) ffSession.attemptId += 1;
+  } else {
+    clearFirstFrameSession();
+  }
+  const currentAttemptId = ffSession?.attemptId ?? 0;
   if (options.quality != null) player.quality = options.quality;
   if (!options.isReconnect && !options.fromOfflineRetry) {
     player.reconnectAttempt = 0;
@@ -1626,8 +1689,15 @@ async function loadWatchRoom(room, options = {}) {
     showPlayerMessage('正在获取直播流…');
 
     const url = resolveUrl(room, preferred);
+    const resolveStartAt = monotonicNow();
+    if (ffSession && player.firstFrameSession === ffSession && ffSession.attemptId === currentAttemptId) {
+      if (ffSession.firstResolveStartAt == null) ffSession.firstResolveStartAt = resolveStartAt;
+      ffSession.resolveStartAt = resolveStartAt;
+    }
     const data = await api(url + (options.fresh ? '&fresh=1' : ''), { signal: controller.signal });
     if (requestId !== player.requestId) return;
+    // 取流计时止于目标线路数据返回。更新房间资料和绘制界面属于后续阶段。
+    let linesReadyAt = monotonicNow();
     Object.assign(room, {
       title: data.title || room.title,
       anchor: data.anchor || room.anchor,
@@ -1647,6 +1717,7 @@ async function loadWatchRoom(room, options = {}) {
       live: room.live, online: room.online, lastChecked: room.lastChecked,
     });
     if (!data.live) {
+      clearFirstFrameSession();
       player.hostOffline = true;
       player.reconnectAttempt = 0;
       player.needsReconnect = false;
@@ -1685,9 +1756,12 @@ async function loadWatchRoom(room, options = {}) {
     const savedLine = room.platform === 'douyu' ? readRoomPrefs(room.key)?.line : 0;
     let hint = data.qualityNote || '';
     if (savedLine > 0) {
-      const extra = data.hasAlternates ? await loadDouyuLines(url, controller.signal) : [];
-      if (requestId !== player.requestId) return;
-      player.streams.push(...extra);
+      if (data.hasAlternates) {
+        const extra = await loadDouyuLines(url, controller.signal);
+        if (requestId !== player.requestId) return;
+        linesReadyAt = monotonicNow();
+        player.streams.push(...extra);
+      }
       const selected = player.streams.findIndex(s => s.lineIndex === savedLine);
       player.line = selected < 0 ? 0 : selected;
       if (selected < 0) hint = [hint, '上次选择的线路不可用，已改用主线路'].filter(Boolean).join(' · ');
@@ -1700,8 +1774,12 @@ async function loadWatchRoom(room, options = {}) {
     // 备用线路可以后台加载，主线路已经能独立报告播放故障。
     player.resolving = false;
     if (player.userPaused) {
+      clearFirstFrameSession();
       player.needsReconnect = true;
       return;
+    }
+    if (ffSession && player.firstFrameSession === ffSession && ffSession.attemptId === currentAttemptId) {
+      ffSession.resolveEndAt = linesReadyAt;
     }
     playStream(currentQualityStreams()[player.line]);
     if (data.hasAlternates && !savedLine) {
@@ -1716,16 +1794,21 @@ async function loadWatchRoom(room, options = {}) {
     showPlayerMessage(message, 'error');
     $('#watchLiveState').textContent = '连接失败';
     if (player.userPaused) {
+      clearFirstFrameSession();
       player.needsReconnect = true;
       return;
     }
     if (player.hostOffline) {
+      clearFirstFrameSession();
       scheduleOfflineRetry(room);
       return;
     }
     if (isRetryableResolveError(error)) {
+      if (ffSession && player.firstFrameSession === ffSession && !ffSession.recorded) ffSession.retried = true;
       const retryReason = room.platform === 'huya' ? '虎牙直播流暂不可用，正在自动重试…' : '网络连接异常，正在自动重试…';
       scheduleReconnectRetry(retryReason);
+    } else {
+      clearFirstFrameSession();
     }
   } finally {
     if (requestId === player.requestId) {
@@ -1742,6 +1825,7 @@ async function changeQuality(quality) {
   saveQualityPreference(room.platform, quality);
   patchRoomPrefs(room.key, { quality });
   if (player.qualityMode === 'local') {
+    clearFirstFrameSession();
     player.quality = quality;
     renderQualityControls();
     playStream(currentQualityStreams()[player.line]);
@@ -1904,6 +1988,9 @@ function handleNetworkOffline() {
   if (!state.currentRoom || $('#watchPage')?.hidden || player.hostOffline) return;
   clearRetryTimer();
   player.needsReconnect = true;
+  if (player.firstFrameSession && !player.firstFrameSession.recorded) {
+    player.firstFrameSession.retried = true;
+  }
   if (player.resolveController) {
     player.requestId++;
     player.resolveController.abort();
@@ -1943,7 +2030,8 @@ function bindPlaybackRecovery() {
   window.addEventListener('offline', handleNetworkOffline);
   window.addEventListener('online', handleNetworkOnline);
   $('#watchVideo').addEventListener('error', () => {
-    // 拆流时 video.load() 也会触发 error。
+    // 拆流时 video.load() 也会触发 error。只处理当前引擎的错误。
+    if (!player.engineEvents) return;
     const video = $('#watchVideo');
     if (!player.clearing || video.error?.code === 2) {
       reconnectLiveStream('播放出错，正在自动重连…');
@@ -1953,6 +2041,7 @@ function bindPlaybackRecovery() {
     const video = $('#watchVideo');
     player.userPaused = !video.paused;
     if (player.userPaused) {
+      clearFirstFrameSession();
       clearRetryTimer();
       video.pause();
     } else if (player.needsReconnect) {
@@ -2010,6 +2099,161 @@ function tunePlaybackRate() {
 const DIAG_SAMPLE_MS = 500;
 const DIAG_FREEZE_MS = 800;
 const DIAG_MAX = 60;          // 单次观看最多记这么多条，防刷
+const PENDING_SELECT_MAX_MS = 2000;
+
+let pendingRoomSelect = null;
+
+function monotonicNow() {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+const roundMs = (value) => Math.round(Math.max(0, Number(value) || 0) * 10) / 10;
+
+function clearPendingRoomSelect() {
+  pendingRoomSelect = null;
+}
+
+function markRoomSelect(key, origin) {
+  if (!key) {
+    pendingRoomSelect = null;
+    return;
+  }
+  pendingRoomSelect = { key, origin, at: monotonicNow() };
+}
+
+function consumeRoomSelect(key) {
+  const pending = pendingRoomSelect;
+  pendingRoomSelect = null;
+  const now = monotonicNow();
+  if (!pending || pending.key !== key) return { origin: 'route', startAt: now };
+  if (!Number.isFinite(pending.at) || now < pending.at || now - pending.at > PENDING_SELECT_MAX_MS) {
+    return { origin: 'route', startAt: now };
+  }
+  return { origin: pending.origin, startAt: pending.at };
+}
+
+function createFirstFrameSession(room, { origin = 'route', startAt = monotonicNow() } = {}) {
+  return {
+    roomKey: room.key,
+    platform: room.platform || 'unknown',
+    origin: origin === 'card' || origin === 'sidebar' ? origin : 'route',
+    startAt,
+    firstResolveStartAt: null,
+    resolveStartAt: null,
+    resolveEndAt: null,
+    protocol: '',
+    attemptId: 0,
+    retried: false,
+    retries: 0,
+    recorded: false,
+    frameId: null,
+    frameVideo: null,
+    cleanup: null,
+  };
+}
+
+function cancelFirstFrameProbe(session = player.firstFrameSession) {
+  if (!session) return;
+  if (session.frameId != null && typeof session.frameVideo?.cancelVideoFrameCallback === 'function') {
+    try { session.frameVideo.cancelVideoFrameCallback(session.frameId); } catch {}
+  }
+  session.frameId = null;
+  session.frameVideo = null;
+  if (session.cleanup) {
+    const cleanup = session.cleanup;
+    session.cleanup = null;
+    cleanup();
+  }
+}
+
+function clearFirstFrameSession() {
+  cancelFirstFrameProbe(player.firstFrameSession);
+  player.firstFrameSession = null;
+}
+
+function reportFirstFrame(session, method, firstFrameAt) {
+  if (!session || session.recorded || typeof fetch !== 'function') return;
+  session.recorded = true;
+  cancelFirstFrameProbe(session);
+  if (player.firstFrameSession === session) player.firstFrameSession = null;
+  if (!Number.isFinite(session.startAt) || !Number.isFinite(session.resolveEndAt)) return;
+  const firstResolveStart = Number.isFinite(session.firstResolveStartAt) ? session.firstResolveStartAt : session.resolveStartAt;
+  const resolveStart = Number.isFinite(session.resolveStartAt) ? session.resolveStartAt : session.resolveEndAt;
+  const payload = {
+    kind: 'first_frame',
+    platform: session.platform || 'unknown',
+    protocol: session.protocol === 'flv' || session.protocol === 'hls' ? session.protocol : 'unknown',
+    origin: session.origin === 'card' || session.origin === 'sidebar' ? session.origin : 'route',
+    method: method === 'rvfc' ? 'rvfc' : 'fallback',
+    retried: Boolean(session.retried),
+    retries: session.retries || 0,
+    prepMs: roundMs(firstResolveStart - session.startAt),
+    resolveMs: roundMs(session.resolveEndAt - resolveStart),
+    waitMs: roundMs(firstFrameAt - session.resolveEndAt),
+    totalMs: roundMs(firstFrameAt - session.startAt),
+  };
+  Promise.resolve(fetch('/api/diagnostics', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })).catch(() => {});
+}
+
+function armFirstFrameProbe(stream, video, signal) {
+  const session = player.firstFrameSession;
+  if (!session || session.recorded || !video || !state.currentRoom) return;
+  if (session.roomKey !== state.currentRoom.key) return;
+  if (stream.type !== 'flv' && stream.type !== 'hls') return;
+  cancelFirstFrameProbe(session);
+  session.protocol = stream.type;
+  const attemptId = session.attemptId;
+  const isCurrent = () =>
+    !signal.aborted &&
+    !session.recorded &&
+    player.firstFrameSession === session &&
+    session.attemptId === attemptId &&
+    !player.userPaused &&
+    !player.needsReconnect &&
+    state.currentRoom?.key === session.roomKey;
+
+  if (typeof video.requestVideoFrameCallback === 'function') {
+    session.frameVideo = video;
+    const frameId = video.requestVideoFrameCallback((now, metadata) => {
+      if (!isCurrent()) return;
+      // 优先取帧提交给合成器的时间，避免之前的主线程任务推迟回调执行而抬高耗时。
+      const observedAt = monotonicNow();
+      const valid = time => Number.isFinite(time) && time >= session.resolveEndAt && time <= observedAt;
+      const presentedAt = metadata?.presentationTime;
+      const firstFrameAt = valid(presentedAt) ? presentedAt : valid(now) ? now : observedAt;
+      reportFirstFrame(session, 'rvfc', firstFrameAt);
+    });
+    if (isCurrent()) session.frameId = frameId;
+    else if (frameId != null && typeof video.cancelVideoFrameCallback === 'function') {
+      try { video.cancelVideoFrameCallback(frameId); } catch {}
+    }
+    return;
+  }
+
+  // 降级采样：无 requestVideoFrameCallback 时，需同时满足 playing 且 readyState >= 2。
+  let hasPlaying = false;
+  const onFrameData = () => {
+    if (isCurrent() && hasPlaying && video.readyState >= 2) {
+      reportFirstFrame(session, 'fallback', monotonicNow());
+    }
+  };
+  const onPlaying = () => {
+    hasPlaying = true;
+    onFrameData();
+  };
+  session.cleanup = () => {
+    video.removeEventListener('playing', onPlaying);
+    video.removeEventListener('loadeddata', onFrameData);
+  };
+  video.addEventListener('playing', onPlaying, { signal });
+  video.addEventListener('loadeddata', onFrameData, { signal });
+}
 
 let diagTimer;
 let diagPeriodic;
@@ -2338,6 +2582,7 @@ async function playStream(stream) {
     attachStream(stream, video, signal);
   } catch (err) {
     if (signal.aborted) return;
+    clearFirstFrameSession();
     clearPlayerEngine();
     showPlayerMessage(err.message || '播放器初始化失败', 'error');
   }
@@ -2460,6 +2705,7 @@ function attachStream(stream, video, signal) {
       });
       hls.loadSource(stream.url);
       hls.attachMedia(video);
+      armFirstFrameProbe(stream, video, signal);
     } else {
       video.src = stream.url;
       video.addEventListener('loadedmetadata', ready, { once: true, signal });
@@ -2467,6 +2713,7 @@ function attachStream(stream, video, signal) {
         if (signal.aborted || player.userPaused) return;
         showPlayerMessage('浏览器无法播放此 HLS 线路', 'error');
       }, { once: true, signal });
+      armFirstFrameProbe(stream, video, signal);
     }
   } else if (stream.type === 'flv' && window.mpegts && mpegts.isSupported()) {
     const flv = mpegts.createPlayer({ type: 'flv', isLive: true, url: stream.url }, {
@@ -2504,7 +2751,9 @@ function attachStream(stream, video, signal) {
     });
     flv.attachMediaElement(video);
     flv.load();
+    armFirstFrameProbe(stream, video, signal);
   } else {
+    clearFirstFrameSession();
     showPlayerMessage('当前浏览器不支持平台返回的播放格式', 'error');
   }
 }
@@ -2977,7 +3226,7 @@ async function init() {
     const value = $('#addInput').value.trim();
     if (value) addRoom(value);
   });
-  $('#roomGrid').addEventListener('click', removeCard);
+  $('#roomGrid').addEventListener('click', handleRoomGridClick);
   $('#searchInput').addEventListener('input', (event) => {
     state.query = event.target.value;
     renderRooms();
@@ -2987,6 +3236,7 @@ async function init() {
     renderRooms();
   });
   $('#backToCatalog').addEventListener('click', () => {
+    clearPendingRoomSelect();
     location.hash = '#/';
   });
   $('#reloadPlayer').addEventListener('click', () => {
@@ -3007,6 +3257,7 @@ async function init() {
     const button = event.target.closest('[data-line]');
     if (!button) return;
     closePlayerPopovers();
+    clearFirstFrameSession();
     player.line = Number(button.dataset.line);
     const stream = currentQualityStreams()[player.line];
     patchRoomPrefs(currentRoomKey(), { line: stream?.lineIndex ?? player.line });
