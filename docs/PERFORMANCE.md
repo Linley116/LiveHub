@@ -35,7 +35,7 @@ FLV 测试只测标签拆包。原版每个小块到达都要重新复制前面�
 
 ## 后续优先级
 
-1. **真实播放基线。** 每个平台固定房间、网络、画质和线路，交替测试新旧版。分别记录点击到首帧的中位数与 P95、每小时等待秒数、掉帧数、重连成功率和进程总内存。至少覆盖两轮代理换线。当前诊断能记录等待和掉帧，仍缺点击到首帧的配对记录。
+1. **真实播放基线。** 每个平台固定房间、网络、画质和线路，交替测试新旧版。分别记录点击到首帧的中位数与 P95、每小时等待秒数、掉帧数、重连成功率和进程总内存。至少覆盖两轮代理换线。当前诊断已能记录点击到首帧、等待和掉帧。新旧版本在真实平台上的配对数据仍需采集。
 2. **斗鱼首帧。** 默认取流现已先返回主线路。用真实房间分别验证默认播放和恢复手动备用线路时的点击至首帧耗时。
 3. **高频切台与空闲资源。** 模拟 10 间房循环切换 1000 次，复用 10 条弹幕上游连接，最后一次离开 60 秒后归零。还需在真实桌面端长时间观察进程内存和后台流量。
 4. **大目录的绘制。** `web/app.js` 搜索和排序仍会重建整个可见卡片列表。先用 300 和 1,000 个房间记录输入到下一帧耗时，再判断是否引入可视区渲染。少量房间优先关注网络延迟。
@@ -131,3 +131,73 @@ FLV 测试只测标签拆包。原版每个小块到达都要重新复制前面�
 - 离线时退出房间，恢复联网后观察 3.5 秒，未新增解析请求。
 
 以上桌面测试未修改系统网络，也未连接真实直播平台。实际恢复时间取决于网络、平台解析和视频缓冲。日常回归可运行 `node --test tests/network-recovery.test.js`，该命令使用模拟时钟和播放引擎，不启动 Electron。
+
+## 播放器首帧耗时统计
+
+观看页通过 `/api/diagnostics` 把首帧记录写到本地 `diagnostics.jsonl`，不会触发公网测速。每次进房最多记录一条成功样本。未开播、起播失败或出帧前退出都不计入成功样本，因此这些耗时不能单独用来判断起播成功率。
+
+### 计时口径与字段
+
+| 字段 | 含义 |
+| --- | --- |
+| `origin` | `card` 从点击目录卡片起算，`sidebar` 从点击侧栏起算，`route` 从处理直接链接、前进或后退等路由起算 |
+| `protocol` | 播放协议，取值为 `flv`、`hls` 或 `unknown` |
+| `method` | `rvfc` 使用视频帧回调，优先取帧提交合成的时间。没有该 API 时，`fallback` 以收到 `playing` 且当前 `readyState >= 2` 近似判断 |
+| `retried`、`retries` | 首帧前是否发生重试或断网恢复，以及重试次数 |
+| `prepMs` | 从起点到首次发起解析请求，含路由切换和读取观看偏好 |
+| `resolveMs` | 从发起解析到所需线路数据返回，含等待手动选中的斗鱼备用线路。后台加载其他线路不计入 |
+| `waitMs` | 从所需线路数据返回到首帧，含更新界面、加载播放器脚本、建连、缓冲及解码 |
+| `totalMs` | 从起点到首帧，单位为毫秒 |
+
+各阶段保留一位小数。正常起播的 `totalMs` 约等于三个阶段之和。发生重试时，`resolveMs` 和 `waitMs` 只统计最终成功的一次，`totalMs` 包含此前失败和退避等待。提交合成与屏幕实际显示之间可能有延迟，降级样本应单独比较。
+
+### 计时准确性复测
+
+在隔离的 Electron 窗口中播放本地合成的 720p 视频，用同样的延迟注入方法对照首版采集逻辑与修正版。下表列出 HLS 目录点击场景的一次观测。每格分别为独立参考值和诊断记录值，单位为毫秒。
+
+| 注入条件与测量指标 | 首版参考值 / 记录值 | 修正版参考值 / 记录值 |
+| --- | ---: | ---: |
+| 解析返回后给界面绘制增加 125 ms，核对取流耗时 | 103.4 / 228.8 | 101.7 / 101.7 |
+| 同一帧中较早执行的回调占用主线程 125 ms，核对点击到首帧耗时 | 188.1 / 313.8 | 187.0 / 186.9 |
+
+取流参考值由请求前后独立计时得出，首帧参考值从触发点击前计到视频帧的 `presentationTime`。这些结果用于核对计时误差。实际起播速度还需要在相同网络和直播间下另行测试。
+
+另测 FLV 正常起播、HLS 首次解析返回 503 后重试、等待观看偏好时收到旧视频错误，以及无逐帧回调的降级采样。上述六组场景均经过目录进入、暂停再播、侧栏切台和退出。每组写入两条首帧记录，退出后代理连接均已关闭。未连接真实直播平台。
+
+### 按平台与协议汇总
+
+将 `DIAG_FILE` 设为本地日志路径。输出按平台、协议、计时起点、采样方法及是否重试分组。每组先列样本数，随后各阶段分别列中位数和 P95，单位为毫秒。
+
+```bash
+DIAG_FILE="data/diagnostics.jsonl" node --input-type=module -e '
+import fs from "node:fs";
+const file = process.env.DIAG_FILE;
+const groups = new Map();
+for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+  if (!line.trim()) continue;
+  const r = JSON.parse(line);
+  if (r.kind !== "first_frame") continue;
+  const key = [r.platform, r.protocol, r.origin, r.method, r.retried ? "retry" : "normal"].join(" | ");
+  if (!groups.has(key)) groups.set(key, { prep: [], resolve: [], wait: [], total: [] });
+  const g = groups.get(key);
+  g.prep.push(r.prepMs); g.resolve.push(r.resolveMs); g.wait.push(r.waitMs); g.total.push(r.totalMs);
+}
+const median = (arr) => {
+  if (!arr.length) return "-";
+  const s = [...arr].sort((a, b) => a - b);
+  const m = Math.floor(s.length / 2);
+  return (s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2).toFixed(1);
+};
+const p95 = (arr) => {
+  if (!arr.length) return "-";
+  const s = [...arr].sort((a, b) => a - b);
+  return s[Math.min(s.length - 1, Math.ceil(s.length * 0.95) - 1)].toFixed(1);
+};
+const fmt = (arr) => `${median(arr)}/${p95(arr)}`;
+for (const [key, g] of [...groups.entries()].sort()) {
+  console.log(`${key}  n=${g.total.length}  prep=${fmt(g.prep)}  resolve=${fmt(g.resolve)}  wait=${fmt(g.wait)}  total=${fmt(g.total)} ms`);
+}
+'
+```
+
+离线回归可运行 `node --test tests/first-frame.test.js`，覆盖计时拆分、降级、重复选择、切台迟到回调、首帧前重试、退出清理和白名单字段校验。
