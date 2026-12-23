@@ -312,36 +312,15 @@ async function openLogin(platform, options = {}) {
   });
 
   const stopAutoClick = autoOpenLoginPanel(win, platform);
+  let timer, closeTimer, loginSync;
 
-  // 打开前就已有登录态时不能自动关窗：用户点登录常常就是想换号或补登，
-  // 一检测到历史 cookie 就秒关会很莫名。这时保持开着让用户操作，
-  // 他自己关窗时下面的 closed 回调照样会把最新 cookie 同步过去。
-  const hadAuthAtStart = await hasAuthCookie(platform).catch(() => false);
-
-  let loginSync;
-  const timer = setInterval(async () => {
-    if (win.isDestroyed()) return;
-    try {
-      if (!(await hasAuthCookie(platform))) return;
-      if (hadAuthAtStart) return; // 打开前就登录着：留着窗口，不抢关
-      clearInterval(timer);
-      loginSync = syncAccount(platform);
-      await loginSync.catch((err) =>
-        console.error(`[accounts] ${platform} 同步失败:`, err.message),
-      );
-      setTimeout(() => {
-        if (!win.isDestroyed()) win.close();
-      }, 600);
-    } catch {
-      /* 页面还没加载完时忽略 */
-    }
-  }, 1200);
-
-  win.on('closed', async () => {
+  // 初始登录态检查也可能尚未返回就关窗，必须在第一次 await 前绑定清理。
+  win.once('closed', async () => {
     clearInterval(timer);
+    clearTimeout(closeTimer);
     clearTimeout(showFallback);
     stopAutoClick();
-    loginWindows.delete(platform);
+    if (loginWindows.get(platform) === win) loginWindows.delete(platform);
     // 手动关窗补同步，自动关窗复用刚才的同步任务，避免反复重启播放器。
     try {
       const synced = await loginSync?.catch(() => null);
@@ -351,7 +330,28 @@ async function openLogin(platform, options = {}) {
     }
   });
 
+  // 已登录时用户可能想换号，保留窗口直到手动关闭。
+  const hadAuthAtStart = await hasAuthCookie(platform).catch(() => false);
+  if (win.isDestroyed()) return { ok: true, closed: true };
+
+  if (!hadAuthAtStart) {
+    timer = setInterval(async () => {
+      const loggedIn = await hasAuthCookie(platform).catch(() => false);
+      if (!loggedIn || win.isDestroyed() || loginSync) return;
+      clearInterval(timer);
+      loginSync = syncAccount(platform);
+      await loginSync.catch((err) =>
+        console.error(`[accounts] ${platform} 同步失败:`, err.message),
+      );
+      if (win.isDestroyed()) return;
+      closeTimer = setTimeout(() => {
+        if (!win.isDestroyed()) win.close();
+      }, 600);
+    }, 1200);
+  }
+
   win.loadURL(meta.loginUrl).catch((err) => {
+    if (win.isDestroyed()) return;
     console.error(`[login] ${platform} 初始加载失败:`, err.message);
     clearTimeout(showFallback);
     markShown();
@@ -403,6 +403,11 @@ function appIconPath() {
   return candidates.find((file) => fs.existsSync(file)) || null;
 }
 
+function closeRoomWindows() {
+  shadow.closeAllShadows();
+  sender.closeAllSenders();
+}
+
 async function createWindow(port) {
   const iconPath = appIconPath();
   mainWindow = new BrowserWindow({
@@ -438,14 +443,15 @@ async function createWindow(port) {
     return { action: 'deny' };
   });
 
-  await mainWindow.loadURL(`http://127.0.0.1:${port}/`);
-
-  mainWindow.on('closed', () => {
-    // 隐藏页面会继续运行视频和弹幕，也会阻止 macOS 再次激活时重建主窗口。
-    shadow.closeAllShadows();
-    sender.closeAllSenders();
+  // 主文档重载或崩溃后，旧页面无法再请求关闭后台窗口。页内路由不触发 did-navigate。
+  mainWindow.webContents.on('did-navigate', closeRoomWindows);
+  mainWindow.webContents.on('render-process-gone', closeRoomWindows);
+  mainWindow.once('closed', () => {
+    closeRoomWindows();
     mainWindow = null;
   });
+
+  await mainWindow.loadURL(`http://127.0.0.1:${port}/`);
 }
 
 /**
@@ -525,8 +531,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', () => {
-  shadow.closeAllShadows();
-  sender.closeAllSenders();
+  closeRoomWindows();
   httpServer?.close();
   httpServer = null;
 });
