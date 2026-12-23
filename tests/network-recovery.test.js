@@ -1,0 +1,722 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+
+const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8').replace(/\ninit\(\);\s*$/, '');
+
+function makeNode() {
+  const target = new EventTarget();
+  const classes = new Set();
+  return Object.assign(target, {
+    textContent: '',
+    innerHTML: '',
+    value: '',
+    hidden: false,
+    disabled: false,
+    dataset: {},
+    style: { setProperty() {} },
+    classList: {
+      add(...names) { names.forEach(n => classes.add(n)); },
+      remove(...names) { names.forEach(n => classes.delete(n)); },
+      toggle(name, force) {
+        const on = force === undefined ? !classes.has(name) : Boolean(force);
+        if (on) classes.add(name); else classes.delete(name);
+        return on;
+      },
+      contains(name) { return classes.has(name); },
+    },
+    replaceChildren() {},
+    querySelector() { return makeNode(); },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+    setAttribute() {},
+    appendChild() {},
+    remove() {},
+  });
+}
+
+function createFixture({ online = true, onFetch, isDesktop = false } = {}) {
+  let now = 10_000;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const nodes = new Map();
+  const getNode = (sel) => {
+    if (!nodes.has(sel)) nodes.set(sel, makeNode());
+    return nodes.get(sel);
+  };
+  const messages = [];
+  const fetches = [];
+  let inFlightResolves = 0;
+  let maxInFlightResolves = 0;
+  const video = Object.assign(new EventTarget(), {
+    paused: false,
+    readyState: 4,
+    currentTime: 0,
+    duration: Infinity,
+    volume: 1,
+    muted: true,
+    currentSrc: '',
+    playCalls: 0,
+    pause() { this.paused = true; },
+    play() { this.playCalls++; this.paused = false; return Promise.resolve(); },
+    load() {},
+    removeAttribute() { this.currentSrc = ''; },
+  });
+  nodes.set('#watchVideo', video);
+
+  const win = Object.assign(new EventTarget(), {
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    livehub: isDesktop ? { isDesktop: true } : undefined,
+  });
+  const nav = { onLine: online };
+  const doc = {
+    hidden: false,
+    visibilityState: 'visible',
+    hasFocus: () => true,
+    documentElement: { dataset: {} },
+    querySelector: (sel) => getNode(sel),
+    querySelectorAll: () => [],
+    getElementById: (id) => getNode('#' + id),
+    addEventListener() {},
+    removeEventListener() {},
+    createElement: () => makeNode(),
+    head: { append() {} },
+  };
+  const schedule = (interval) => (fn, ms = 0) => {
+    const id = nextTimerId++;
+    timers.set(id, { id, fn, ms, at: now + ms, interval });
+    return id;
+  };
+  const cancel = (id) => timers.delete(id);
+
+  const defaultFetch = async (url) => {
+    if (url === '/api/prefs') return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    return new Response(JSON.stringify({ error: 'fetch failed' }), { status: 502, headers: { 'content-type': 'application/json' } });
+  };
+  const fetchImpl = async (url, options = {}) => {
+    const record = { url, at: now, signal: options.signal };
+    fetches.push(record);
+    const isResolve = String(url).startsWith('/api/resolve');
+    if (isResolve) {
+      inFlightResolves++;
+      maxInFlightResolves = Math.max(maxInFlightResolves, inFlightResolves);
+    }
+    try {
+      const handler = onFetch || defaultFetch;
+      return await handler(url, options, record);
+    } finally {
+      if (isResolve) inFlightResolves--;
+    }
+  };
+
+  class FakeEventSource extends EventTarget {
+    close() {}
+  }
+
+  const env = {
+    AbortController,
+    Event,
+    EventTarget,
+    Response,
+    Headers,
+    URL,
+    TypeError,
+    console: { log() {}, info() {}, warn() {}, error() {} },
+    queueMicrotask,
+    requestAnimationFrame: (fn) => fn(),
+    localStorage: { getItem: () => null, setItem() {} },
+    Date: { now: () => now },
+    devicePixelRatio: 1,
+    innerWidth: 1280,
+    innerHeight: 720,
+    navigator: nav,
+    window: win,
+    document: doc,
+    EventSource: FakeEventSource,
+    location: { hash: '' },
+    setTimeout: schedule(false),
+    clearTimeout: cancel,
+    setInterval: schedule(true),
+    clearInterval: cancel,
+    fetch: fetchImpl,
+  };
+
+  const exportsExpr = `({
+    player, state, loadWatchRoom, enterWatchRoom, stopWatchRoom,
+    playStream, reconnectLiveStream, handleFiniteStream, RECONNECT_MAX_ATTEMPTS,
+  })`;
+  const app = runInNewContext(source + '\n' + exportsExpr, env);
+  // 包装提示函数，便于断言用户可见状态
+  const origShowMessage = env.showPlayerMessage;
+  env.showPlayerMessage = (text, kind) => { messages.push({ text, kind, at: now }); return origShowMessage(text, kind); };
+  env.loadEngine = async () => {};
+  env.bindPlaybackRecovery();
+
+  const flush = async (turns = 6) => {
+    for (let i = 0; i < turns; i++) await new Promise(r => setImmediate(r));
+  };
+  const advanceBy = async (ms) => {
+    const target = now + ms;
+    while (true) {
+      const next = [...timers.values()]
+        .filter(t => t.at <= target)
+        .sort((a, b) => a.at - b.at || a.id - b.id)[0];
+      if (!next) break;
+      now = next.at;
+      if (next.interval) next.at += next.ms;
+      else timers.delete(next.id);
+      next.fn();
+      await flush();
+    }
+    now = target;
+    await flush();
+  };
+  const resolveCalls = () => fetches.filter(f => String(f.url).startsWith('/api/resolve'));
+
+  return {
+    ...app,
+    env,
+    win,
+    nav,
+    video,
+    timers,
+    messages,
+    resolveCalls,
+    getNode,
+    getMaxInFlightResolves: () => maxInFlightResolves,
+    getInFlightResolves: () => inFlightResolves,
+    flush,
+    advanceBy,
+  };
+}
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+}
+
+function installFakeFlv(env) {
+  const instances = [];
+  env.mpegts = env.window.mpegts = {
+    BaseLoader: class {},
+    ErrorTypes: { NETWORK_ERROR: 'NetworkError', MEDIA_ERROR: 'MediaError', OTHER_ERROR: 'OtherError' },
+    Events: { ERROR: 'error', MEDIA_INFO: 'media_info' },
+    isSupported: () => true,
+    createPlayer: () => {
+      const handlers = new Map();
+      const inst = {
+        destroyed: false,
+        attachMediaElement() {},
+        load() {},
+        pause() {},
+        unload() {},
+        detachMediaElement() {},
+        destroy() { this.destroyed = true; },
+        on(event, fn) { handlers.set(event, fn); },
+        emit(event, ...args) { handlers.get(event)?.(...args); },
+      };
+      instances.push(inst);
+      return inst;
+    },
+  };
+  return instances;
+}
+
+function installFakeHls(env) {
+  const instances = [];
+  class FakeHls {
+    static Events = { ERROR: 'error', MANIFEST_PARSED: 'manifest_parsed' };
+    static isSupported() { return true; }
+    constructor() {
+      this.handlers = new Map();
+      this.destroyed = false;
+      instances.push(this);
+    }
+    loadSource() {}
+    attachMedia() {}
+    on(event, fn) { this.handlers.set(event, fn); }
+    emit(event, ...args) { this.handlers.get(event)?.(...args); }
+    destroy() { this.destroyed = true; }
+  }
+  env.Hls = env.window.Hls = FakeHls;
+  return instances;
+}
+
+test('虎牙解析失败后在 1.5s 自动重试，不被 2.5s 节流和 8s 冷却拦截，并保留房间和画质', async () => {
+  let count = 0;
+  const f = createFixture({
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      count++;
+      if (count === 1) return jsonResponse({ error: 'huya resolve failed' }, 502);
+      return jsonResponse({
+        live: true,
+        quality: '2000',
+        qualities: [{ id: '2000', name: '高清' }],
+        streams: [{ type: 'flv', url: '/mock-huya.flv', name: '主线路' }],
+      });
+    },
+  });
+  installFakeFlv(f.env);
+  f.state.currentRoom = { platform: 'huya', roomId: '123', key: 'huya:123' };
+  f.player.quality = '2000';
+
+  await f.reconnectLiveStream('初始重连');
+  assert.equal(f.resolveCalls().length, 1);
+  assert.match(f.resolveCalls()[0].url, /platform=huya&room=123&ratio=2000&fresh=1/);
+
+  // 1499ms 时还未到重试时刻
+  await f.advanceBy(1499);
+  assert.equal(f.resolveCalls().length, 1);
+
+  // 到 1500ms 时必须真正触发重试（修复前被 2.5s 节流和 8s 冷却吞掉）
+  await f.advanceBy(1);
+  assert.equal(f.resolveCalls().length, 2);
+  assert.match(f.resolveCalls()[1].url, /platform=huya&room=123&ratio=2000&fresh=1/);
+  assert.equal(f.player.quality, '2000');
+  assert.equal(f.state.currentRoom.key, 'huya:123');
+
+  // 真正起播后重置退避计数
+  f.video.dispatchEvent(new Event('playing'));
+  assert.equal(f.player.reconnectAttempt, 0);
+  assert.equal(f.player.needsReconnect, false);
+  assert.equal(f.player.resolving, false);
+});
+
+test('解析返回 502 时按指数退避，404 不自动重试', async () => {
+  const f = createFixture({
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      return jsonResponse({ error: 'upstream unreachable' }, 502);
+    },
+  });
+  f.state.currentRoom = { platform: 'bilibili', roomId: '42', key: 'bilibili:42' };
+  f.player.quality = '10000';
+
+  await f.loadWatchRoom(f.state.currentRoom, { quality: '10000' });
+  const expectedDelays = [1500, 3000, 6000, 12000, 24000, 30000, 30000, 30000];
+  assert.equal(f.resolveCalls().length, 1);
+
+  for (let i = 0; i < expectedDelays.length; i++) {
+    const delay = expectedDelays[i];
+    await f.advanceBy(delay - 1);
+    assert.equal(f.resolveCalls().length, i + 1, `第 ${i + 1} 次重试不应提前触发`);
+    await f.advanceBy(1);
+    assert.equal(f.resolveCalls().length, i + 2, `第 ${i + 1} 次重试应在 ${delay}ms 后触发`);
+    assert.match(f.resolveCalls()[i + 1].url, /qn=10000/);
+  }
+
+  // 达到上限后停止自动重试，不再无限发请求或留下重试计时器
+  await f.advanceBy(120_000);
+  assert.equal(f.resolveCalls().length, 1 + f.RECONNECT_MAX_ATTEMPTS);
+  assert.equal(f.player.retryTimer, null);
+  assert.match(f.messages.at(-1).text, /多次重连失败/);
+
+  // 400/404 客户端错误不自动重试
+  const f404 = createFixture({
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      return jsonResponse({ error: '房间不存在' }, 404);
+    },
+  });
+  f404.state.currentRoom = { platform: 'bilibili', roomId: '99', key: 'bilibili:99' };
+  await f404.loadWatchRoom(f404.state.currentRoom);
+  await f404.advanceBy(60_000);
+  assert.equal(f404.resolveCalls().length, 1);
+  assert.equal(f404.player.retryTimer, null);
+});
+
+test('浏览器 offline/online 事件：离线暂停重试风暴，恢复后立即保留房间与画质重连', async () => {
+  let fail = false;
+  const f = createFixture({
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      if (fail) return jsonResponse({ error: 'offline' }, 502);
+      return jsonResponse({
+        live: true,
+        quality: '4',
+        qualities: [{ id: '4', name: '原画' }],
+        streams: [{ type: 'flv', url: '/mock.flv', name: '主线' }],
+      });
+    },
+  });
+  const flvs = installFakeFlv(f.env);
+  f.state.currentRoom = { platform: 'douyu', roomId: '888', key: 'douyu:888' };
+  f.player.quality = '4';
+  await f.playStream({ type: 'flv', url: '/mock.flv' });
+  await f.flush();
+
+  // 正常播放时无意义的 online 不打断播放
+  f.win.dispatchEvent(new Event('online'));
+  await f.flush();
+  assert.equal(f.resolveCalls().length, 0);
+
+  // 断网：离线期间 FLV 报网络错和反复调用 reconnectLiveStream 都不应发请求
+  fail = true;
+  f.nav.onLine = false;
+  f.win.dispatchEvent(new Event('offline'));
+  flvs[0].emit('error', 'NetworkError', 'NETWORK_EXCEPTION', { msg: 'net down' });
+  await f.reconnectLiveStream('manual retry while offline');
+  await f.advanceBy(60_000);
+  assert.equal(f.resolveCalls().length, 0);
+  assert.equal(f.player.retryTimer, null);
+  assert.equal(f.player.needsReconnect, true);
+
+  // 恢复联网：立刻重连且连续 online 抖动不并行堆积
+  fail = false;
+  f.nav.onLine = true;
+  f.win.dispatchEvent(new Event('online'));
+  f.win.dispatchEvent(new Event('online'));
+  f.win.dispatchEvent(new Event('online'));
+  await f.flush();
+  assert.equal(f.resolveCalls().length, 1);
+  assert.equal(f.getMaxInFlightResolves(), 1);
+  assert.match(f.resolveCalls()[0].url, /platform=douyu&room=888&rate=4&fresh=1/);
+});
+
+test('FLV 网络错误自动重连（非网络错误忽略），HLS 致命错误不被 clearing 吞掉', async () => {
+  const f = createFixture({
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      return jsonResponse({
+        live: true,
+        quality: '2',
+        qualities: [{ id: '2', name: '高清' }],
+        streams: [{ type: 'hls', url: '/mock.m3u8', name: 'HLS' }],
+      });
+    },
+  });
+  const flvs = installFakeFlv(f.env);
+  const hlss = installFakeHls(f.env);
+  f.state.currentRoom = { platform: 'douyin', roomId: '777', key: 'douyin:777' };
+  f.player.quality = '2';
+
+  await f.playStream({ type: 'flv', url: '/mock.flv' });
+  await f.flush();
+
+  // 非网络错误不触发自动重连
+  flvs[0].emit('error', 'MediaError', 'MEDIA_SOURCE_ERROR', { msg: 'bad codec' });
+  await f.flush();
+  assert.equal(f.resolveCalls().length, 0);
+
+  // FLV 网络错误触发自动重连
+  flvs[0].emit('error', 'NetworkError', 'NETWORK_EXCEPTION', { msg: 'connection reset' });
+  await f.flush();
+  assert.equal(f.resolveCalls().length, 1);
+
+  // 刚返回的新 HLS 流在 player.clearing 仍为 true 时立刻报致命错误，不能被吞掉
+  assert.equal(f.player.clearing, true);
+  assert.equal(hlss.length, 1);
+  hlss[0].emit('error', 'error', { fatal: true, type: 'networkError', details: 'manifestLoadError' });
+  await f.flush();
+  // 2.5s 节流窗口内会被调度而非丢弃
+  assert.ok(f.player.retryTimer !== null);
+  await f.advanceBy(2500);
+  assert.equal(f.resolveCalls().length, 2);
+});
+
+test('解析成功但起播前持续失败时保留退避计数，到达上限后停止', async () => {
+  const f = createFixture({
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      return jsonResponse({
+        live: true,
+        quality: '1',
+        qualities: [{ id: '1', name: '标清' }],
+        streams: [{ type: 'hls', url: '/broken.m3u8', name: 'HLS' }],
+      });
+    },
+  });
+  const hlss = installFakeHls(f.env);
+  f.state.currentRoom = { platform: 'douyin', roomId: '55', key: 'douyin:55' };
+
+  await f.loadWatchRoom(f.state.currentRoom);
+  await f.flush();
+  assert.equal(f.resolveCalls().length, 1);
+
+  // 每次解析成功但没触发 playing 就立刻 fatal error
+  for (let i = 0; i < f.RECONNECT_MAX_ATTEMPTS + 2; i++) {
+    const hls = hlss.at(-1);
+    hls.emit('error', 'error', { fatal: true, type: 'networkError', details: 'fragLoadError' });
+    await f.advanceBy(35_000);
+  }
+  // 初次取流、首次引擎故障立即重连，之后最多 8 次定时重试。
+  assert.equal(f.resolveCalls().length, 2 + f.RECONNECT_MAX_ATTEMPTS);
+  assert.equal(f.player.retryTimer, null);
+  assert.equal(f.getMaxInFlightResolves(), 1);
+});
+
+test('在途解析期间的多个故障事件不会并行堆积请求', async () => {
+  let resolvePending;
+  const f = createFixture({
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      return new Promise((resolve) => { resolvePending = resolve; });
+    },
+  });
+  installFakeFlv(f.env);
+  f.state.currentRoom = { platform: 'huya', roomId: '66', key: 'huya:66' };
+
+  const task = f.reconnectLiveStream('first');
+  await f.flush();
+  assert.equal(f.resolveCalls().length, 1);
+  assert.equal(f.getInFlightResolves(), 1);
+
+  // 并行触发多种重连来源
+  await f.reconnectLiveStream('second');
+  f.win.dispatchEvent(new Event('online'));
+  f.video.dispatchEvent(new Event('error'));
+  await f.flush();
+  assert.equal(f.resolveCalls().length, 1);
+  assert.equal(f.getMaxInFlightResolves(), 1);
+
+  resolvePending(jsonResponse({
+    live: true,
+    streams: [{ type: 'flv', url: '/ok.flv' }],
+  }));
+  await task;
+  await f.flush();
+  assert.equal(f.resolveCalls().length, 1);
+});
+
+test('退出、切台、手动暂停后不误播且不留重试计时器，旧任务不能干扰当前房间', async () => {
+  let resolveRoomA;
+  const f = createFixture({
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      if (String(url).includes('room=A')) {
+        return new Promise((resolve) => { resolveRoomA = resolve; });
+      }
+      return jsonResponse({ error: 'temp fail' }, 502);
+    },
+  });
+  const flvs = installFakeFlv(f.env);
+
+  // 1) 切台：A 房间在途解析不能干扰 B 房间
+  await f.enterWatchRoom({ platform: 'huya', roomId: 'A', key: 'huya:A' });
+  await f.flush();
+  const roomAPromise = f.resolveCalls().length;
+  assert.equal(roomAPromise, 1);
+  await f.enterWatchRoom({ platform: 'douyu', roomId: 'B', key: 'douyu:B' });
+  await f.flush();
+  // A 房间迟到返回 live: true，不能播放或改写 B 房间
+  resolveRoomA(jsonResponse({
+    live: true,
+    streams: [{ type: 'flv', url: '/roomA.flv' }],
+  }));
+  await f.flush();
+  assert.equal(f.state.currentRoom.key, 'douyu:B');
+  assert.equal(flvs.length, 0);
+
+  // 2) 手动暂停：清除重试计时器，后续 online / error 不自动恢复
+  f.video.paused = false;
+  f.getNode('#togglePlay').dispatchEvent(new Event('click'));
+  assert.equal(f.player.userPaused, true);
+  assert.equal(f.player.retryTimer, null);
+  const callsBeforePauseEvents = f.resolveCalls().length;
+  f.win.dispatchEvent(new Event('offline'));
+  f.win.dispatchEvent(new Event('online'));
+  f.video.dispatchEvent(new Event('error'));
+  await f.advanceBy(60_000);
+  assert.equal(f.resolveCalls().length, callsBeforePauseEvents);
+  assert.equal(f.player.retryTimer, null);
+
+  // 3) 退出房间：清理所有重试与后台计时器，online 不触发请求
+  f.player.userPaused = false;
+  f.stopWatchRoom();
+  assert.equal(f.timers.size, 0);
+  f.win.dispatchEvent(new Event('online'));
+  await f.advanceBy(60_000);
+  assert.equal(f.resolveCalls().length, callsBeforePauseEvents);
+});
+
+test('主播下播走原有 30 秒倒计时逻辑，网络波动或瞬时 502 不抢占为错误重连', async () => {
+  let step = 0;
+  const f = createFixture({
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      step++;
+      if (step === 1) return jsonResponse({ live: false, title: '未开播' });
+      if (step === 2) return jsonResponse({ error: 'network blip' }, 502);
+      return jsonResponse({
+        live: true,
+        streams: [{ type: 'flv', url: '/live-again.flv' }],
+      });
+    },
+  });
+  installFakeFlv(f.env);
+  f.state.currentRoom = { platform: 'huya', roomId: '101', key: 'huya:101' };
+
+  await f.loadWatchRoom(f.state.currentRoom);
+  assert.equal(f.player.hostOffline, true);
+  assert.equal(f.player.retryTimer, null);
+  assert.match(f.getNode('#playerMessageText').textContent, /主播当前未开播 · 30 秒后自动重试/);
+
+  // offline -> online 不抢占下播倒计时
+  f.win.dispatchEvent(new Event('offline'));
+  f.win.dispatchEvent(new Event('online'));
+  await f.flush();
+  assert.equal(f.resolveCalls().length, 1);
+
+  // 30 秒后轮询遇到瞬时 502，仍保持下播 30 秒重试，不会退化成 1.5s 错误重试
+  await f.advanceBy(30_000);
+  assert.equal(f.resolveCalls().length, 2);
+  assert.equal(f.player.hostOffline, true);
+  assert.equal(f.player.retryTimer, null);
+
+  // 再过 30 秒轮询成功开播，自动恢复播放
+  await f.advanceBy(30_000);
+  assert.equal(f.resolveCalls().length, 3);
+  assert.equal(f.player.hostOffline, false);
+  assert.ok(f.player.flv !== null);
+});
+
+test('短流稳定重试（900ms）不被重连节流或冷却吞掉', async () => {
+  const f = createFixture({
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      return jsonResponse({
+        live: true,
+        quality: '0',
+        qualities: [{ id: '0', name: '原画' }],
+        streams: [{ type: 'flv', url: '/short.flv' }],
+      });
+    },
+  });
+  installFakeFlv(f.env);
+  f.state.currentRoom = { platform: 'huya', roomId: '303', key: 'huya:303' };
+
+  await f.reconnectLiveStream('初始连接');
+  assert.equal(f.resolveCalls().length, 1);
+
+  f.player.shortStreams = 4;
+  f.handleFiniteStream(15);
+  await f.advanceBy(899);
+  assert.equal(f.resolveCalls().length, 1);
+  await f.advanceBy(1);
+  assert.equal(f.resolveCalls().length, 2);
+});
+
+test('手动重连替换旧计时器，新的失败仍能继续重试，重复 online 不跳过退避', async () => {
+  const f = createFixture();
+  const room = f.state.currentRoom = { platform: 'huya', roomId: '1', key: 'huya:1' };
+  await f.loadWatchRoom(room);
+  const firstTimer = f.player.retryTimer;
+  await f.loadWatchRoom(room, { fresh: true });
+  assert.ok(f.timers.has(f.player.retryTimer));
+  assert.ok(!f.timers.has(firstTimer));
+  await f.advanceBy(1500);
+  assert.equal(f.resolveCalls().length, 3);
+  f.win.dispatchEvent(new Event('offline'));
+  f.win.dispatchEvent(new Event('online'));
+  await f.flush();
+  assert.equal(f.resolveCalls().length, 4);
+  f.win.dispatchEvent(new Event('online'));
+  await f.advanceBy(1499);
+  assert.equal(f.resolveCalls().length, 4);
+  await f.advanceBy(1);
+  assert.equal(f.resolveCalls().length, 5);
+});
+
+test('斗鱼备用线路仍在请求时，主线路网络故障也能重连', async () => {
+  let extraSignal;
+  const f = createFixture({
+    onFetch: async (url, { signal }) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      if (url.includes('lines=extra')) {
+        extraSignal = signal;
+        return new Promise(resolve => signal.addEventListener('abort', () => resolve(jsonResponse({}))));
+      }
+      return jsonResponse({
+        live: true, hasAlternates: !url.includes('fresh=1'),
+        streams: [{ type: 'flv', url: '/primary.flv' }],
+      });
+    },
+  });
+  const flvs = installFakeFlv(f.env);
+  f.state.currentRoom = { platform: 'douyu', roomId: '2', key: 'douyu:2' };
+  const pending = f.loadWatchRoom(f.state.currentRoom);
+  await f.flush();
+  flvs[0].emit('error', 'NetworkError');
+  await f.flush();
+  assert.ok(extraSignal.aborted);
+  await pending;
+  assert.equal(flvs.length, 2);
+  assert.match(f.resolveCalls().at(-1).url, /fresh=1/);
+});
+
+test('断网时进房等待联网，暂停期间不误播，点击继续才重新取流', async () => {
+  const f = createFixture({
+    online: false,
+    onFetch: async url => url === '/api/prefs' ? jsonResponse({}) :
+      jsonResponse({ live: true, streams: [{ type: 'flv', url: '/online.flv' }] }),
+  });
+  installFakeFlv(f.env);
+  f.state.currentRoom = { platform: 'huya', roomId: '3', key: 'huya:3' };
+  await f.loadWatchRoom(f.state.currentRoom);
+  assert.equal(f.resolveCalls().length, 0);
+  f.nav.onLine = true;
+  f.win.dispatchEvent(new Event('online'));
+  await f.flush();
+  f.video.dispatchEvent(new Event('playing'));
+  assert.equal(f.resolveCalls().length, 1);
+  f.getNode('#togglePlay').dispatchEvent(new Event('click'));
+  f.win.dispatchEvent(new Event('offline'));
+  f.win.dispatchEvent(new Event('online'));
+  await f.advanceBy(60_000);
+  assert.ok(f.video.paused);
+  assert.equal(f.resolveCalls().length, 1);
+  f.getNode('#togglePlay').dispatchEvent(new Event('click'));
+  await f.flush();
+  assert.equal(f.resolveCalls().length, 2);
+});
+
+test('切换画质时 fetch 失败，自动重试使用刚选的画质', async () => {
+  const f = createFixture({ onFetch: async url => {
+    if (url === '/api/prefs') return jsonResponse({});
+    throw new TypeError('Failed to fetch');
+  } });
+  f.state.currentRoom = { platform: 'bilibili', roomId: '4', key: 'bilibili:4' };
+  f.player.quality = '150';
+  await f.loadWatchRoom(f.state.currentRoom, { quality: '400' });
+  await f.advanceBy(1500);
+  assert.match(f.resolveCalls()[1].url, /qn=400&fresh=1/);
+});
+
+test('反复断开和恢复会合并重连，取消的定时器不消耗重试次数', async () => {
+  const f = createFixture();
+  f.state.currentRoom = { platform: 'huya', roomId: '5', key: 'huya:5' };
+  for (let i = 0; i < 15; i++) {
+    f.win.dispatchEvent(new Event('offline'));
+    f.win.dispatchEvent(new Event('online'));
+    await f.advanceBy(100);
+  }
+  assert.equal(f.resolveCalls().length, 1);
+  await f.advanceBy(999);
+  assert.equal(f.resolveCalls().length, 1);
+  await f.advanceBy(1);
+  assert.equal(f.resolveCalls().length, 2);
+  assert.equal(f.player.reconnectAttempt, 1);
+});
+
+test('解析中断网会取消请求，迟到的结果不覆盖恢复后的播放', async () => {
+  let finish;
+  const f = createFixture({ onFetch: async url => {
+    if (url === '/api/prefs') return jsonResponse({});
+    if (!url.includes('fresh=1')) return new Promise(resolve => { finish = resolve; });
+    return jsonResponse({ live: true, streams: [{ type: 'flv', url: '/recovered.flv' }] });
+  } });
+  const flvs = installFakeFlv(f.env);
+  f.state.currentRoom = { platform: 'huya', roomId: '6', key: 'huya:6' };
+  const pending = f.loadWatchRoom(f.state.currentRoom);
+  await f.flush();
+  f.win.dispatchEvent(new Event('offline'));
+  assert.ok(f.resolveCalls()[0].signal.aborted);
+  f.win.dispatchEvent(new Event('online'));
+  await f.flush();
+  finish(jsonResponse({ live: false }));
+  await pending;
+  assert.equal(f.player.hostOffline, false);
+  assert.equal(flvs.length, 1);
+  assert.equal(f.player.flv, flvs[0]);
+});
