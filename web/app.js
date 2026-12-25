@@ -59,6 +59,10 @@ const player = {
   networkOffline: false,
   hostOffline: false,
   awaitingHealthyPlay: false,
+  autoplayBlocked: false,
+  stallRetry: false,
+  stallState: null,
+  playSeq: 0,
   reconnectAttempt: 0,
   retryTimer: null,
   firstFrameSession: null,
@@ -772,6 +776,9 @@ function clearPlayerEngine(leaving = false) {
   if (!leaving) player.clearTimer = setTimeout(() => { player.clearing = false; }, 400);
   stopPlayWatchdog();
   cancelFirstFrameProbe();
+  player.stallState = null;
+  player.autoplayBlocked = false;
+  player.playSeq++;
   // 引擎可能仅完成部分初始化。每一步都独立尝试，避免异常中断后续解绑。
   const { hls, flv } = player;
   player.hls = player.flv = null;
@@ -805,6 +812,9 @@ function cancelWatchRequests() {
   player.needsReconnect = false;
   player.hostOffline = false;
   player.awaitingHealthyPlay = false;
+  player.autoplayBlocked = false;
+  player.stallRetry = false;
+  player.playSeq++;
   player.reconnectAttempt = 0;
   player.lowBufferSince = 0;
   player.healthySince = 0;
@@ -1884,7 +1894,7 @@ function startPlayWatchdog() {
       return;
     }
 
-    if (video.paused && video.readyState >= 3) video.play().catch(() => {});
+    if (video.paused && video.readyState >= 3 && !player.autoplayBlocked) video.play().catch(() => {});
 
     const edge = liveEdgeOf(video);
     if (!edge) { player.lastTime = video.currentTime; return; }
@@ -2029,6 +2039,9 @@ function handleNetworkOnline() {
 function bindPlaybackRecovery() {
   window.addEventListener('offline', handleNetworkOffline);
   window.addEventListener('online', handleNetworkOnline);
+  if (typeof document?.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', handleVisibilityChangeForStall);
+  }
   $('#watchVideo').addEventListener('error', () => {
     // 拆流时 video.load() 也会触发 error。只处理当前引擎的错误。
     if (!player.engineEvents) return;
@@ -2040,15 +2053,39 @@ function bindPlaybackRecovery() {
   $('#togglePlay').addEventListener('click', () => {
     const video = $('#watchVideo');
     player.userPaused = !video.paused;
+    player.autoplayBlocked = false;
     if (player.userPaused) {
+      player.playSeq++;
       clearFirstFrameSession();
       clearRetryTimer();
       video.pause();
     } else if (player.needsReconnect) {
+      player.playSeq++;
       player.reconnectAttempt = 0;
+      player.stallRetry = false;
       reconnectLiveStream('正在重新连接直播流…', { force: true });
     } else {
-      video.play().catch(() => {});
+      resetStallWindow();
+      const signal = player.engineEvents?.signal;
+      const roomKey = state.currentRoom?.key;
+      const requestId = player.requestId;
+      const playSeq = ++player.playSeq;
+      const playPromise = video.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch((err) => {
+          if (
+            signal?.aborted ||
+            player.userPaused ||
+            playSeq !== player.playSeq ||
+            requestId !== player.requestId ||
+            state.currentRoom?.key !== roomKey
+          ) return;
+          if (err?.name === 'NotAllowedError') {
+            player.autoplayBlocked = true;
+            showPlayerMessage('浏览器阻止了自动播放，请点击播放');
+          }
+        });
+      }
     }
   });
 }
@@ -2255,6 +2292,222 @@ function armFirstFrameProbe(stream, video, signal) {
   video.addEventListener('loadeddata', onFrameData, { signal });
 }
 
+// 黑屏与假死检测阈值（基于单调时钟，复用现有 500ms 采样与 rVFC 回调，不新增竞争定时器）
+const STALL_STARTUP_GRACE_MS = 12_000; // 起播宽限：拿到线路后长时间无视频帧
+const STALL_FREEZE_MS = 10_000;        // 起播后持续停滞
+const STALL_FRAME_STUCK_MS = 10_000;   // 播放头仍前进但视频帧停止更新
+const STALL_SLEEP_GAP_MS = 5_000;      // 睡眠唤醒或后台节流引起的时钟突跳
+const STALL_RECOVERY_FRAMES = 4;       // 持续恢复需连续收到足够的有效帧信号
+const STALL_RECOVERY_MS = 3_000;       // 持续出帧的最短观察时间
+const STALL_RECOVERY_MAX_GAP_MS = 1_500; // 容许低帧率及采样抖动，超过间隔只重新观察
+const STALL_RECOVERY_ADVANCE_S = 1.0;  // 持续恢复需播放时间稳定推进
+
+function isDocumentHidden() {
+  return typeof document !== 'undefined' && (document.hidden || document.visibilityState === 'hidden');
+}
+
+function readRenderedVideoFrames(video) {
+  if (typeof video?.getVideoPlaybackQuality !== 'function') return null;
+  try {
+    const quality = video.getVideoPlaybackQuality();
+    const total = quality?.totalVideoFrames;
+    if (!Number.isFinite(total) || total < 0) return null;
+    const dropped = Number.isFinite(quality?.droppedVideoFrames) && quality.droppedVideoFrames >= 0
+      ? quality.droppedVideoFrames
+      : 0;
+    return Math.max(0, total - dropped);
+  } catch {
+    return null;
+  }
+}
+
+function armStallMonitor(video, signal) {
+  const now = monotonicNow();
+  const wallNow = Date.now();
+  const qualityFrames = readRenderedVideoFrames(video);
+  const hasRvfc = typeof video?.requestVideoFrameCallback === 'function';
+  const hasQuality = qualityFrames !== null;
+  const currentTime = Number(video?.currentTime) || 0;
+  player.stallState = {
+    signal,
+    video,
+    roomKey: state.currentRoom?.key || '',
+    observeFrom: now,
+    lastTickAt: now,
+    lastWallAt: wallNow,
+    lastProgressAt: now,
+    lastFrameAt: now,
+    startTime: currentTime,
+    lastTime: currentTime,
+    lastQualityFrames: qualityFrames,
+    hasRvfc,
+    hasQuality,
+    hasFrameApi: hasRvfc || hasQuality,
+    hasFrame: false,
+    hasTimeAdvance: false,
+    recoveryStartAt: null,
+    recoveryStartTime: currentTime,
+    recoveryFrames: 0,
+    wasHidden: isDocumentHidden(),
+    triggered: false,
+  };
+}
+
+function resetStallWindow(now = monotonicNow()) {
+  const st = player.stallState;
+  if (!st) return;
+  st.observeFrom = now;
+  st.lastTickAt = now;
+  st.lastWallAt = Date.now();
+  st.lastProgressAt = now;
+  st.lastFrameAt = now;
+  const currentTime = Number(st.video?.currentTime) || 0;
+  st.lastTime = currentTime;
+  st.recoveryStartAt = null;
+  st.recoveryStartTime = currentTime;
+  st.recoveryFrames = 0;
+  const qf = readRenderedVideoFrames(st.video);
+  if (qf !== null) st.lastQualityFrames = qf;
+}
+
+function handleVisibilityChangeForStall() {
+  const st = player.stallState;
+  if (!st) return;
+  if (isDocumentHidden()) {
+    st.wasHidden = true;
+    return;
+  }
+  if (st.wasHidden) {
+    st.wasHidden = false;
+    resetStallWindow();
+  }
+}
+
+function markPlaybackHealthy(st, now = monotonicNow()) {
+  if (!st || st.signal?.aborted) return;
+  if (player.userPaused || player.needsReconnect || player.hostOffline) return;
+  const frameGap = now - st.lastFrameAt;
+  st.lastFrameAt = now;
+  st.lastProgressAt = now;
+  st.hasFrame = true;
+  if (!player.awaitingHealthyPlay && !player.reconnectAttempt && !player.stallRetry) return;
+
+  // 一帧可以解除当前停滞，但长间隔前后的帧不能拼成一段连续播放。
+  const currentTime = Number(st.video.currentTime) || 0;
+  if (st.recoveryStartAt === null || frameGap > STALL_RECOVERY_MAX_GAP_MS ||
+      frameGap < 0 || currentTime < st.recoveryStartTime - 0.5) {
+    st.recoveryStartAt = now;
+    st.recoveryStartTime = currentTime;
+    st.recoveryFrames = 1;
+  } else {
+    st.recoveryFrames += 1;
+  }
+
+  const sustained =
+    st.recoveryFrames >= STALL_RECOVERY_FRAMES &&
+    now - st.recoveryStartAt >= STALL_RECOVERY_MS &&
+    currentTime - st.recoveryStartTime >= STALL_RECOVERY_ADVANCE_S;
+  if (sustained) {
+    player.reconnectAttempt = 0;
+    player.awaitingHealthyPlay = false;
+    player.stallRetry = false;
+  }
+}
+
+function triggerStallRecovery(st, reason) {
+  if (!st || st.triggered || st.signal?.aborted) return;
+  st.triggered = true;
+  showPlayerMessage(reason, 'error');
+  reconnectLiveStream(reason, { fromStall: true });
+}
+
+function checkPlaybackStall(video, now = monotonicNow()) {
+  const st = player.stallState;
+  if (!st || st.triggered) return;
+  if (st.signal?.aborted || st.video !== video || st.roomKey !== state.currentRoom?.key) return;
+
+  const wallNow = Date.now();
+  const tickGap = now - st.lastTickAt;
+  const wallGap = wallNow - st.lastWallAt;
+  if (tickGap < 0 || tickGap > STALL_SLEEP_GAP_MS || Math.abs(wallGap - tickGap) > STALL_SLEEP_GAP_MS) {
+    if (isDocumentHidden()) st.wasHidden = true;
+    resetStallWindow(now);
+    return;
+  }
+  st.lastTickAt = now;
+  st.lastWallAt = wallNow;
+
+  if (isDocumentHidden()) {
+    st.wasHidden = true;
+    return;
+  }
+  if (st.wasHidden) {
+    st.wasHidden = false;
+    resetStallWindow(now);
+    return;
+  }
+
+  if (
+    $('#watchPage')?.hidden ||
+    player.userPaused ||
+    player.autoplayBlocked ||
+    player.hostOffline ||
+    isBrowserOffline() ||
+    player.clearing ||
+    player.resolving ||
+    player.needsReconnect ||
+    player.retryTimer ||
+    video.seeking ||
+    video.ended
+  ) {
+    resetStallWindow(now);
+    return;
+  }
+
+  const currentTime = Number(video.currentTime) || 0;
+  const timeAdvanced = currentTime > st.lastTime + 0.05;
+  if (timeAdvanced) {
+    st.lastTime = currentTime;
+    st.lastProgressAt = now;
+    if (currentTime > st.startTime + 0.2) st.hasTimeAdvance = true;
+  } else if (currentTime < st.lastTime - 0.5) {
+    st.lastTime = currentTime;
+  }
+
+  // 优先使用 requestVideoFrameCallback 的实际帧提交信号；
+  // 仅在缺少 rVFC 时退回有效渲染帧数（totalVideoFrames - droppedVideoFrames），并处理计数器重置。
+  if (!st.hasRvfc) {
+    const qualityFrames = readRenderedVideoFrames(video);
+    if (qualityFrames !== null) {
+      if (st.lastQualityFrames !== null && qualityFrames > st.lastQualityFrames) {
+        markPlaybackHealthy(st, now);
+      }
+      st.lastQualityFrames = qualityFrames;
+    }
+  }
+
+  // 无逐帧 API 时安全降级：仅在播放时间实际推进且 readyState >= 2 时刷新健康状态
+  if (!st.hasFrameApi && !video.paused && video.readyState >= 2 && (timeAdvanced || (!st.hasFrame && st.hasTimeAdvance))) {
+    markPlaybackHealthy(st, now);
+  }
+
+  if (!st.hasFrame) {
+    if (now - st.observeFrom >= STALL_STARTUP_GRACE_MS) {
+      triggerStallRecovery(st, '未检测到视频画面，正在自动重连…');
+    }
+    return;
+  }
+
+  if (st.hasFrameApi && now - st.lastFrameAt >= STALL_FRAME_STUCK_MS) {
+    triggerStallRecovery(st, '画面长时间未更新，正在自动重连…');
+    return;
+  }
+
+  if (now - st.lastProgressAt >= STALL_FREEZE_MS) {
+    triggerStallRecovery(st, '播放停滞，正在自动重连…');
+  }
+}
+
 let diagTimer;
 let diagPeriodic;
 let diagFrameId;
@@ -2292,6 +2545,10 @@ function startFrameProbe() {
       if (gap > st.maxGap) st.maxGap = Math.round(gap);
     }
     st.last = now;
+    const stall = player.stallState;
+    if (stall && !stall.signal?.aborted && !stall.triggered) {
+      markPlaybackHealthy(stall, monotonicNow());
+    }
     diagFrameId = video.requestVideoFrameCallback(onFrame);
   };
   diagFrameId = video.requestVideoFrameCallback(onFrame);
@@ -2308,6 +2565,7 @@ function stopStallProbe() {
   }
   diagFrameId = null;
   player.frameStats = null;
+  player.stallState = null;
   player.diagRing = [];
   player.diagFrozenSince = 0;
 }
@@ -2345,6 +2603,7 @@ function samplePlayback() {
   } else {
     player.diagFrozenSince = 0;
   }
+  checkPlaybackStall(video, monotonicNow());
 }
 
 /** 把现场状态报给本地服务，便于离线分析 */
@@ -2494,12 +2753,14 @@ function degradeQuality() {
  * 以前是直接切到内嵌官方页——但那等于放弃原生播放器；
  * 实测虎牙每段约 127s，重连一次只要 1~2 秒，比倒退两分钟强得多。
  */
-async function reconnectLiveStream(reason, { force = false, fromRetry = false } = {}) {
+async function reconnectLiveStream(reason, { force = false, fromRetry = false, fromStall = false } = {}) {
   const room = state.currentRoom;
   if (!room || $('#watchPage')?.hidden || player.userPaused || player.hostOffline) return;
   if (isBrowserOffline()) return handleNetworkOffline();
   // 已有解析/重连请求在途，禁止并行堆积
   if (player.resolving) return;
+  if (fromStall) player.stallRetry = true;
+  else if (force) player.stallRetry = false;
   if (!force && !fromRetry) {
     if (player.retryTimer) return;
     const elapsed = Date.now() - lastReconnectAt;
@@ -2663,7 +2924,16 @@ function flvLoaderFor(engineSignal) {
 function attachStream(stream, video, signal) {
   const ready = () => {
     if (signal.aborted || player.userPaused || player.needsReconnect) return;
-    video.play().catch(() => {});
+    const playPromise = video.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch((err) => {
+        if (signal.aborted || player.userPaused) return;
+        if (err?.name === 'NotAllowedError') {
+          player.autoplayBlocked = true;
+          showPlayerMessage('浏览器阻止了自动播放，请点击播放');
+        }
+      });
+    }
     $('#playerStatus').textContent = '正在播放';
     $('#playerMessage').classList.add('is-hidden');
     syncPlayUI();
@@ -2672,8 +2942,12 @@ function attachStream(stream, video, signal) {
   };
   video.addEventListener('playing', () => {
     if (signal.aborted || player.userPaused || player.needsReconnect) return;
-    player.reconnectAttempt = 0;
-    player.awaitingHealthyPlay = false;
+    player.autoplayBlocked = false;
+    const hasFrameApi = Boolean(player.stallState?.hasFrameApi);
+    if (!hasFrameApi && !player.stallRetry && video.readyState >= 2) {
+      player.reconnectAttempt = 0;
+      player.awaitingHealthyPlay = false;
+    }
     ready();
   }, { once: true, signal });
 
@@ -2706,6 +2980,7 @@ function attachStream(stream, video, signal) {
       hls.loadSource(stream.url);
       hls.attachMedia(video);
       armFirstFrameProbe(stream, video, signal);
+      armStallMonitor(video, signal);
     } else {
       video.src = stream.url;
       video.addEventListener('loadedmetadata', ready, { once: true, signal });
@@ -2714,6 +2989,7 @@ function attachStream(stream, video, signal) {
         showPlayerMessage('浏览器无法播放此 HLS 线路', 'error');
       }, { once: true, signal });
       armFirstFrameProbe(stream, video, signal);
+      armStallMonitor(video, signal);
     }
   } else if (stream.type === 'flv' && window.mpegts && mpegts.isSupported()) {
     const flv = mpegts.createPlayer({ type: 'flv', isLive: true, url: stream.url }, {
@@ -2752,7 +3028,9 @@ function attachStream(stream, video, signal) {
     flv.attachMediaElement(video);
     flv.load();
     armFirstFrameProbe(stream, video, signal);
+    armStallMonitor(video, signal);
   } else {
+    player.stallState = null;
     clearFirstFrameSession();
     showPlayerMessage('当前浏览器不支持平台返回的播放格式', 'error');
   }

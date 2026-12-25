@@ -1,0 +1,994 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+
+const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8').replace(/\ninit\(\);\s*$/, '');
+
+function makeNode() {
+  const target = new EventTarget();
+  const classes = new Set();
+  return Object.assign(target, {
+    textContent: '',
+    innerHTML: '',
+    value: '',
+    hidden: false,
+    disabled: false,
+    dataset: {},
+    style: { setProperty() {} },
+    classList: {
+      add(...names) { names.forEach(n => classes.add(n)); },
+      remove(...names) { names.forEach(n => classes.delete(n)); },
+      toggle(name, force) {
+        const on = force === undefined ? !classes.has(name) : Boolean(force);
+        if (on) classes.add(name); else classes.delete(name);
+        return on;
+      },
+      contains(name) { return classes.has(name); },
+    },
+    replaceChildren() {},
+    querySelector() { return makeNode(); },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+    setAttribute() {},
+    appendChild() {},
+    remove() {},
+  });
+}
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+}
+
+function installFakeFlv(env) {
+  const instances = [];
+  env.mpegts = env.window.mpegts = {
+    BaseLoader: class {},
+    ErrorTypes: { NETWORK_ERROR: 'NetworkError', MEDIA_ERROR: 'MediaError', OTHER_ERROR: 'OtherError' },
+    Events: { ERROR: 'error', MEDIA_INFO: 'media_info' },
+    isSupported: () => true,
+    createPlayer: () => {
+      const handlers = new Map();
+      const inst = {
+        destroyed: false,
+        attachMediaElement() {},
+        load() {},
+        pause() {},
+        unload() {},
+        detachMediaElement() {},
+        destroy() { this.destroyed = true; },
+        on(event, fn) { handlers.set(event, fn); },
+        emit(event, ...args) { handlers.get(event)?.(...args); },
+      };
+      instances.push(inst);
+      return inst;
+    },
+  };
+  return instances;
+}
+
+function installFakeHls(env) {
+  const instances = [];
+  class FakeHls {
+    static Events = { ERROR: 'error', MANIFEST_PARSED: 'manifest_parsed' };
+    static isSupported() { return true; }
+    constructor() {
+      this.handlers = new Map();
+      this.destroyed = false;
+      instances.push(this);
+    }
+    loadSource() {}
+    attachMedia() {}
+    on(event, fn) { this.handlers.set(event, fn); }
+    emit(event, ...args) { this.handlers.get(event)?.(...args); }
+    destroy() { this.destroyed = true; }
+  }
+  env.Hls = env.window.Hls = FakeHls;
+  return instances;
+}
+
+function createFixture({
+  online = true,
+  hasRvfc = true,
+  hasPlaybackQuality = true,
+  playRejectError = null,
+  onFetch,
+} = {}) {
+  let monoNow = 10_000;
+  let wallNow = 1_700_000_000_000;
+  let nextTimerId = 1;
+  let nextFrameId = 1;
+  const timers = new Map();
+  const frames = new Map();
+  const nodes = new Map();
+  const getNode = (sel) => {
+    if (!nodes.has(sel)) nodes.set(sel, makeNode());
+    return nodes.get(sel);
+  };
+  const messages = [];
+  const fetches = [];
+  const hints = [];
+  let inFlightResolves = 0;
+  let maxInFlightResolves = 0;
+  let totalVideoFrames = 0;
+  let droppedVideoFrames = 0;
+
+  const video = Object.assign(new EventTarget(), {
+    paused: false,
+    seeking: false,
+    ended: false,
+    readyState: 0,
+    currentTime: 0,
+    duration: Infinity,
+    videoWidth: 0,
+    videoHeight: 0,
+    playbackRate: 1,
+    volume: 1,
+    muted: true,
+    currentSrc: '',
+    buffered: { length: 0, start: () => 0, end: () => 0 },
+    seekable: { length: 0, start: () => 0, end: () => 0 },
+    playCalls: 0,
+    pause() { this.paused = true; },
+    play() {
+      this.playCalls++;
+      if (playRejectError) {
+        return Promise.reject(playRejectError);
+      }
+      this.paused = false;
+      return Promise.resolve();
+    },
+    load() {},
+    removeAttribute() { this.currentSrc = ''; },
+  });
+  if (hasRvfc) {
+    video.requestVideoFrameCallback = (fn) => {
+      const id = nextFrameId++;
+      frames.set(id, fn);
+      return id;
+    };
+    video.cancelVideoFrameCallback = (id) => {
+      frames.delete(id);
+    };
+  }
+  if (hasPlaybackQuality) {
+    video.getVideoPlaybackQuality = () => ({ totalVideoFrames, droppedVideoFrames });
+  }
+  nodes.set('#watchVideo', video);
+
+  const docTarget = new EventTarget();
+  const doc = Object.assign(docTarget, {
+    hidden: false,
+    visibilityState: 'visible',
+    hasFocus: () => true,
+    documentElement: { dataset: {} },
+    querySelector: (sel) => getNode(sel),
+    querySelectorAll: () => [],
+    getElementById: (id) => getNode('#' + id),
+    createElement: () => makeNode(),
+    head: { append() {} },
+  });
+
+  const win = Object.assign(new EventTarget(), {
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+  });
+  const nav = { onLine: online };
+
+  const schedule = (interval) => (fn, ms = 0) => {
+    const id = nextTimerId++;
+    timers.set(id, { id, fn, ms, at: monoNow + ms, interval });
+    return id;
+  };
+  const cancel = (id) => timers.delete(id);
+
+  const defaultFetch = async (url) => {
+    if (url === '/api/prefs') return jsonResponse({});
+    if (url === '/api/diagnostics') return jsonResponse({ ok: true });
+    return jsonResponse({ error: 'fetch failed' }, 502);
+  };
+  const fetchImpl = async (url, options = {}) => {
+    const record = { url, at: monoNow, signal: options.signal };
+    fetches.push(record);
+    const isResolve = String(url).startsWith('/api/resolve');
+    if (isResolve) {
+      inFlightResolves++;
+      maxInFlightResolves = Math.max(maxInFlightResolves, inFlightResolves);
+    }
+    try {
+      const handler = onFetch || defaultFetch;
+      return await handler(url, options, record);
+    } finally {
+      if (isResolve) inFlightResolves--;
+    }
+  };
+
+  class FakeEventSource extends EventTarget {
+    close() {}
+  }
+
+  const env = {
+    AbortController,
+    Event,
+    EventTarget,
+    Response,
+    Headers,
+    URL,
+    TypeError,
+    console: { log() {}, info() {}, warn() {}, error() {} },
+    queueMicrotask,
+    requestAnimationFrame: (fn) => fn(),
+    localStorage: { getItem: () => null, setItem() {} },
+    Date: { now: () => wallNow },
+    performance: { now: () => monoNow },
+    devicePixelRatio: 1,
+    innerWidth: 1280,
+    innerHeight: 720,
+    navigator: nav,
+    window: win,
+    document: doc,
+    EventSource: FakeEventSource,
+    location: { hash: '' },
+    setTimeout: schedule(false),
+    clearTimeout: cancel,
+    setInterval: schedule(true),
+    clearInterval: cancel,
+    fetch: fetchImpl,
+  };
+
+  const exportsExpr = `({
+    player, state, loadWatchRoom, enterWatchRoom, stopWatchRoom,
+    playStream, reconnectLiveStream, startStallProbe, stopStallProbe,
+    startPlayWatchdog, bindPlaybackRecovery, RECONNECT_MAX_ATTEMPTS,
+  })`;
+  const app = runInNewContext(source + '\n' + exportsExpr, env);
+  const origShowMessage = env.showPlayerMessage;
+  env.showPlayerMessage = (text, kind) => { messages.push({ text, kind, at: monoNow }); return origShowMessage(text, kind); };
+  const origShowHint = env.showQualityHint;
+  env.showQualityHint = (text) => { hints.push({ text, at: monoNow }); return origShowHint(text); };
+  env.loadEngine = async () => {};
+  app.bindPlaybackRecovery();
+
+  const flush = async (turns = 6) => {
+    for (let i = 0; i < turns; i++) await new Promise(r => setImmediate(r));
+  };
+  const stepTimers = async (targetMono) => {
+    while (true) {
+      const next = [...timers.values()]
+        .filter(t => t.at <= targetMono)
+        .sort((a, b) => a.at - b.at || a.id - b.id)[0];
+      if (!next) break;
+      const delta = next.at - monoNow;
+      monoNow = next.at;
+      wallNow += delta;
+      if (next.interval) next.at += next.ms;
+      else timers.delete(next.id);
+      next.fn();
+      await flush();
+    }
+    const delta = targetMono - monoNow;
+    monoNow = targetMono;
+    wallNow += delta;
+    await flush();
+  };
+  const advanceBy = async (ms, { onTick } = {}) => {
+    if (!onTick) {
+      await stepTimers(monoNow + ms);
+      return;
+    }
+    const step = 500;
+    let remaining = ms;
+    while (remaining > 0) {
+      const chunk = Math.min(step, remaining);
+      onTick(chunk);
+      await stepTimers(monoNow + chunk);
+      remaining -= chunk;
+    }
+  };
+  const emitFrame = () => {
+    totalVideoFrames += 1;
+    const pending = [...frames.values()];
+    frames.clear();
+    for (const fn of pending) fn(monoNow, { presentationTime: monoNow });
+  };
+  const setWallJump = (delta) => { wallNow += delta; };
+  const setSleepJump = (delta) => {
+    monoNow += delta;
+    wallNow += delta;
+    for (const t of timers.values()) {
+      if (t.interval) t.at = monoNow;
+    }
+  };
+  const resolveCalls = () => fetches.filter(f => String(f.url).startsWith('/api/resolve'));
+  const diagCalls = () => fetches.filter(f => String(f.url).startsWith('/api/diagnostics'));
+
+  return {
+    ...app,
+    env,
+    win,
+    doc,
+    nav,
+    video,
+    timers,
+    frames,
+    messages,
+    hints,
+    resolveCalls,
+    diagCalls,
+    getNode,
+    getMaxInFlightResolves: () => maxInFlightResolves,
+    getInFlightResolves: () => inFlightResolves,
+    setTotalVideoFrames: (n) => { totalVideoFrames = n; },
+    getTotalVideoFrames: () => totalVideoFrames,
+    setPlayRejectError: (err) => { playRejectError = err; },
+    emitFrame,
+    setWallJump,
+    setSleepJump,
+    flush,
+    advanceBy,
+    now: () => monoNow,
+  };
+}
+
+function makeRoom(platform = 'huya', roomId = '100') {
+  return { platform, roomId, key: `${platform}:${roomId}`, live: true, title: '测试房间' };
+}
+
+test('FLV 起播拿到线路但无 ready/playing 且无视频帧，宽限后自动重连并保留房间和画质', async () => {
+  let resolveCount = 0;
+  const f = createFixture({
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      if (url === '/api/diagnostics') return jsonResponse({ ok: true });
+      resolveCount++;
+      return jsonResponse({
+        live: true,
+        quality: '2000',
+        qualities: [{ id: '2000', name: '超清' }, { id: '1000', name: '高清' }],
+        streams: [{ type: 'flv', url: `/mock-${resolveCount}.flv` }],
+      });
+    },
+  });
+  installFakeFlv(f.env);
+  const room = makeRoom('huya', '100');
+  await f.enterWatchRoom(room);
+  await f.flush();
+  assert.equal(f.resolveCalls().length, 1);
+  assert.equal(f.player.quality, '2000');
+
+  // 起播宽限期内不应误触发（例如 10s）
+  await f.advanceBy(10_000);
+  assert.equal(f.resolveCalls().length, 1);
+
+  // 超过起播宽限期（12s+）仍无帧，触发一次自动重连，保留房间和画质
+  await f.advanceBy(3_000);
+  assert.equal(f.resolveCalls().length, 2);
+  assert.match(f.resolveCalls()[1].url, /platform=huya&room=100&ratio=2000&fresh=1/);
+  assert.equal(f.state.currentRoom.key, 'huya:100');
+  assert.equal(f.player.quality, '2000');
+  assert.ok(f.messages.some(m => m.kind === 'error' && /画面|停滞|卡住|重连/.test(m.text)));
+  assert.equal(f.getMaxInFlightResolves(), 1);
+
+  // 第二次拿到流后正常出帧，不再重复重连
+  f.video.readyState = 4;
+  f.video.videoWidth = 1280;
+  f.video.videoHeight = 720;
+  f.video.dispatchEvent(new Event('playing'));
+  await f.advanceBy(15_000, {
+    onTick: (dt) => {
+      f.video.currentTime += dt / 1000;
+      f.emitFrame();
+    },
+  });
+  assert.equal(f.resolveCalls().length, 2);
+});
+
+test('HLS 起播后持续卡死（currentTime 和帧均停止），自动重连并恢复成功', async () => {
+  let resolveCount = 0;
+  const f = createFixture({
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      if (url === '/api/diagnostics') return jsonResponse({ ok: true });
+      resolveCount++;
+      return jsonResponse({
+        live: true,
+        quality: '10000',
+        qualities: [{ id: '10000', name: '原画' }],
+        streams: [{ type: 'hls', url: `/mock-${resolveCount}.m3u8` }],
+      });
+    },
+  });
+  installFakeHls(f.env);
+  await f.enterWatchRoom(makeRoom('bilibili', '200'));
+  await f.flush();
+  assert.equal(f.resolveCalls().length, 1);
+
+  // 正常起播 4s
+  f.video.readyState = 4;
+  f.video.videoWidth = 1280;
+  f.video.videoHeight = 720;
+  f.video.dispatchEvent(new Event('playing'));
+  await f.advanceBy(4_000, {
+    onTick: (dt) => {
+      f.video.currentTime += dt / 1000;
+      f.emitFrame();
+    },
+  });
+  assert.equal(f.resolveCalls().length, 1);
+
+  // 短暂缓冲 6s 不应误触发
+  await f.advanceBy(6_000);
+  assert.equal(f.resolveCalls().length, 1);
+
+  // 持续停滞超过 10s，触发自动重连
+  await f.advanceBy(5_000);
+  assert.equal(f.resolveCalls().length, 2);
+  assert.match(f.resolveCalls()[1].url, /platform=bilibili&room=200&qn=10000&fresh=1/);
+
+  // 恢复后继续出帧，保持稳定
+  f.video.readyState = 4;
+  f.video.dispatchEvent(new Event('playing'));
+  await f.advanceBy(15_000, {
+    onTick: (dt) => {
+      f.video.currentTime += dt / 1000;
+      f.emitFrame();
+    },
+  });
+  assert.equal(f.resolveCalls().length, 2);
+});
+
+test('播放头 currentTime 持续前进但视频长时间停止出帧，仍能检测并重连', async () => {
+  const f = createFixture({
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      if (url === '/api/diagnostics') return jsonResponse({ ok: true });
+      return jsonResponse({
+        live: true,
+        quality: '2000',
+        qualities: [{ id: '2000', name: '超清' }],
+        streams: [{ type: 'flv', url: '/audio-only-stuck.flv' }],
+      });
+    },
+  });
+  installFakeFlv(f.env);
+  await f.enterWatchRoom(makeRoom('huya', '300'));
+  await f.flush();
+
+  f.video.readyState = 4;
+  f.video.videoWidth = 1280;
+  f.video.videoHeight = 720;
+  f.video.dispatchEvent(new Event('playing'));
+  await f.advanceBy(2_000, {
+    onTick: (dt) => {
+      f.video.currentTime += dt / 1000;
+      f.emitFrame();
+    },
+  });
+  assert.equal(f.resolveCalls().length, 1);
+
+  // currentTime 继续前进，但不再出帧（模拟解码器卡死/黑屏只走音频）
+  await f.advanceBy(11_000, {
+    onTick: (dt) => {
+      f.video.currentTime += dt / 1000;
+    },
+  });
+  assert.equal(f.resolveCalls().length, 2);
+  assert.equal(f.getMaxInFlightResolves(), 1);
+});
+
+test('无逐帧 API（无 rVFC 和 getVideoPlaybackQuality）时安全降级到状态和时间进度', async () => {
+  const f = createFixture({
+    hasRvfc: false,
+    hasPlaybackQuality: false,
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      if (url === '/api/diagnostics') return jsonResponse({ ok: true });
+      return jsonResponse({
+        live: true,
+        quality: '2000',
+        streams: [{ type: 'flv', url: '/fallback.flv' }],
+      });
+    },
+  });
+  installFakeFlv(f.env);
+  await f.enterWatchRoom(makeRoom('huya', '400'));
+  await f.flush();
+
+  // 正常起播（无帧 API，依赖 currentTime 前进 + readyState >= 2）
+  f.video.readyState = 4;
+  f.video.dispatchEvent(new Event('playing'));
+  await f.advanceBy(15_000, {
+    onTick: (dt) => {
+      f.video.currentTime += dt / 1000;
+    },
+  });
+  assert.equal(f.resolveCalls().length, 1);
+
+  // currentTime 停滞超过 10s，降级逻辑仍能触发恢复
+  await f.advanceBy(11_000);
+  assert.equal(f.resolveCalls().length, 2);
+});
+
+test('连续收到 playing 却不出帧时，退避和重试上限仍然有效（防无限重试）', async () => {
+  const f = createFixture({
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      if (url === '/api/diagnostics') return jsonResponse({ ok: true });
+      return jsonResponse({
+        live: true,
+        quality: '2000',
+        streams: [{ type: 'flv', url: '/fake-playing.flv' }],
+      });
+    },
+  });
+  installFakeFlv(f.env);
+  await f.enterWatchRoom(makeRoom('huya', '500'));
+  await f.flush();
+
+  // 每次重连都假装触发 playing 且 readyState = 4，但从不产出视频帧
+  const simulateFakePlaying = () => {
+    f.video.readyState = 4;
+    f.video.paused = false;
+    f.video.dispatchEvent(new Event('playing'));
+  };
+
+  simulateFakePlaying();
+  // 跑足够长时间，覆盖 1 次初始 + 8 次指数退避重试 + 额外等待确认停止
+  for (let i = 0; i < 16; i++) {
+    await f.advanceBy(45_000, {
+      onTick: () => {
+        if (!f.player.resolving && !f.player.needsReconnect && f.player.engineEvents) {
+          simulateFakePlaying();
+        }
+      },
+    });
+  }
+
+  // 初始 1 次 + 首次假死立即重连 1 次 + 最多 RECONNECT_MAX_ATTEMPTS 次指数退避定时重试
+  assert.equal(f.resolveCalls().length, 2 + f.RECONNECT_MAX_ATTEMPTS);
+  assert.equal(f.player.needsReconnect, true);
+  assert.ok(f.messages.some(m => m.kind === 'error' && /多次重连失败/.test(m.text)));
+  assert.equal(f.timers.size > 0, true); // 采样定时器仍在，但无重试定时器
+  assert.equal(f.player.retryTimer, null);
+});
+
+test('正常传送的纯黑/静态画面（持续出帧且时间前进）不应误触发重连', async () => {
+  const f = createFixture({
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      if (url === '/api/diagnostics') return jsonResponse({ ok: true });
+      return jsonResponse({
+        live: true,
+        quality: '2000',
+        streams: [{ type: 'flv', url: '/static-black.flv' }],
+      });
+    },
+  });
+  installFakeFlv(f.env);
+  await f.enterWatchRoom(makeRoom('huya', '600'));
+  await f.flush();
+
+  f.video.readyState = 4;
+  f.video.videoWidth = 1280;
+  f.video.videoHeight = 720;
+  f.video.dispatchEvent(new Event('playing'));
+
+  // 持续 60s 正常出帧，不做像素扫描，不应误判为黑屏
+  await f.advanceBy(60_000, {
+    onTick: (dt) => {
+      f.video.currentTime += dt / 1000;
+      f.emitFrame();
+    },
+  });
+  assert.equal(f.resolveCalls().length, 1);
+});
+
+test('手动暂停、浏览器阻止播放、跳转、隐藏窗口、睡眠唤醒和系统时间跳变均不误判', async () => {
+  const f = createFixture({
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      if (url === '/api/diagnostics') return jsonResponse({ ok: true });
+      return jsonResponse({
+        live: true,
+        quality: '2000',
+        streams: [{ type: 'flv', url: '/guard-cases.flv' }],
+      });
+    },
+  });
+  installFakeFlv(f.env);
+  await f.enterWatchRoom(makeRoom('huya', '700'));
+  await f.flush();
+
+  f.video.readyState = 4;
+  f.video.dispatchEvent(new Event('playing'));
+  await f.advanceBy(2_000, {
+    onTick: (dt) => {
+      f.video.currentTime += dt / 1000;
+      f.emitFrame();
+    },
+  });
+
+  // 1. 手动暂停 30s，不误判且不自动恢复播放
+  f.getNode('#togglePlay').dispatchEvent(new Event('click'));
+  assert.equal(f.player.userPaused, true);
+  await f.advanceBy(30_000);
+  assert.equal(f.resolveCalls().length, 1);
+  assert.equal(f.video.paused, true);
+
+  // 继续播放后重新给观察时间（即使暂时 6s 无帧也不触发）
+  f.getNode('#togglePlay').dispatchEvent(new Event('click'));
+  assert.equal(f.player.userPaused, false);
+  await f.advanceBy(6_000);
+  assert.equal(f.resolveCalls().length, 1);
+
+  // 2. 跳转（seeking）期间 20s 不误判
+  f.video.seeking = true;
+  await f.advanceBy(20_000);
+  assert.equal(f.resolveCalls().length, 1);
+  f.video.seeking = false;
+
+  // 3. 窗口隐藏/最小化 30s 不误判，恢复前台后重新给观察时间
+  f.doc.hidden = true;
+  f.doc.visibilityState = 'hidden';
+  f.doc.dispatchEvent(new Event('visibilitychange'));
+  await f.advanceBy(30_000);
+  assert.equal(f.resolveCalls().length, 1);
+  f.doc.hidden = false;
+  f.doc.visibilityState = 'visible';
+  f.doc.dispatchEvent(new Event('visibilitychange'));
+  await f.advanceBy(6_000);
+  assert.equal(f.resolveCalls().length, 1);
+
+  // 4. 系统时间向后跳变 1 小时（单调时钟正常），不应误判
+  f.setWallJump(-3_600_000);
+  await f.advanceBy(2_000, {
+    onTick: (dt) => {
+      f.video.currentTime += dt / 1000;
+      f.emitFrame();
+    },
+  });
+  assert.equal(f.resolveCalls().length, 1);
+
+  // 5. 睡眠唤醒（单调时钟突跳 25s）重置观察窗口，不立即误判
+  f.setSleepJump(25_000);
+  await f.advanceBy(1_000);
+  assert.equal(f.resolveCalls().length, 1);
+});
+
+test('浏览器阻止自动播放时不误判假死也不强行循环 play()', async () => {
+  const err = new Error('play() failed because user did not interact');
+  err.name = 'NotAllowedError';
+  const f = createFixture({
+    playRejectError: err,
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      if (url === '/api/diagnostics') return jsonResponse({ ok: true });
+      return jsonResponse({
+        live: true,
+        quality: '2000',
+        streams: [{ type: 'hls', url: '/autoplay-blocked.m3u8' }],
+      });
+    },
+  });
+  const hlsInstances = installFakeHls(f.env);
+  await f.enterWatchRoom(makeRoom('bilibili', '800'));
+  await f.flush();
+  hlsInstances[0].emit('manifest_parsed');
+  await f.flush();
+  await f.advanceBy(25_000);
+  assert.equal(f.resolveCalls().length, 1);
+  assert.equal(f.video.playCalls, 1);
+});
+
+test('切台、退出、未开播和离线时不误判，且无定时器/回调/监听残留', async () => {
+  let live = true;
+  const f = createFixture({
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      if (url === '/api/diagnostics') return jsonResponse({ ok: true });
+      return jsonResponse({
+        live,
+        quality: '2000',
+        streams: live ? [{ type: 'flv', url: '/cleanup.flv' }] : [],
+      });
+    },
+  });
+  installFakeFlv(f.env);
+
+  // 离线进房不误判
+  f.nav.onLine = false;
+  await f.enterWatchRoom(makeRoom('huya', '900'));
+  await f.advanceBy(20_000);
+  assert.equal(f.resolveCalls().length, 0);
+
+  // 未开播不误判
+  f.nav.onLine = true;
+  f.win.dispatchEvent(new Event('online'));
+  live = false;
+  await f.enterWatchRoom(makeRoom('huya', '901'));
+  await f.advanceBy(20_000);
+  assert.equal(f.resolveCalls().length, 1);
+
+  // 切台并退出后彻底清理
+  live = true;
+  await f.enterWatchRoom(makeRoom('huya', '902'));
+  await f.flush();
+  const lateFrame = [...f.frames.values()][0];
+  await f.enterWatchRoom(makeRoom('huya', '903'));
+  await f.flush();
+  lateFrame?.(f.now(), { presentationTime: f.now() });
+  f.stopWatchRoom();
+  await f.advanceBy(30_000);
+  assert.equal(f.timers.size, 0);
+  assert.equal(f.frames.size, 0);
+  assert.equal(getEventListeners(f.video, 'playing').length, 0);
+  assert.equal(f.resolveCalls().length, 3);
+});
+
+test('13.1 每次只出一帧就停流仍受重试上限约束，稳定播放后可重置计数且手动重连可用', async () => {
+  const f = createFixture({
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      if (url === '/api/diagnostics') return jsonResponse({ ok: true });
+      return jsonResponse({ live: true, streams: [{ type: 'flv', url: '/one-frame.flv' }] });
+    },
+  });
+  installFakeFlv(f.env);
+  await f.enterWatchRoom(makeRoom('huya', '1310'));
+  await f.flush();
+
+  const emitOneFrame = () => {
+    f.video.readyState = 4;
+    f.video.paused = false;
+    f.video.dispatchEvent(new Event('playing'));
+    f.emitFrame();
+  };
+
+  let last = null;
+  await f.advanceBy(240_000, {
+    onTick() {
+      if (f.player.flv && last !== f.player.flv) {
+        emitOneFrame();
+        last = f.player.flv;
+      }
+    },
+  });
+  const callsAfterBurst = f.resolveCalls().length;
+  assert.ok(callsAfterBurst <= 2 + f.RECONNECT_MAX_ATTEMPTS, `240s 内取流 ${callsAfterBurst} 次`);
+  assert.equal(f.player.needsReconnect, true);
+  assert.equal(f.player.retryTimer, null);
+
+  // 手动点击重连仍可发起新请求
+  f.video.paused = true;
+  f.getNode('#togglePlay').dispatchEvent(new Event('click'));
+  await f.flush();
+  assert.equal(f.resolveCalls().length, callsAfterBurst + 1);
+  assert.equal(f.player.reconnectAttempt, 0);
+
+  // 稳定播放（连续多帧、持续 >=3s 且时间推进 >=1s）后故障状态清零
+  f.video.readyState = 4;
+  f.video.paused = false;
+  f.video.dispatchEvent(new Event('playing'));
+  await f.advanceBy(4_000, {
+    onTick(dt) {
+      f.video.currentTime += dt / 1000;
+      f.emitFrame();
+    },
+  });
+  assert.equal(f.player.reconnectAttempt, 0);
+  assert.equal(f.player.awaitingHealthyPlay, false);
+  assert.equal(f.player.stallRetry, false);
+
+  // 稳定播放后遇到新故障仍能立即发起新一轮恢复
+  const stableCalls = f.resolveCalls().length;
+  await f.advanceBy(11_000);
+  assert.equal(f.resolveCalls().length, stableCalls + 1);
+  f.stopWatchRoom();
+});
+
+test('13.2 全部丢帧时可检出画面停滞；仅 quality API 时支持少量丢帧与计数器重置', async () => {
+  // 场景 A：有 rVFC，首帧后仅 total/dropped 同步增长
+  const f1 = createFixture({
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      if (url === '/api/diagnostics') return jsonResponse({ ok: true });
+      return jsonResponse({ live: true, streams: [{ type: 'flv', url: '/all-dropped.flv' }] });
+    },
+  });
+  installFakeFlv(f1.env);
+  await f1.enterWatchRoom(makeRoom('huya', '1320'));
+  await f1.flush();
+  f1.video.readyState = 4;
+  f1.video.paused = false;
+  f1.video.dispatchEvent(new Event('playing'));
+  f1.emitFrame();
+  let dropped = 0;
+  f1.video.getVideoPlaybackQuality = () => ({ totalVideoFrames: dropped + 1, droppedVideoFrames: dropped });
+  await f1.advanceBy(30_000, {
+    onTick() {
+      dropped += 12;
+      f1.video.currentTime += 0.5;
+    },
+  });
+  assert.ok(f1.resolveCalls().length > 1, `连续丢帧 ${dropped} 帧仍未重连`);
+  f1.stopWatchRoom();
+
+  // 场景 B：无 rVFC，仅 getVideoPlaybackQuality；少量丢帧不误判、计数器重置后能恢复、全部丢帧会重连
+  const f2 = createFixture({
+    hasRvfc: false,
+    hasPlaybackQuality: true,
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      if (url === '/api/diagnostics') return jsonResponse({ ok: true });
+      return jsonResponse({ live: true, streams: [{ type: 'flv', url: '/quality-only.flv' }] });
+    },
+  });
+  installFakeFlv(f2.env);
+  await f2.enterWatchRoom(makeRoom('huya', '1321'));
+  await f2.flush();
+  let total = 10;
+  let drop = 1;
+  f2.video.getVideoPlaybackQuality = () => ({ totalVideoFrames: total, droppedVideoFrames: drop });
+  f2.video.readyState = 4;
+  f2.video.paused = false;
+  f2.video.dispatchEvent(new Event('playing'));
+
+  // 少量丢帧（有效帧持续增长），15s 内不应误判
+  await f2.advanceBy(15_000, {
+    onTick() {
+      total += 15;
+      drop += 2;
+      f2.video.currentTime += 0.5;
+    },
+  });
+  assert.equal(f2.resolveCalls().length, 1);
+
+  // 计数器重置回 0 后继续少量丢帧，不应误判
+  total = 0;
+  drop = 0;
+  await f2.advanceBy(12_000, {
+    onTick() {
+      total += 12;
+      drop += 1;
+      f2.video.currentTime += 0.5;
+    },
+  });
+  assert.equal(f2.resolveCalls().length, 1);
+
+  // 转为全部丢帧（有效渲染帧不再增长），应检出停滞并重连
+  await f2.advanceBy(15_000, {
+    onTick() {
+      total += 12;
+      drop += 12;
+      f2.video.currentTime += 0.5;
+    },
+  });
+  assert.ok(f2.resolveCalls().length > 1);
+  f2.stopWatchRoom();
+});
+
+test('13.3 旧房间与已退出房间的延迟 NotAllowedError 不会影响新房间，当前房间限制仍生效', async () => {
+  const f = createFixture({
+    onFetch: async (url) => {
+      if (url === '/api/prefs') return jsonResponse({});
+      if (url === '/api/diagnostics') return jsonResponse({ ok: true });
+      return jsonResponse({ live: true, streams: [{ type: 'flv', url: '/room.flv' }] });
+    },
+  });
+  installFakeFlv(f.env);
+  await f.enterWatchRoom(makeRoom('huya', '1331'));
+  await f.flush();
+  f.video.readyState = 4;
+  f.video.paused = false;
+  f.video.dispatchEvent(new Event('playing'));
+  f.emitFrame();
+
+  // 在旧房间暂停后手动恢复播放，制造延迟的 NotAllowedError
+  let rejectOld;
+  f.getNode('#togglePlay').dispatchEvent(new Event('click'));
+  const origPlay = f.video.play;
+  f.video.play = () => new Promise((_, reject) => { rejectOld = reject; });
+  f.getNode('#togglePlay').dispatchEvent(new Event('click'));
+  f.video.play = origPlay;
+
+  // 切到新房间后旧请求才拒绝
+  await f.enterWatchRoom(makeRoom('huya', '1332'));
+  await f.flush();
+  rejectOld(Object.assign(new Error('old room blocked'), { name: 'NotAllowedError' }));
+  await f.flush();
+  assert.equal(f.player.autoplayBlocked, false);
+
+  await f.advanceBy(30_000);
+  const newRoomRequests = f.resolveCalls().filter(c => /room=1332(&|$)/.test(c.url)).length;
+  assert.ok(newRoomRequests > 1, `新房间取流 ${newRoomRequests} 次`);
+
+  // 当前房间真实的手动播放 NotAllowedError 仍生效
+  f.player.needsReconnect = false;
+  f.video.paused = false;
+  f.getNode('#togglePlay').dispatchEvent(new Event('click'));
+  f.video.play = () => Promise.reject(Object.assign(new Error('real block'), { name: 'NotAllowedError' }));
+  f.getNode('#togglePlay').dispatchEvent(new Event('click'));
+  await f.flush();
+  assert.equal(f.player.autoplayBlocked, true);
+
+  // 已退出房间后的延迟拒绝被忽略
+  f.video.play = () => new Promise((_, reject) => { rejectOld = reject; });
+  f.player.autoplayBlocked = false;
+  f.video.paused = true;
+  f.getNode('#togglePlay').dispatchEvent(new Event('click'));
+  f.stopWatchRoom();
+  rejectOld(Object.assign(new Error('after stop'), { name: 'NotAllowedError' }));
+  await f.flush();
+  assert.equal(f.player.autoplayBlocked, false);
+});
+
+async function createRecoveryFixture(hasRvfc) {
+  const f = createFixture({
+    hasRvfc,
+    onFetch: async url => url.startsWith('/api/resolve')
+      ? jsonResponse({ live: true, streams: [{ type: 'flv', url: '/sparse.flv' }] })
+      : jsonResponse({}),
+  });
+  installFakeFlv(f.env);
+  await f.enterWatchRoom(makeRoom());
+  await f.flush();
+  return f;
+}
+
+for (const hasRvfc of [true, false]) {
+  const source = hasRvfc ? '逐帧回调' : '有效帧计数';
+  test(`${source}：停顿 9 秒才送达的第 4 帧不能清零重试次数`, async () => {
+    const f = await createRecoveryFixture(hasRvfc);
+    let engine, elapsed;
+    await f.advanceBy(600_000, {
+      onTick(dt) {
+        if (!f.player.flv) return;
+        if (engine !== f.player.flv) {
+          engine = f.player.flv;
+          elapsed = 0;
+          f.video.currentTime = 0;
+          f.video.readyState = 4;
+          f.video.paused = false;
+          f.video.dispatchEvent(new Event('playing'));
+        }
+        // 模拟音频一直推进，视频只在 0.5、1、1.5、10.5 秒提交画面。
+        f.video.currentTime = elapsed / 1000;
+        if ([500, 1000, 1500, 10500].includes(elapsed)) f.emitFrame();
+        elapsed += dt;
+      },
+    });
+    assert.equal(f.resolveCalls().length, 2 + f.RECONNECT_MAX_ATTEMPTS);
+    assert.equal(f.getMaxInFlightResolves(), 1);
+    assert.equal(f.player.retryTimer, null);
+    assert.ok(f.messages.some(m => m.text.includes('多次重连失败')));
+    f.stopWatchRoom();
+  });
+}
+
+test('帧间隔过长仅重新观察，后续持续出帧才结束退避', async () => {
+  const f = await createRecoveryFixture(true);
+  // 前两条线路无帧，等到第 1 次定时重试完成。
+  await f.advanceBy(26_000);
+  assert.equal(f.resolveCalls().length, 3);
+  assert.equal(f.player.reconnectAttempt, 1);
+  f.video.readyState = 4;
+  f.video.paused = false;
+  f.video.dispatchEvent(new Event('playing'));
+  const frameAfter = async ms => {
+    await f.advanceBy(ms, { onTick: dt => { f.video.currentTime += dt / 1000; } });
+    f.emitFrame();
+  };
+  f.emitFrame();
+  await frameAfter(500);
+  await frameAfter(500);
+  await frameAfter(9_000);
+  assert.equal(f.player.reconnectAttempt, 1);
+  await frameAfter(1000);
+  await frameAfter(1000);
+  assert.equal(f.player.reconnectAttempt, 1);
+  await frameAfter(1000);
+  assert.equal(f.player.reconnectAttempt, 0);
+  assert.equal(f.player.awaitingHealthyPlay, false);
+  assert.equal(f.resolveCalls().length, 3);
+  f.stopWatchRoom();
+});
