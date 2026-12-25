@@ -9,7 +9,7 @@ import * as accounts from './accounts.js';
 import { proxyHandler, proxyURL } from './proxy.js';
 import { addRoom, getRoom, listRooms, removeRoom, reorderRooms, roomKey, updateRoom, updateRooms } from './store.js';
 import { listPrefs, patchPrefs } from './prefs.js';
-import { sanitizeFirstFrame } from './diagnostics.js';
+import { exportDiagnostics, sanitizeFirstFrame } from './diagnostics.js';
 import { BACKLOG_MAX, DANMAKU_MAX_LENGTH, findEcho, getDanmakuStatus, ingestDanmaku, sendDanmaku, subscribe } from './danmaku/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -434,11 +434,26 @@ async function quickSpeedTest() {
   }
 }
 
+function diagnosticsFile() {
+  return path.join(process.env.LIVEHUB_DATA_DIR || path.join(ROOT, 'data'), 'diagnostics.jsonl');
+}
+
+app.get('/api/diagnostics/export', async (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.set('Cross-Origin-Resource-Policy', 'same-origin');
+  res.set('X-Content-Type-Options', 'nosniff');
+  try {
+    const data = await exportDiagnostics(diagnosticsFile());
+    res.attachment('livehub-diagnostics.json').json(data);
+  } catch {
+    res.status(500).json({ error: '无法读取本地诊断记录' });
+  }
+});
+
 app.post('/api/diagnostics', async (req, res) => {
   try {
-    const dir = process.env.LIVEHUB_DATA_DIR || path.join(ROOT, 'data');
-    await fs.mkdir(dir, { recursive: true });
-    const file = path.join(dir, 'diagnostics.jsonl');
+    const file = diagnosticsFile();
+    await fs.mkdir(path.dirname(file), { recursive: true });
     const isFirstFrame = req.body?.kind === 'first_frame';
     // 卡顿时下载测速文件会和视频争带宽。默认只记本地指标，排障时可显式开启。
     let netKBs = null;

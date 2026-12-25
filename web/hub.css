@@ -739,6 +739,8 @@ html[data-theme="light"] .brand-live { color: #191d19; }
 /* ---------- 侧栏账号入口 ---------- */
 .roster-footer { flex-direction: column; align-items: stretch; gap: 9px; }
 .footer-row { display: flex; align-items: center; justify-content: space-between; }
+.diagnostics-export { padding: 4px 0; color: var(--text-dim); }
+.diagnostics-export:hover { color: var(--accent-text); text-decoration: underline; }
 /* 账号入口：固定窗口右上角，目录页滚动时不跟着走；
    放在 .catalog 内部，进观看页（目录隐藏）时自动一起消失 */
 .account-pill {
