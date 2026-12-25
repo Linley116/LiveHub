@@ -2963,6 +2963,8 @@ function attachStream(stream, video, signal) {
         liveSyncDurationCount: 5,
         // 允许延迟在 5~12 个分片之间浮动，别因为稍微落后就强行跳回直播点
         liveMaxLatencyDurationCount: 12,
+        // 按分片清理已播视频，避免长时间直播持续积累历史缓冲。
+        backBufferLength: 30,
         maxBufferLength: 30,
         maxMaxBufferLength: 60,
       });

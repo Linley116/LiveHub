@@ -73,7 +73,8 @@ function installFakeHls(env) {
   class FakeHls {
     static Events = { ERROR: 'error', MANIFEST_PARSED: 'manifest_parsed' };
     static isSupported() { return true; }
-    constructor() {
+    constructor(config) {
+      this.config = config;
       this.handlers = new Map();
       this.destroyed = false;
       instances.push(this);
@@ -381,6 +382,22 @@ test('FLV 起播拿到线路但无 ready/playing 且无视频帧，宽限后自�
     },
   });
   assert.equal(f.resolveCalls().length, 2);
+});
+
+test('HLS 起播和换线重建时都只保留约 30 秒已播缓冲', async () => {
+  const f = createFixture();
+  const engines = installFakeHls(f.env);
+  await f.playStream({ type: 'hls', url: '/first.m3u8' });
+  await f.playStream({ type: 'hls', url: '/alternate.m3u8' });
+
+  assert.equal(engines.length, 2);
+  assert.equal(engines[0].destroyed, true);
+  for (const { config } of engines) {
+    assert.equal(config.backBufferLength, 30);
+    assert.equal(config.maxBufferLength, 30);
+    assert.equal(config.maxMaxBufferLength, 60);
+  }
+  f.stopWatchRoom();
 });
 
 test('HLS 起播后持续卡死（currentTime 和帧均停止），自动重连并恢复成功', async () => {
