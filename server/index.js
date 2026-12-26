@@ -105,7 +105,7 @@ app.post('/api/accounts/:platform', async (req, res) => {
   }
 });
 
-app.delete('/api/accounts/:platform', async (req, res) => {
+app.delete('/api/accounts/:platform', asyncRoute(async (req, res) => {
   const platform = String(req.params.platform || '');
   if (!accounts.ACCOUNT_PLATFORMS.includes(platform)) {
     return res.status(400).json({ error: '未知平台' });
@@ -113,7 +113,7 @@ app.delete('/api/accounts/:platform', async (req, res) => {
   const removed = await accounts.removeAccount(platform);
   cache.clear();
   res.json(removed);
-});
+}));
 
 app.get('/api/danmaku/status', (req, res) => {
   const platform = String(req.query.platform || '');
@@ -247,10 +247,10 @@ app.get('/api/danmaku/stream', (req, res) => {
   });
 });
 
-app.get('/api/rooms', async (_req, res) => {
+app.get('/api/rooms', asyncRoute(async (_req, res) => {
   const rooms = await listRooms();
   res.json(rooms.sort((a, b) => (a.order ?? 0) - (b.order ?? 0)).map(decorateRoom));
-});
+}));
 
 // 观看偏好存在数据目录里，不跟着 localStorage 走：桌面端每次启动是随机端口，
 // localStorage 按 origin（含端口）隔离，换了端口偏好就全没了。

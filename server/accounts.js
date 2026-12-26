@@ -1,7 +1,8 @@
 // 平台账号：登录 Cookie 由桌面端登录窗口同步进来，取流与弹幕共用同一份。
 // 浏览器模式下没有 Electron session，可以走 POST /api/accounts/:platform 手动写入。
 import fs from 'node:fs';
-import fsp from 'node:fs/promises';
+import { replaceJSON } from './lib/json-file.js';
+import { invalidateSession } from './lib/session.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -28,9 +29,7 @@ const AUTH_COOKIE = {
   douyin: ['sessionid', 'sessionid_ss'],
 };
 
-let cache = {};
-let cacheAt = 0;
-let cacheMtime = -1;
+let cache;
 let writeChain = Promise.resolve();
 
 /** 把 "a=1; b=2" 解析成 Map */
@@ -52,39 +51,42 @@ function normalizeCookie(cookie) {
   return [...map].map(([name, value]) => `${name}=${value}`).join('; ');
 }
 
-/**
- * 读磁盘。文件很小，用同步读 + mtime 比对即可；
- * 1 秒内复用内存，避免每次解析都 stat。
- */
+// 单实例内只有写队列可以发布新账号。损坏的账号文件不按空账号覆盖。
 function load() {
-  const now = Date.now();
-  if (now - cacheAt < 1000) return cache;
-  cacheAt = now;
+  if (cache) return cache;
   try {
-    const stat = fs.statSync(FILE);
-    if (stat.mtimeMs !== cacheMtime) {
-      cacheMtime = stat.mtimeMs;
-      cache = JSON.parse(fs.readFileSync(FILE, 'utf8'));
-    }
-  } catch {
+    const data = JSON.parse(fs.readFileSync(FILE, 'utf8'));
+    if (!data || typeof data !== 'object' || Array.isArray(data) ||
+        Object.entries(data).some(([key, record]) =>
+          !ACCOUNT_PLATFORMS.includes(key) || typeof record?.cookie !== 'string')) throw Error();
+    cache = data;
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw Error('账号文件读取失败，请检查本地数据');
     cache = {};
-    cacheMtime = -1;
   }
   return cache;
 }
 
-function persist(data) {
-  cache = data;
-  cacheAt = Date.now();
-  writeChain = writeChain
-    .then(async () => {
-      await fsp.mkdir(DATA_DIR, { recursive: true });
-      await fsp.writeFile(FILE, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-      cacheMtime = (await fsp.stat(FILE)).mtimeMs;
-      cacheAt = Date.now();
-    })
-    .catch((err) => console.error('[accounts] 写入失败:', err.message));
-  return writeChain;
+function mutate(platform, change, reset = false) {
+  const task = writeChain.then(async () => {
+    if (!ACCOUNT_PLATFORMS.includes(platform)) throw Error('未知平台');
+    const old = load()[platform];
+    const record = change(old);
+    if (record === undefined) return null;
+    const next = { ...cache };
+    if (record) next[platform] = record;
+    else delete next[platform];
+    try {
+      await replaceJSON(FILE, next);
+    } catch {
+      throw Error('账号保存失败，请检查磁盘空间与写入权限');
+    }
+    cache = next;
+    if (reset || old?.cookie !== record?.cookie) invalidateSession(platform);
+    return publicAccount(platform, record);
+  });
+  writeChain = task.catch(() => {});
+  return task;
 }
 
 /** 脱敏：只给外部看「有没有登录」，不回传完整 cookie */
@@ -131,29 +133,19 @@ export function isLoggedIn(platform) {
 export async function saveAccount(platform, cookie, extra = {}) {
   const normalized = normalizeCookie(cookie);
   if (!normalized) throw new Error('cookie 为空');
-  const all = { ...load() };
-  all[platform] = {
+  return mutate(platform, old => ({
     cookie: normalized,
-    nickname: extra.nickname || all[platform]?.nickname || '',
+    nickname: extra.nickname || (old?.cookie === normalized ? old.nickname : ''),
     updatedAt: Date.now(),
-  };
-  await persist(all);
-  return publicAccount(platform, all[platform]);
+  }));
 }
 
-export async function setNickname(platform, nickname) {
-  const all = { ...load() };
-  if (!all[platform]?.cookie) return null;
-  all[platform] = { ...all[platform], nickname: String(nickname || '').slice(0, 40) };
-  await persist(all);
-  return publicAccount(platform, all[platform]);
+export function setNickname(platform, nickname) {
+  return mutate(platform, old => old && { ...old, nickname: String(nickname || '').slice(0, 40) });
 }
 
-export async function removeAccount(platform) {
-  const all = { ...load() };
-  delete all[platform];
-  await persist(all);
-  return publicAccount(platform, null);
+export function removeAccount(platform) {
+  return mutate(platform, () => null, true);
 }
 
 /**

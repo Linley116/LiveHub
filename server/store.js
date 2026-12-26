@@ -1,5 +1,5 @@
 // 本地 JSON 存储：保存关注列表（不落任何账号信息）
-import fs from 'node:fs/promises';
+import { recoverableJSON } from './lib/json-file.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -9,40 +9,18 @@ const DATA_DIR = process.env.LIVEHUB_DATA_DIR || path.join(__dirname, '..', 'dat
 const FILE = path.join(DATA_DIR, 'rooms.json');
 
 let cache;
-let recovered = false;
-async function load() {
-  for (const file of [FILE, `${FILE}.bak`]) {
-    try {
-      const data = JSON.parse(await fs.readFile(file, 'utf8'));
-      if (!Array.isArray(data.rooms)) continue;
-      recovered = file !== FILE;
-      if (recovered) console.warn('[store] rooms.json 解析失败，已从 .bak 恢复');
-      return data.rooms;
-    } catch {
-      /* 试下一个 */
-    }
-  }
-  return [];
-}
+const disk = recoverableJSON(FILE, data => Array.isArray(data?.rooms) &&
+  data.rooms.every(room => typeof room?.key === 'string'), { rooms: [] });
 
 function read() {
-  return cache ??= load();
+  return cache ??= disk.load().then(data => data.rooms).catch(err => {
+    cache = undefined;
+    throw err;
+  });
 }
 
 async function write(rooms) {
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  const tmp = `${FILE}.${process.pid}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify({ rooms }, null, 2), 'utf8');
-  // 从备份恢复后，不能用损坏的主文件覆盖唯一可用的备份。
-  if (!recovered) {
-    try {
-      await fs.copyFile(FILE, `${FILE}.bak`);
-    } catch (err) {
-      if (err.code !== 'ENOENT') throw err;
-    }
-  }
-  await fs.rename(tmp, FILE);
-  recovered = false;
+  await disk.write({ rooms });
   cache = rooms;
 }
 

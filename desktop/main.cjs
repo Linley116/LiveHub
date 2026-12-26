@@ -473,7 +473,7 @@ function prepareDataDir() {
   // 首次启动：把打包时带上的关注列表铺进去（只含房间，不含任何账号 cookie）
   const rooms = path.join(dir, 'rooms.json');
   const seed = path.join(__dirname, '..', 'seed', 'rooms.json');
-  if (!fs.existsSync(rooms) && fs.existsSync(seed)) {
+  if (!fs.existsSync(rooms) && !fs.existsSync(rooms + '.bak') && fs.existsSync(seed)) {
     try {
       fs.copyFileSync(seed, rooms);
     } catch (err) {
