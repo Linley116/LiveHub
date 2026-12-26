@@ -52,11 +52,13 @@ const player = {
   degrading: false,
   // 拆流/重连期间忽略错误事件，否则会形成重连死循环
   clearing: false,
-  resolving: false,
-  needsReconnect: false,
+  // 播放阶段互斥。暂停是用户意图，跨断网和换线保留。
+  phase: 'idle',
+  get resolving() { return this.phase === 'preparing' || this.phase === 'resolving'; },
+  get hostOffline() { return this.phase === 'waiting-live'; },
+  get manualRetryRequired() { return this.phase === 'manual'; },
+  get needsReconnect() { return ['retry', 'network', 'manual', 'interrupted', 'exhausted'].includes(this.phase); },
   networkOffline: false,
-  hostOffline: false,
-  manualRetryRequired: false,
   awaitingHealthyPlay: false,
   autoplayBlocked: false,
   stallRetry: false,
@@ -875,7 +877,8 @@ function scheduleOfflineRetry(room) {
     updateText($('#playerMessageText'), `主播当前未开播 · ${left} 秒后自动重试`);
   };
   paint();
-  offlineTimer = setInterval(() => {
+  const timer = offlineTimer = setInterval(() => {
+    if (offlineTimer !== timer) return;
     if (state.currentRoom?.key !== room.key) return clearOfflineTimer();
     if (player.userPaused || isBrowserOffline()) return;
     left -= 1;
@@ -884,7 +887,7 @@ function scheduleOfflineRetry(room) {
       return;
     }
     clearOfflineTimer();
-    loadWatchRoom(room, { fromOfflineRetry: true });
+    loadWatchRoom(room, { fromOfflineRetry: true, fresh: true });
   }, 1000);
 }
 
@@ -897,6 +900,7 @@ function clearPlayerEngine(leaving = false) {
   player.engineEvents = null;
   clearTimeout(player.clearTimer);
   clearTimeout(player.recoverTimer);
+  player.clearTimer = player.recoverTimer = null;
   clearRetryTimer();
   clearTimeout(idleTimer);
   player.clearing = !leaving;
@@ -933,10 +937,7 @@ function cancelWatchRequests() {
   player.degradeTimer = null;
   player.degrading = false;
   player.degradeTask = null;
-  player.resolving = false;
-  player.needsReconnect = false;
-  player.hostOffline = false;
-  player.manualRetryRequired = false;
+  player.phase = 'idle';
   player.awaitingHealthyPlay = false;
   player.autoplayBlocked = false;
   player.stallRetry = false;
@@ -949,14 +950,18 @@ function cancelWatchRequests() {
   lastOnlineReconnectAt = 0;
 }
 
-function stopWatchRoom() {
-  cancelWatchRequests();
+function releaseWatchResources() {
   clearOfflineTimer();
   stopDanmaku();
   stopBufferController();
   stopStallProbe();
-  clearPendingRoomSelect();
   clearPlayerEngine(true);
+}
+
+function stopWatchRoom() {
+  cancelWatchRequests();
+  releaseWatchResources();
+  clearPendingRoomSelect();
   player.streams = [];
   player.qualities = [];
   player.quality = '';
@@ -1038,11 +1043,7 @@ async function enterWatchRoom(room, routeMeta = null) {
   clearPendingRoomSelect();
   cancelWatchRequests();
   const entryId = player.requestId;
-  stopDanmaku();
-  stopBufferController();
-  stopStallProbe();
-  clearOfflineTimer();
-  clearPlayerEngine();
+  releaseWatchResources();
   playback.enter(room, startMeta);
   state.currentRoom = room;
   // 切台只改高亮，保留现有头像、滚动位置和事件绑定。
@@ -1093,7 +1094,7 @@ async function enterWatchRoom(room, routeMeta = null) {
   player.lastDuration = -1;
   player.durationStableAt = 0;
   // 等待偏好期间，旧流的错误和网络恢复事件不能抢先开始新一轮取流。
-  player.resolving = true;
+  player.phase = 'preparing';
   await loadRoomPrefs();
   if (entryId !== player.requestId) return;
   applyRoomPrefs(room);
@@ -1803,18 +1804,16 @@ async function loadDouyuLines(url, signal) {
 }
 
 async function loadWatchRoom(room, options = {}) {
+  if (state.currentRoom?.key !== room.key || (player.phase === 'preparing' && !options.fromEntry)) return;
   clearRetryTimer();
   clearOfflineTimer();
-  player.manualRetryRequired = false;
   const attempt = playback.begin(room.key, options);
   const { controller, requestId } = attempt;
-  player.resolving = true;
-  player.needsReconnect = false;
+  player.phase = 'resolving';
   if (options.quality != null) player.quality = options.quality;
   if (!options.isReconnect && !options.fromOfflineRetry) {
     player.reconnectAttempt = 0;
     player.awaitingHealthyPlay = false;
-    player.hostOffline = false;
     lastReconnectAt = 0;
   }
 
@@ -1867,9 +1866,8 @@ async function loadWatchRoom(room, options = {}) {
     if (sidebarChanged) renderSidebar();
     if (!data.live) {
       clearFirstFrameSession();
-      player.hostOffline = true;
+      player.phase = 'waiting-live';
       player.reconnectAttempt = 0;
-      player.needsReconnect = false;
       clearRetryTimer();
       $('#playerMessage').classList.add('is-error');
       showPlayerMessage('主播当前未开播', 'error');
@@ -1877,8 +1875,6 @@ async function loadWatchRoom(room, options = {}) {
       scheduleOfflineRetry(room);
       return;
     }
-    player.hostOffline = false;
-
     player.platform = room.platform;
     player.qualities = Array.isArray(data.qualities) ? data.qualities : [];
     player.quality = data.quality || player.qualities[0]?.id || '';
@@ -1919,10 +1915,10 @@ async function loadWatchRoom(room, options = {}) {
 
     if (!player.streams.length) throw new Error('平台没有返回可用播放线路');
     // 备用线路可以后台加载，主线路已经能独立报告播放故障。
-    player.resolving = false;
+    player.phase = 'starting';
     if (player.userPaused) {
       clearFirstFrameSession();
-      player.needsReconnect = true;
+      player.phase = 'interrupted';
       return;
     }
     attempt.resolved(linesReadyAt);
@@ -1946,18 +1942,17 @@ async function loadWatchRoom(room, options = {}) {
         renderSidebar();
       }
       clearFirstFrameSession();
-      player.hostOffline = false;
-      player.manualRetryRequired = true;
-      player.needsReconnect = true;
+      player.phase = 'manual';
       showQualityHint('');
       return;
     }
     if (player.userPaused) {
       clearFirstFrameSession();
-      player.needsReconnect = true;
+      player.phase = 'interrupted';
       return;
     }
-    if (player.hostOffline) {
+    if (options.fromOfflineRetry) {
+      player.phase = 'waiting-live';
       clearFirstFrameSession();
       scheduleOfflineRetry(room);
       return;
@@ -1972,7 +1967,7 @@ async function loadWatchRoom(room, options = {}) {
   } finally {
     if (requestId === player.requestId) {
       attempt.finish();
-      player.resolving = false;
+      if (player.resolving) player.phase = 'manual';
     }
   }
 }
@@ -1980,7 +1975,7 @@ async function loadWatchRoom(room, options = {}) {
 /** 切换清晰度：抖音本地切，其余平台带参数重新取流 */
 async function changeQuality(quality) {
   const room = state.currentRoom;
-  if (!room) return;
+  if (!room || player.resolving || player.manualRetryRequired || player.hostOffline) return;
   saveQualityPreference(room.platform, quality);
   patchRoomPrefs(room.key, { quality });
   if (player.qualityMode === 'local') {
@@ -2119,9 +2114,10 @@ function scheduleReconnectRetry(reason, { delay, minDelay = 0, fromStall = false
   const room = state.currentRoom;
   if (!room || $('#watchPage')?.hidden || player.userPaused || player.hostOffline) return;
   if (isBrowserOffline()) return handleNetworkOffline();
-  if (player.retryTimer || player.deferredRetry) return;
+  if (player.manualRetryRequired || player.retryTimer || player.deferredRetry) return;
   if (player.reconnectAttempt >= RECONNECT_MAX_ATTEMPTS) {
-    player.needsReconnect = true;
+    player.phase = 'exhausted';
+    clearFirstFrameSession();
     showPlayerMessage('多次重连失败，请检查网络后点击「重连」', 'error');
     showQualityHint('自动重连已暂停，网络恢复后可自动继续');
     return;
@@ -2129,12 +2125,13 @@ function scheduleReconnectRetry(reason, { delay, minDelay = 0, fromStall = false
   const attempt = player.reconnectAttempt;
   const backoff = delay ?? Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * (2 ** attempt));
   const waitMs = Math.max(backoff, minDelay);
-  player.needsReconnect = true;
+  player.phase = 'retry';
   const requestId = player.requestId;
   const roomKey = room.key;
   const seconds = Math.max(1, Math.round(waitMs / 1000));
   showQualityHint(`${reason || '直播流连接中断'}（${seconds} 秒后自动重试）`);
   const retry = () => {
+    if (player.retryTimer !== timer && player.deferredRetry !== retry) return;
     player.retryTimer = null;
     player.deferredRetry = null;
     if (requestId !== player.requestId || state.currentRoom?.key !== roomKey) return;
@@ -2148,15 +2145,17 @@ function scheduleReconnectRetry(reason, { delay, minDelay = 0, fromStall = false
     player.reconnectAttempt = attempt + 1;
     reconnectLiveStream(reason || '正在自动重连直播流…', { fromRetry: true });
   };
-  player.retryTimer = setTimeout(retry, waitMs);
+  const timer = player.retryTimer = setTimeout(retry, waitMs);
 }
 
 function handleNetworkOffline() {
   player.networkOffline = true;
+  // 进房初始化结束后会再次检查网络。在此之前不能让 online 抢走进房请求。
+  if (player.phase === 'preparing') return;
   if (!state.currentRoom || $('#watchPage')?.hidden || player.hostOffline || player.manualRetryRequired) return;
   clearRetryTimer();
-  player.needsReconnect = true;
-  if (playback.offline()) player.resolving = false;
+  player.phase = 'network';
+  playback.offline();
   // 停掉引擎自身的下载重试，旧流迟到的 playing 也不能取消恢复计划。
   if (player.engineEvents) clearPlayerEngine();
   showPlayerMessage(player.userPaused ? '网络已断开，播放已暂停' : '网络已断开，等待恢复后自动重连…', 'error');
@@ -2781,7 +2780,7 @@ async function reconnectLiveStream(reason, { force = false, fromRetry = false, f
   if (!room || $('#watchPage')?.hidden || player.userPaused || player.hostOffline) return;
   if (isBrowserOffline()) return handleNetworkOffline();
   // 已有解析/重连请求在途，禁止并行堆积
-  if (player.resolving) return;
+  if (player.resolving || (player.manualRetryRequired && !force)) return;
   if (fromStall) player.stallRetry = true;
   else if (force) player.stallRetry = false;
   if (!force && !fromRetry) {
@@ -2848,9 +2847,14 @@ function loadEngine(type) {
 }
 
 async function playStream(stream) {
-  if (!stream) return;
+  if (!stream || player.manualRetryRequired || player.hostOffline || player.resolving) return;
+  if (player.userPaused) {
+    player.phase = 'interrupted';
+    clearPlayerEngine();
+    return;
+  }
   if (isBrowserOffline()) return handleNetworkOffline();
-  player.needsReconnect = false;
+  player.phase = 'starting';
   clearOfflineTimer();
   clearPlayerEngine();
   const video = $('#watchVideo');
@@ -2868,6 +2872,7 @@ async function playStream(stream) {
     if (signal.aborted) return;
     clearFirstFrameSession();
     clearPlayerEngine();
+    player.phase = 'manual';
     showPlayerMessage(err.message || '播放器初始化失败', 'error');
   }
 }
@@ -2972,6 +2977,7 @@ function attachStream(stream, video, signal) {
   };
   video.addEventListener('playing', () => {
     if (signal.aborted || player.userPaused || player.needsReconnect) return;
+    player.phase = 'playing';
     player.playedInRoom = true;
     player.autoplayBlocked = false;
     const hasFrameApi = Boolean(player.stallState?.hasFrameApi);
@@ -3601,7 +3607,7 @@ async function init() {
   });
   $('#lineOptions').addEventListener('click', (event) => {
     const button = event.target.closest('[data-line]');
-    if (!button) return;
+    if (!button || player.resolving || player.manualRetryRequired || player.hostOffline) return;
     closePlayerPopovers();
     clearFirstFrameSession();
     player.line = Number(button.dataset.line);
