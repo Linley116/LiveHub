@@ -60,6 +60,7 @@ function encodeTarget(url) {
 
 export function proxyURL(platform, url, extra) {
   let out = `/api/proxy?p=${platform}&u=${encodeTarget(url)}`;
+  if (extra?.image) out += '&img=1';
   if (extra?.hasBackup) out += '&backup=1';
   if (extra?.room) out += `&r=${encodeURIComponent(extra.room)}`;
   if (extra?.name) out += `&n=${encodeURIComponent(extra.name)}`;
@@ -190,8 +191,16 @@ async function handleProxy(req, res, opts = {}) {
   // 只在客户端短暂复用成功的图片响应，签名到期前失效。直播流仍禁止缓存。
   const expires = Number(url.searchParams.get('x-expires'));
   const ttl = expires > 0 ? Math.min(300, Math.floor(expires - Date.now() / 1000)) : 300;
-  const cacheImage = picture && upstream.status === 200 && /^image\/(png|jpe?g|webp|avif|gif)(;|$)/i.test(ctype);
-  res.set('Cache-Control', cacheImage && ttl > 0 ? `private, max-age=${ttl}` : 'no-store');
+  // 目录图片仅在浏览器私有缓存中短暂复用。其他平台带查询参数的签名规则未知。
+  const catalogImage = req.query.img === '1' && !roomId && !url.search && !upstream.redirected &&
+    ['huya', 'douyu', 'bilibili'].includes(platform) && hostAllowed(url.hostname);
+  const policy = upstream.headers.get('cache-control') || '';
+  const maxAge = policy.match(/(?:^|,)\s*max-age\s*=\s*"?(\d+)/i);
+  const remaining = Number(maxAge?.[1] ?? Infinity) - Number(upstream.headers.get('age') || 0);
+  const seconds = Math.floor(Math.min(picture ? ttl : 60, remaining));
+  const cacheImage = (picture || catalogImage) && !req.headers.range && !isPlaylist &&
+    !/no-store|no-cache/i.test(policy) && upstream.status === 200 && /^image\/(png|jpe?g|webp|avif|gif)(;|$)/i.test(ctype);
+  res.set('Cache-Control', cacheImage && seconds > 0 ? `private, max-age=${seconds}` : 'no-store');
 
   if (isPlaylist) {
     let text;

@@ -245,3 +245,27 @@ test('抖音头像首个响应体传输不完整可恢复，快速成功不重�
   await task;
   assert.equal(fallback, 1);
 });
+
+test('目录图片只短暂私有缓存，遵守上游期限，查询签名、分段和媒体不缓存', async t => {
+  let headers;
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { headers }));
+  async function cache(extra = {}, policy = {}, reqHeaders = {}) {
+    headers = { 'content-type': 'image/jpeg', ...policy };
+    const res = Object.assign(new EventEmitter(), {
+      set(k, v) { this[k] = v; }, status() { return this; }, end() {},
+    });
+    const query = { p: 'huya', u: 'https://mock.msstatic.com/sample.jpg', img: '1', ...extra };
+    await proxyHandler({ headers: reqHeaders, query }, res);
+    return res['Cache-Control'];
+  }
+  assert.equal(await cache(), 'private, max-age=60');
+  assert.equal(await cache({}, { 'cache-control': 'public, max-age=20', age: '6' }), 'private, max-age=14');
+  for (const value of ['no-store', 'no-cache', 'max-age=0']) {
+    assert.equal(await cache({}, { 'cache-control': value }), 'no-store');
+  }
+  assert.equal(await cache({ img: undefined }), 'no-store');
+  assert.equal(await cache({ u: 'https://mock.msstatic.com/sample.jpg?expires=1' }), 'no-store');
+  assert.equal(await cache({ r: 'mock' }), 'no-store');
+  assert.equal(await cache({}, {}, { range: 'bytes=0-50' }), 'no-store');
+  assert.equal(await cache({}, { 'content-type': 'video/mp4' }), 'no-store');
+});

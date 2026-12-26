@@ -109,6 +109,14 @@ test('本地 API 合并重复刷新与解析，区分画质、强制重连，卡
   assert.equal(catalog, 1 + first.rooms.length);
   assert.equal(playback, 0);
   assert.equal((await api('rooms/refresh', {})).refreshed, 0);
+  // 同一次静默刷新只解析过期房间，不拉取仍然新鲜的房间。
+  const extra = await store.addRoom({ platform: 'huya', roomId: '9988', lastChecked: Date.now() - 90_000 });
+  const before = catalog;
+  const partial = await api('rooms/refresh', {});
+  assert.equal(partial.refreshed, 1);
+  assert.equal(catalog, before + 1);
+  assert.equal(partial.rooms.find(room => room.key === extra.room.key).live, true);
+  assert.equal(playback, 0);
   const route = 'resolve?platform=huya&room=9999&ratio=0';
   await Promise.all([api(route), api(route)]);
   await api(route);

@@ -50,7 +50,8 @@ const PLATFORMS = {
   },
 };
 
-/** platform -> { win, roomId, queue } */
+// 短时间连续发言复用页面，最后一个任务结束后再计时。
+const SENDER_IDLE_MS = 60_000;
 const senders = new Map();
 
 /** 最近一次发送成功的时间：用来判断「发不出去」是不是因为太频繁 */
@@ -117,7 +118,10 @@ function createSender(platform) {
   });
   win.webContents.setAudioMuted(true);
   const entry = { win, platform, roomId: null, chain: Promise.resolve(), conf, seeded: false };
-  win.on('closed', () => senders.delete(platform));
+  win.on('closed', () => {
+    clearTimeout(entry.idleTimer);
+    if (senders.get(platform) === entry) senders.delete(platform);
+  });
   return entry;
 }
 
@@ -357,6 +361,7 @@ function sendDanmaku({ platform, roomId, content }) {
   }
 
   const entry = getSender(platform);
+  clearTimeout(entry.idleTimer);
   const run = async () => {
     let watcher;
     try {
@@ -464,7 +469,15 @@ function sendDanmaku({ platform, roomId, content }) {
 
   // 串行化
   const task = entry.chain.then(run, run);
-  entry.chain = task.catch(() => {});
+  const tail = task.catch(() => {});
+  entry.chain = tail;
+  tail.then(() => {
+    if (entry.chain !== tail || senders.get(platform) !== entry || entry.win.isDestroyed()) return;
+    entry.idleTimer = setTimeout(() => {
+      if (entry.chain !== tail || senders.get(platform) !== entry || entry.win.isDestroyed()) return;
+      entry.win.destroy();
+    }, SENDER_IDLE_MS);
+  });
   return task;
 }
 
@@ -690,6 +703,7 @@ function restrictedResult(conf, hit) {
 
 function closeAllSenders() {
   for (const entry of senders.values()) {
+    clearTimeout(entry.idleTimer);
     try {
       if (!entry.win.isDestroyed()) entry.win.destroy();
     } catch {
