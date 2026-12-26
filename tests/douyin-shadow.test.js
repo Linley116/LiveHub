@@ -85,7 +85,7 @@ test('抖音窗口只提取官方同房间的播放档位与公开资料，兼�
   assert.equal(f.sent.length, 5);
 });
 
-function desktop(onPush) {
+function desktop(onPush, clock = {}) {
   const ipcMain = Object.assign(new EventEmitter(), { handle() {} });
   class BrowserWindow extends EventEmitter {
     webContents = Object.assign(new EventEmitter(), {
@@ -97,7 +97,7 @@ function desktop(onPush) {
   }
   const module = {};
   runInNewContext(source('shadow.cjs'), {
-    module, __dirname: '.', URL, Date, setTimeout, clearTimeout, ArrayBuffer, Buffer,
+    module, __dirname: '.', URL, Date, setTimeout, clearTimeout, ArrayBuffer, Buffer, ...clock,
     require: name => name === 'electron' ? { ipcMain, BrowserWindow } : { join },
   });
   const shadow = module.exports;
@@ -279,4 +279,57 @@ test('网络恢复只重载一次当前抖音窗口，清除旧帧，切台关�
   shadow.closeAllShadows();
   assert.equal(shadow.recoverShadow('42'), false);
   assert.equal(loads, 1);
+});
+
+test('抖音下播页只认同房间主记录，推荐流不得冒充主播', async () => {
+  const { fromDesktopPlayback } = await import('../server/resolvers/douyin.js');
+  const f = page();
+  const reply = { status_code: 0, data: { data: [{ status: 4 }],
+    similar_rooms: [{ web_rid: '43', room: { status: 2, stream_url: stream } }] } };
+  f.xhr(endpoint, { ...reply, status_code: 1 });
+  f.xhr(endpoint, { data: { data: [{ status: 4, web_rid: '43' }] } });
+  f.xhr(endpoint, { data: { data: [] } });
+  assert.equal(f.sent.length, 0);
+  f.xhr(endpoint, reply);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.sent[0].payload)), { roomId: '42', offline: true });
+  const { shadow, emit } = desktop();
+  try {
+    const pending = fromDesktopPlayback(shadow, '42');
+    emit(f.sent[0].payload);
+    assert.deepEqual(await pending, { platform: 'douyin', roomId: '42', live: false, streams: [], online: 0 });
+    emit(stream);
+    assert.equal((await fromDesktopPlayback(shadow, '42')).live, true);
+    emit({ blocked: true, offline: true });
+    await assert.rejects(fromDesktopPlayback(shadow, '42'), { code: 'DOUYIN_ACCESS_DENIED' });
+  } finally { shadow.closeAllShadows(); }
+});
+
+test('抖音慢加载共享有界等待，超时后新请求可再次等待，退出取消计时', async () => {
+  let now = 1000;
+  let timer;
+  const { shadow, emit } = desktop(null, {
+    Date: { now: () => now },
+    setTimeout(fn, ms) { timer = { fn, ms }; return timer; },
+    clearTimeout(id) { if (timer === id) timer = null; },
+  });
+  now += 2000;
+  const first = shadow.getPlayback('42');
+  const original = timer;
+  const second = shadow.getPlayback('42');
+  assert.equal(timer, original);
+  assert.equal(timer.ms, 8000);
+  now += 8000;
+  timer.fn();
+  assert.deepEqual(await Promise.all([first, second]), [null, null]);
+  const next = shadow.getPlayback('42');
+  assert.equal(timer.ms, 3500);
+  emit(stream);
+  assert.ok((await next).flv_pull_url);
+  assert.equal(timer, null);
+  shadow.closeAllShadows();
+  shadow.openShadow('42');
+  const pending = shadow.getPlayback('42');
+  shadow.closeAllShadows();
+  assert.equal(await pending, null);
+  assert.equal(timer, null);
 });

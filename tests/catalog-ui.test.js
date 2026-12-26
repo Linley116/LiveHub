@@ -36,6 +36,9 @@ test('导入后显示完整目录，平台切换、资料补全及重复导入�
   assert.equal(getVisibleRooms().length, 14);
   assert.match(renderCard({ ...room, live: true }), /live-state is-live/);
   assert.match(renderCard(room), /资料待更新/);
+  const stale = renderCard({ ...room, live: true, online: 50, lastError: '模拟刷新失败' });
+  assert.match(stale, /live-state is-pending/);
+  assert.doesNotMatch(stale, /live-state is-live|cover-audience/);
   state.rooms.at(-1).anchor = '恢复昵称';
   buttons[0].click();
   assert.equal(getVisibleRooms().length, 14);

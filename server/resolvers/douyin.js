@@ -187,6 +187,7 @@ export async function fromDesktopPlayback(shadow, roomId) {
   const playback = await shadow.getPlayback(roomId);
   checkDesktopAccess(shadow, roomId);
   if (!playback || playback.blocked) return null;
+  if (playback.offline === true) return { platform: 'douyin', roomId, live: false, streams: [], online: 0 };
   const streams = extractStreams(playback);
   if (!streams.length) return null;
   const { anchor, avatar, cover, coverAlt, title } = playback;

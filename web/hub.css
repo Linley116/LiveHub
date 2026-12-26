@@ -232,6 +232,7 @@ html[data-theme="light"] .brand-live { color: #191d19; }
 /* 右侧状态点：绿=开播，浅灰=未开播 */
 .nav-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: color-mix(in srgb, var(--text) 22%, transparent); }
 .nav-dot.is-on { background: var(--live); }
+.nav-dot.is-pending { background: var(--warn); }
 .nav-count { flex: none; color: var(--text-dim); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
 
 /* 特别关注：独立区块，不加入下面的滚动容器——

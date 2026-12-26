@@ -93,6 +93,8 @@ const roomName = (room) =>
   room.customTitle || room.title || room.anchor || `${platform(room.platform).short} 房间 ${room.roomId}`;
 const creatorName = (room) => room.anchor || room.importedName || room.customTitle || `${platform(room.platform).short} ${room.roomId}`;
 const missingProfile = (room) => room.platform === 'douyin' && !room.anchor;
+// 目录刷新失败时保留旧资料，但不能把上一次开播当作本次确认。
+const uncertainLive = room => room?.platform === 'douyin' && room.live && !!room.lastError;
 const creatorKey = (room) => room.anchor
   ? `name:${room.anchor.trim().toLocaleLowerCase()}`
   : `room:${room.platform}:${room.roomId}`;
@@ -235,7 +237,9 @@ function renderSidebar() {
       : '';
     const primaryRoom = creator.live ? (creator.rooms.find((room) => room.live) || creator.rooms[0]) : creator.rooms[0];
     const title = missingProfile(primaryRoom) ? '资料待更新' : roomName(primaryRoom) || (creator.live ? '直播中' : '未开播');
-    const dot = `<span class="nav-dot ${creator.live ? 'is-on' : 'is-off'}" title="${creator.live ? '直播中' : '未开播'}" aria-label="${creator.live ? '直播中' : '未开播'}"></span>`;
+    const dot = uncertainLive(primaryRoom)
+      ? '<span class="nav-dot is-pending" title="开播状态待确认" aria-label="开播状态待确认"></span>'
+      : `<span class="nav-dot ${creator.live ? 'is-on' : 'is-off'}" title="${creator.live ? '直播中' : '未开播'}" aria-label="${creator.live ? '直播中' : '未开播'}"></span>`;
     const watchingThis = state.currentRoom && creatorKey(state.currentRoom) === creator.key;
     return `<button class="creator-nav ${compact ? 'is-pinned' : ''} ${watchingThis ? 'is-selected' : ''} ${creator.live ? 'is-live' : ''}" data-creator="${escapeHTML(creator.key)}" draggable="true">
       <span class="creator-avatar" style="--platform-color:${p.color}">
@@ -674,7 +678,7 @@ function renderCard(room, index = 0) {
     </div>` + (room.cover
     ? `<img class="room-cover-image" src="${escapeHTML(src)}" data-primary="${escapeHTML(room.coverAlt ? room.cover : '')}" data-backup="${escapeHTML(backup)}" ${index < 3 && !state.currentRoom ? 'loading="eager" fetchpriority="high"' : 'loading="lazy"'} decoding="async" alt="${escapeHTML(creator)} 的直播封面" onload="coverLoaded(this)" onerror="coverFailed(this)">`
     : '');
-  const pending = !room.live && (room.pending || room.lastChecked === null || (missingProfile(room) && room.lastError));
+  const pending = uncertainLive(room) || (!room.live && (room.pending || room.lastChecked === null || (missingProfile(room) && room.lastError)));
   // 状态只在封面上留一个信号：直播中（红点）/ 待更新（黄点）。
   // 未开播不再放胶囊，封面压灰 + 居中「未开播」，整页少一排灰胶囊，干净很多。
   // 状态只用一个小圆点表达，不再每条都挂「直播中」胶囊——四张卡片重复同一个标签很吵
@@ -684,7 +688,7 @@ function renderCard(room, index = 0) {
       ? '<span class="live-state is-live" title="直播中" aria-label="直播中"><i></i></span>'
       : '';
   // 人气从标题行挪到封面左下角，标题行只留标题
-  const audience = audienceBadge(room);
+  const audience = pending ? '' : audienceBadge(room);
   const url = `#/room/${encodeURIComponent(room.key)}`;
   const cardState = pending ? ' is-pending' : room.live ? ' is-live' : '';
 
@@ -743,7 +747,7 @@ function patchCards(grid, rooms, { old, changed }) {
       template.innerHTML = renderCard(room, index);
       card = template.content.firstElementChild;
     } else {
-      if (room.live && old.get(room.key)?.online !== room.online) {
+      if (room.live && !uncertainLive(room) && old.get(room.key)?.online !== room.online) {
         const badge = card.querySelector('.cover-audience');
         if (!room.online) badge?.remove();
         else if (badge) badge.firstChild.textContent = fmtNum(room.online);
@@ -758,8 +762,9 @@ function patchCards(grid, rooms, { old, changed }) {
 function renderRooms(delta) {
   const rooms = getVisibleRooms();
   $('#catalogTitle').textContent = '全部主播';
-  const liveCount = rooms.filter((room) => room.live).length;
-  $('#catalogSubtitle').textContent = `${rooms.length} 个房间 · ${liveCount} 个正在直播`;
+  const liveCount = rooms.filter((room) => room.live && !uncertainLive(room)).length;
+  const uncertain = rooms.filter(uncertainLive).length;
+  $('#catalogSubtitle').textContent = `${rooms.length} 个房间 · ${liveCount} 个正在直播${uncertain ? ` · ${uncertain} 个待确认` : ''}`;
   const grid = $('#roomGrid');
   if (delta) patchCards(grid, rooms, delta);
   else grid.innerHTML = rooms.map(renderCard).join('');
@@ -1825,7 +1830,7 @@ async function loadWatchRoom(room, options = {}) {
     let linesReadyAt = monotonicNow();
     const cachedRoom = state.rooms.find((item) => item.key === room.key);
     const sidebarChanged = cachedRoom && (
-      cachedRoom.live !== !!data.live ||
+      cachedRoom.live !== !!data.live || uncertainLive(cachedRoom) ||
       (data.anchor || room.anchor) !== cachedRoom.anchor ||
       (data.title || room.title) !== cachedRoom.title ||
       (data.avatar || room.avatar) !== cachedRoom.avatar
@@ -1835,12 +1840,12 @@ async function loadWatchRoom(room, options = {}) {
       anchor: data.anchor || room.anchor,
       avatar: data.avatar || room.avatar,
       pending: false,
-      lastError: data.anchor ? '' : room.lastError,
+      lastError: data.anchor || room.anchor ? '' : room.lastError,
       cover: data.cover || room.cover,
       coverAlt: data.cover ? data.coverAlt : room.coverAlt,
       area: data.area || room.area,
       live: !!data.live,
-      online: Number(data.online) || room.online || 0,
+      online: data.live ? Number(data.online) || room.online || 0 : 0,
       lastChecked: Date.now(),
     });
     $('#watchTitle').textContent = roomName(room);
