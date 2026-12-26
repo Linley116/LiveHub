@@ -367,3 +367,53 @@ test('桌面 SDK 与直接接口共用解析规则，未知档位仍受主进程
     assert.deepEqual((await fromDesktopPlayback(shadow, '42')).streams.map(s => s.type), ['hls']);
   } finally { shadow.closeAllShadows(); }
 });
+
+test('抖音到期和强制重试都不能复用旧地址，冷却期、受限和退出不重复打开', async () => {
+  const { shadow, entry, emit } = desktop();
+  let loads = 0;
+  entry.win.loadURL = async () => { loads++; };
+  emit(stream);
+  shadow.preparePlayback('42', false);
+  assert.equal(loads, 0);
+  entry.receivedAt -= 31_000;
+  shadow.preparePlayback('42', false);
+  assert.equal(loads, 1);
+  assert.equal(entry.playback, null);
+  await new Promise(resolve => setImmediate(resolve));
+  emit(stream);
+  shadow.preparePlayback('42', true);
+  assert.equal(entry.playback, null);
+  assert.equal(loads, 1);
+  entry.recoveredAt = 0;
+  emit(stream);
+  shadow.preparePlayback('42', true);
+  assert.equal(loads, 2);
+  assert.equal(entry.playback, null);
+  emit({ blocked: true });
+  shadow.preparePlayback('42', true);
+  shadow.closeAllShadows();
+  shadow.preparePlayback('42', true);
+  assert.equal(loads, 2);
+});
+
+test('桌面手动重连只采纳重载后的同房间地址，页面代次在解析前确定', async t => {
+  const { startServer } = await import('../server/index.js');
+  const { PLATFORMS } = await import('../server/resolvers/index.js');
+  const { shadow, entry, emit } = desktop();
+  const { server, port } = await startServer({ port: 0, douyinShadow: shadow });
+  t.after(() => { shadow.closeAllShadows(); server.close(); });
+  t.mock.method(PLATFORMS.douyin, 'resolve', async () => {
+    throw Object.assign(new Error('模拟空正文'), { code: 'DOUYIN_EMPTY_RESPONSE', retryable: false });
+  });
+  emit(stream);
+  const updated = flv.replace('mock', 'renewed');
+  let loads = 0;
+  entry.win.loadURL = async () => {
+    loads++;
+    setImmediate(() => emit({ flv_pull_url: { HD1: updated } }));
+  };
+  const result = await (await fetch('http://127.0.0.1:' + port + '/api/resolve?platform=douyin&room=42&fresh=1')).json();
+  assert.equal(loads, 1);
+  assert.equal(result.streams.length, 1);
+  assert.equal(new URL(result.streams[0].url, origin).searchParams.get('u'), updated);
+});

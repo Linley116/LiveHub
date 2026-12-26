@@ -107,6 +107,20 @@ function playbackSession(roomId) {
   return shadowWindows.get(roomId)?.generation;
 }
 
+// 在服务端捕获页面代次前刷新。只操作已有同房间窗口，受限时保持原状。
+function preparePlayback(roomId, fresh) {
+  const entry = shadowWindows.get(roomId);
+  if (!entry || entry.blocked || !validPage(entry)) return;
+  if (!entry.playback) {
+    if (Date.now() - entry.openedAt >= PLAYBACK_TTL) recoverShadow(roomId);
+    return;
+  }
+  if (!fresh && Date.now() - entry.receivedAt < PLAYBACK_TTL) return;
+  // 冷却期间也不能回退到刚刚失败的签名。
+  entry.playback = null;
+  recoverShadow(roomId);
+}
+
 function playbackState(roomId) {
   const entry = shadowWindows.get(roomId);
   if (!entry?.playback || entry.blocked || !validPage(entry) || Date.now() - entry.receivedAt > PLAYBACK_TTL) return null;
@@ -286,6 +300,7 @@ module.exports = {
   setServerPort,
   getShadows,
   getPlayback,
+  preparePlayback,
   playbackSession,
   playbackState,
   isBlocked,

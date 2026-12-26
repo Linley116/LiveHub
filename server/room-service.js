@@ -114,6 +114,7 @@ export async function refreshCatalog(force) {
 export async function resolveCached(platform, roomId, opts, fresh, shadow, client) {
   const { qn, rate, ratio, quality } = opts;
   const key = JSON.stringify([platform, roomId, qn, rate, ratio, quality]);
+  shadow?.preparePlayback?.(roomId, fresh);
   const generation = shadow?.playbackSession?.(roomId);
   const signal = sessionSignal(platform);
   const checkAccess = () => {
