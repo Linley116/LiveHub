@@ -61,10 +61,12 @@ const player = {
   awaitingHealthyPlay: false,
   autoplayBlocked: false,
   stallRetry: false,
+  playedInRoom: false,
   stallState: null,
   playSeq: 0,
   reconnectAttempt: 0,
   retryTimer: null,
+  deferredRetry: null,
   firstFrameSession: null,
   // 用来区分「分片流结束」和「HLS 时长正常增长」
   lastDuration: -1,
@@ -789,7 +791,10 @@ function scheduleOfflineRetry(room) {
     if (state.currentRoom?.key !== room.key) return clearOfflineTimer();
     if (player.userPaused || isBrowserOffline()) return;
     left -= 1;
-    if (left > 0) return paint();
+    if (left > 0) {
+      if (!isDocumentHidden()) paint();
+      return;
+    }
     clearOfflineTimer();
     loadWatchRoom(room, { fromOfflineRetry: true });
   }, 1000);
@@ -830,6 +835,7 @@ function clearPlayerEngine(leaving = false) {
 function clearRetryTimer() {
   clearTimeout(player.retryTimer);
   player.retryTimer = null;
+  player.deferredRetry = null;
 }
 
 function cancelWatchRequests() {
@@ -849,6 +855,7 @@ function cancelWatchRequests() {
   player.awaitingHealthyPlay = false;
   player.autoplayBlocked = false;
   player.stallRetry = false;
+  player.playedInRoom = false;
   player.playSeq++;
   player.reconnectAttempt = 0;
   player.lowBufferSince = 0;
@@ -859,7 +866,6 @@ function cancelWatchRequests() {
 
 function stopWatchRoom() {
   cancelWatchRequests();
-  clearInterval(latencyTimer);
   clearOfflineTimer();
   stopDanmaku();
   stopBufferController();
@@ -947,7 +953,6 @@ async function enterWatchRoom(room, routeMeta = null) {
   clearPendingRoomSelect();
   cancelWatchRequests();
   const entryId = player.requestId;
-  clearInterval(latencyTimer);
   stopDanmaku();
   stopBufferController();
   stopStallProbe();
@@ -1010,7 +1015,6 @@ async function enterWatchRoom(room, routeMeta = null) {
   document.querySelector('.catalog').scrollTop = 0;
   $('#watchPage').scrollTop = 0;
   startDanmaku(room);
-  startLatencyProbe();
   startBufferController();
   startStallProbe();
   loadWatchRoom(room, { fromEntry: true });
@@ -1081,7 +1085,7 @@ function startDanmaku(room) {
   });
 
   source.addEventListener('message', (event) => {
-    if (danmaku.source !== source || !player.overlay) return;
+    if (danmaku.source !== source || !player.overlay || isDocumentHidden()) return;
     pushDanmaku(JSON.parse(event.data));
   });
 }
@@ -1314,7 +1318,7 @@ function pushDanmaku(msg, { self = false } = {}) {
   // 只能靠「刚才发过同内容」来判断，否则自己发的会显示成两条。
   if (!self && consumeSelfEcho(msg)) return;
 
-  return player.overlay ? spawnOverlay(msg) : null;
+  return player.overlay && !isDocumentHidden() ? spawnOverlay(msg) : null;
 }
 
 /** 判断弹幕颜色是否偏暗（用于选描边方向）：支持 #rgb / #rrggbb / rgb() */
@@ -2015,11 +2019,11 @@ function isRetryableResolveError(error) {
   return /网络|连接|超时|timeout|fetch|econn|enotfound|ehostunreach|eai_again|temporar|不可用|中断|没有返回可用播放线路/i.test(text);
 }
 
-function scheduleReconnectRetry(reason, { delay, minDelay = 0 } = {}) {
+function scheduleReconnectRetry(reason, { delay, minDelay = 0, fromStall = false } = {}) {
   const room = state.currentRoom;
   if (!room || $('#watchPage')?.hidden || player.userPaused || player.hostOffline) return;
   if (isBrowserOffline()) return handleNetworkOffline();
-  if (player.retryTimer) return;
+  if (player.retryTimer || player.deferredRetry) return;
   if (player.reconnectAttempt >= RECONNECT_MAX_ATTEMPTS) {
     player.needsReconnect = true;
     showPlayerMessage('多次重连失败，请检查网络后点击「重连」', 'error');
@@ -2034,12 +2038,21 @@ function scheduleReconnectRetry(reason, { delay, minDelay = 0 } = {}) {
   const roomKey = room.key;
   const seconds = Math.max(1, Math.round(waitMs / 1000));
   showQualityHint(`${reason || '直播流连接中断'}（${seconds} 秒后自动重试）`);
-  player.retryTimer = setTimeout(() => {
+  const retry = () => {
     player.retryTimer = null;
+    player.deferredRetry = null;
     if (requestId !== player.requestId || state.currentRoom?.key !== roomKey) return;
+    if (player.userPaused || player.hostOffline || player.manualRetryRequired) return;
+    // 未起播或画面停滞的重试等回前台再执行。已起播的断流和小窗仍需恢复声音。
+    if (isDocumentHidden() && (!player.playedInRoom || fromStall) &&
+        document.pictureInPictureElement !== $('#watchVideo')) {
+      player.deferredRetry = retry;
+      return;
+    }
     player.reconnectAttempt = attempt + 1;
     reconnectLiveStream(reason || '正在自动重连直播流…', { fromRetry: true });
-  }, waitMs);
+  };
+  player.retryTimer = setTimeout(retry, waitMs);
 }
 
 function handleNetworkOffline() {
@@ -2093,7 +2106,7 @@ function bindPlaybackRecovery() {
   window.addEventListener('offline', handleNetworkOffline);
   window.addEventListener('online', handleNetworkOnline);
   if (typeof document?.addEventListener === 'function') {
-    document.addEventListener('visibilitychange', handleVisibilityChangeForStall);
+    document.addEventListener('visibilitychange', handlePlaybackVisibility);
   }
   $('#watchVideo').addEventListener('error', () => {
     // 拆流时 video.load() 也会触发 error。只处理当前引擎的错误。
@@ -2423,17 +2436,22 @@ function resetStallWindow(now = monotonicNow()) {
   if (qf !== null) st.lastQualityFrames = qf;
 }
 
-function handleVisibilityChangeForStall() {
+function handlePlaybackVisibility() {
   const st = player.stallState;
-  if (!st) return;
   if (isDocumentHidden()) {
-    st.wasHidden = true;
+    if (st) st.wasHidden = true;
+    if (probeActive) {
+      pauseVisualProbes();
+      $('#danmakuOverlay')?.replaceChildren();
+    }
     return;
   }
-  if (st.wasHidden) {
+  if (st?.wasHidden) {
     st.wasHidden = false;
     resetStallWindow();
   }
+  if (probeActive) resumeVisualProbes();
+  player.deferredRetry?.();
 }
 
 function markPlaybackHealthy(st, now = monotonicNow()) {
@@ -2561,6 +2579,7 @@ function checkPlaybackStall(video, now = monotonicNow()) {
   }
 }
 
+let probeActive = false;
 let diagTimer;
 let diagPeriodic;
 let diagFrameId;
@@ -2571,6 +2590,13 @@ function startStallProbe() {
   player.diagLastAt = {};
   player.diagCount = 0;
   player.diagBufferLow = 99;
+  probeActive = true;
+  resumeVisualProbes();
+}
+
+function resumeVisualProbes() {
+  if (diagTimer != null || isDocumentHidden()) return;
+  startLatencyProbe();
   diagTimer = setInterval(samplePlayback, DIAG_SAMPLE_MS);
   startFrameProbe();
   // 每 60 秒记一条「一切正常」的快照：万一用户说卡但我们没抓到事件，
@@ -2607,7 +2633,9 @@ function startFrameProbe() {
   diagFrameId = video.requestVideoFrameCallback(onFrame);
 }
 
-function stopStallProbe() {
+function pauseVisualProbes() {
+  clearInterval(latencyTimer);
+  latencyTimer = null;
   clearInterval(diagTimer);
   clearInterval(diagPeriodic);
   diagTimer = null;
@@ -2618,9 +2646,14 @@ function stopStallProbe() {
   }
   diagFrameId = null;
   player.frameStats = null;
-  player.stallState = null;
   player.diagRing = [];
   player.diagFrozenSince = 0;
+}
+
+function stopStallProbe() {
+  probeActive = false;
+  pauseVisualProbes();
+  player.stallState = null;
 }
 
 function samplePlayback() {
@@ -2815,11 +2848,11 @@ async function reconnectLiveStream(reason, { force = false, fromRetry = false, f
   if (fromStall) player.stallRetry = true;
   else if (force) player.stallRetry = false;
   if (!force && !fromRetry) {
-    if (player.retryTimer) return;
+    if (player.retryTimer || player.deferredRetry) return;
     const elapsed = Date.now() - lastReconnectAt;
     const minDelay = lastReconnectAt && elapsed < RECONNECT_THROTTLE_MS ? RECONNECT_THROTTLE_MS - elapsed : 0;
     if (player.awaitingHealthyPlay || player.reconnectAttempt > 0 || minDelay > 0) {
-      scheduleReconnectRetry(reason, { minDelay });
+      scheduleReconnectRetry(reason, { minDelay, fromStall });
       return;
     }
   }
@@ -3002,6 +3035,7 @@ function attachStream(stream, video, signal) {
   };
   video.addEventListener('playing', () => {
     if (signal.aborted || player.userPaused || player.needsReconnect) return;
+    player.playedInRoom = true;
     player.autoplayBlocked = false;
     const hasFrameApi = Boolean(player.stallState?.hasFrameApi);
     if (!hasFrameApi && !player.stallRetry && video.readyState >= 2) {
@@ -3166,6 +3200,7 @@ function bindPictureInPicture() {
     const active = document.pictureInPictureElement === video;
     button.classList.toggle('is-active', active);
     button.title = active ? '退出小窗' : '小窗模式';
+    if (active) player.deferredRetry?.();
   };
   video.addEventListener('enterpictureinpicture', sync);
   video.addEventListener('leavepictureinpicture', sync);

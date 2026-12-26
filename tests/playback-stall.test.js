@@ -1009,3 +1009,99 @@ test('帧间隔过长仅重新观察，后续持续出帧才结束退避', async
   assert.equal(f.resolveCalls().length, 3);
   f.stopWatchRoom();
 });
+
+function setHidden(f, hidden) {
+  f.doc.hidden = hidden;
+  f.doc.visibilityState = hidden ? 'hidden' : 'visible';
+  f.doc.dispatchEvent(new Event('visibilitychange'));
+}
+
+test('后台到期的重试不取流、不消耗次数，恢复只执行一次，退出后失效', async () => {
+  const f = createFixture();
+  await f.enterWatchRoom(makeRoom());
+  await f.flush();
+  assert.ok(f.player.retryTimer);
+  setHidden(f, true);
+  await f.advanceBy(65_000);
+  assert.equal(f.resolveCalls().length, 1);
+  assert.equal(f.player.reconnectAttempt, 0);
+  setHidden(f, false);
+  setHidden(f, false);
+  await f.flush();
+  assert.equal(f.resolveCalls().length, 2);
+  assert.equal(f.player.reconnectAttempt, 1);
+  setHidden(f, true);
+  await f.advanceBy(20_000);
+  f.stopWatchRoom();
+  setHidden(f, false);
+  await f.advanceBy(60_000);
+  assert.equal(f.resolveCalls().length, 2);
+  assert.equal(f.frames.size, 0);
+});
+
+test('隐藏时停止诊断、延迟显示和弹幕绘制，恢复不重复注册或误判停滞', async () => {
+  const f = createFixture({ onFetch: async url => jsonResponse(url.startsWith('/api/resolve')
+    ? { live: true, streams: [{ type: 'flv', url: '/mock.flv' }] } : {}) });
+  installFakeFlv(f.env);
+  await f.enterWatchRoom(makeRoom());
+  await f.flush();
+  f.emitFrame();
+  f.player.overlay = true;
+  const intervals = () => [...f.timers.values()].filter(t => t.interval).length;
+  const initial = intervals();
+  setHidden(f, true);
+  assert.equal(intervals(), initial - 3);
+  assert.equal(f.frames.size, 0);
+  assert.equal(f.env.pushDanmaku({ content: 'hidden' }), null);
+  const before = f.diagCalls().length;
+  await f.advanceBy(65_000);
+  assert.equal(f.diagCalls().length, before);
+  setHidden(f, false);
+  setHidden(f, false);
+  assert.equal(intervals(), initial);
+  assert.equal(f.frames.size, 1);
+  await f.advanceBy(6000);
+  assert.equal(f.resolveCalls().length, 1);
+});
+
+test('已起播的后台断流继续重试，画中画也不因主窗口隐藏阻塞取流', async () => {
+  for (const pip of [false, true]) {
+    const f = createFixture({ onFetch: async url => jsonResponse(url.startsWith('/api/resolve')
+      ? { live: true, streams: [{ type: 'flv', url: '/mock.flv' }] } : {}) });
+    installFakeFlv(f.env);
+    await f.enterWatchRoom(makeRoom());
+    await f.flush();
+    if (pip) f.doc.pictureInPictureElement = f.video;
+    else f.video.dispatchEvent(new Event('playing'));
+    f.env.scheduleReconnectRetry('网络中断');
+    setHidden(f, true);
+    await f.advanceBy(3000);
+    assert.equal(f.resolveCalls().length, 2);
+    setHidden(f, false);
+    await f.flush();
+    assert.equal(f.resolveCalls().length, 2);
+    f.stopWatchRoom();
+    assert.equal(f.player.playedInRoom, false);
+  }
+});
+
+test('隐藏时已排定的画面停滞重试等待前台，期间手动暂停取消恢复', async () => {
+  const f = createFixture({ onFetch: async url => jsonResponse(url.startsWith('/api/resolve')
+    ? { live: true, streams: [{ type: 'flv', url: '/mock.flv' }] } : {}) });
+  installFakeFlv(f.env);
+  await f.enterWatchRoom(makeRoom());
+  await f.flush();
+  f.video.dispatchEvent(new Event('playing'));
+  f.player.awaitingHealthyPlay = true;
+  await f.reconnectLiveStream('画面停滞', { fromStall: true });
+  assert.ok(f.player.retryTimer);
+  setHidden(f, true);
+  await f.advanceBy(5000);
+  assert.equal(f.resolveCalls().length, 1);
+  f.video.paused = false;
+  f.getNode('#togglePlay').dispatchEvent(new Event('click'));
+  setHidden(f, false);
+  await f.advanceBy(30_000);
+  assert.equal(f.player.userPaused, true);
+  assert.equal(f.resolveCalls().length, 1);
+});
