@@ -254,11 +254,11 @@ function createFixture({ rvfc = true, online = true, onFetch } = {}) {
 
   const firstFrames = () => diagnostics.filter(d => d.kind === 'first_frame');
 
-  const fireFrame = (id, ts = perfNow, presentationTime) => {
+  const fireFrame = (id, ts = perfNow, presentationTime, presentedFrames = 1) => {
     const fn = frames.get(id);
     assert.ok(fn, `frame callback ${id} not found`);
     frames.delete(id);
-    fn(ts, { presentedFrames: 1, presentationTime });
+    fn(ts, { presentedFrames, presentationTime });
   };
 
   // 第一个 rVFC 通常属于 startFrameProbe（逐帧卡顿采样），后续才是首帧探针
@@ -1023,4 +1023,23 @@ test('弹幕满屏跳过无效解析，保留回声去重、空位接收与跨�
   send(f.danmaku.source, '当前房间');
   assert.deepEqual(shown.slice(-2), ['回声', '当前房间']);
   f.env.stopDanmaku();
+});
+
+test('逐帧探针按视频提交增量计数，兼容合并回调和换源归零', async () => {
+  const f = createFixture({
+    onFetch: async () => jsonResponse({ live: true, streams: [{ type: 'flv', url: '/ok.flv' }] }),
+  });
+  installFakeFlv(f.env);
+  f.setRooms([{ platform: 'huya', roomId: '9', key: 'huya:9', live: true }]);
+  f.clickCard('huya:9');
+  await f.handleRoute();
+  await f.flush();
+  const first = f.findFirstFrameId();
+  const sample = (time, count) => f.fireFrame([...f.frames.keys()].find(id => id !== first), time, time, count);
+  sample(1100, 100);
+  sample(1250, 105);
+  assert.equal(f.player.frameStats.frames, 5);
+  assert.equal(f.player.frameStats.over100, 1);
+  sample(1300, 1);
+  assert.equal(f.player.frameStats.frames, 6);
 });

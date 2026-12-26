@@ -53,8 +53,11 @@ function install() {
       return send({ blocked: true });
     }
     const room = data?.data?.[0];
-    if (Number(room?.status) !== 2 || !room.stream_url) return;
+    if (!room || Number(result?.status_code ?? result?.code ?? 0) !== 0) return;
     if (room.web_rid && String(room.web_rid) !== location.pathname.slice(1)) return;
+    // 下播页也会预加载推荐流。仅接受本次 enter 的主记录，不取 similar_rooms。
+    if (Number(room.status) === 4 && !room.stream_url) return send({ offline: true });
+    if (Number(room.status) !== 2 || !room.stream_url) return;
     const { flv_pull_url, hls_pull_url_map } = room.stream_url;
     // 只传公开展示字段，禁止透传用户对象、响应正文和请求信息。
     const owner = room.owner || {};
@@ -198,6 +201,10 @@ window.addEventListener('message', (event) => {
     if (blocked || pageBlocked()) {
       ipcRenderer.send('livehub:shadow-playback', { roomId, blocked: true });
     } else {
+      if (data.offline === true) {
+        ipcRenderer.send('livehub:shadow-playback', { roomId, offline: true });
+        return;
+      }
       const payload = { roomId, flv_pull_url, hls_pull_url_map };
       for (const key of ['anchor', 'title', 'avatar', 'cover', 'coverAlt']) {
         if (typeof data[key] === 'string' && data[key].length <= 8192) payload[key] = data[key];

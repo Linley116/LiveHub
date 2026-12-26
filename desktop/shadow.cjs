@@ -28,6 +28,8 @@ function getShadows() {
 }
 
 const PLAYBACK_TTL = 30_000;
+// 从官方页开始加载计算，避免服务端快速返回空正文时过早放弃；不另发请求。
+const PAGE_LOAD_BUDGET = 10_000;
 
 function validPage(entry) {
   if (!entry || entry.win.isDestroyed()) return false;
@@ -84,6 +86,9 @@ function receivePlayback(event, payload) {
   if (payload.blocked) {
     entry.blocked = true;
     entry.playback = null;
+  } else if (payload.offline === true) {
+    entry.playback = { offline: true };
+    entry.receivedAt = Date.now();
   } else {
     const flv = mediaMap(payload.flv_pull_url);
     const hls = mediaMap(payload.hls_pull_url_map);
@@ -104,8 +109,9 @@ async function getPlayback(roomId) {
   // 页面可能仍在加载。并发调用共享同一次等待，退出或切台时立刻结束。
   if (!entry.blocked && !entry.playback) {
     entry.pending ??= new Promise(resolve => {
-      const timeout = setTimeout(() => entry.wake(), 3500);
-      entry.wake = () => { clearTimeout(timeout); entry.wake = null; resolve(); };
+      const elapsed = Math.max(0, Date.now() - entry.openedAt);
+      const timeout = setTimeout(() => entry.wake(), Math.max(3500, PAGE_LOAD_BUDGET - elapsed));
+      entry.wake = () => { clearTimeout(timeout); entry.wake = null; entry.pending = null; resolve(); };
     });
     await entry.pending;
   }
@@ -147,7 +153,7 @@ function openShadow(roomId) {
   });
   win.webContents.setAudioMuted(true);
 
-  const entry = { win, roomId: key, queue: [], timer: null };
+  const entry = { win, roomId: key, openedAt: Date.now(), queue: [], timer: null };
   shadowWindows.set(key, entry);
 
   win.webContents.on('did-fail-load', (_event, code) => {
@@ -176,6 +182,7 @@ function recoverShadow(roomId) {
   if (entry.recovering || (entry.recoveredAt && Date.now() - entry.recoveredAt < 5000)) return false;
   entry.recovering = true;
   entry.recoveredAt = Date.now();
+  entry.openedAt = entry.recoveredAt;
   clearTimeout(entry.timer);
   entry.timer = null;
   entry.queue.length = 0;

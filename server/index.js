@@ -276,7 +276,7 @@ const REFRESH_MIN_INTERVAL = 45_000;
 
 // 导入、刷新和播放共用同一套合并规则。取流成功不代表已拿到主播资料。
 function roomPatch(room, data) {
-  const missingAnchor = room.platform === 'douyin' && !data.anchor;
+  const missingAnchor = room.platform === 'douyin' && !data.anchor && !room.anchor;
   return {
     title: data.title || room.title,
     anchor: data.anchor || room.anchor,
