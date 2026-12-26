@@ -9,5 +9,5 @@
     "types": [],
     "skipLibCheck": true
   },
-  "include": ["server/resolvers/registry.js"]
+  "include": ["server/resolvers/registry.js", "web/playback-session.js"]
 }

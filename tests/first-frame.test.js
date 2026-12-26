@@ -1,11 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { source } from './web-source.js';
 import { getEventListeners } from 'node:events';
 import { runInNewContext } from 'node:vm';
 import { FIRST_FRAME_FIELDS, sanitizeFirstFrame } from '../server/diagnostics.js';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8').replace(/\ninit\(\);\s*$/, '');
 
 const ALLOWED_KEYS = [...FIRST_FRAME_FIELDS].sort();
 

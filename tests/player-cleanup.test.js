@@ -2,11 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { getEventListeners, once } from 'node:events';
 import { createServer } from 'node:http';
-import { readFileSync } from 'node:fs';
+import { source } from './web-source.js';
 import { runInNewContext } from 'node:vm';
 
 // 执行实际的播放逻辑，跳过首页初始化。用可控的引擎和视频对象模拟异常。
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8').replace(/\ninit\(\);\s*$/, '');
 function fixture() {
   const calls = [], frames = new Map(), timers = new Map();
   let id = 0, frameId = 0;
