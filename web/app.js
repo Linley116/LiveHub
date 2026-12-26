@@ -960,8 +960,11 @@ async function enterWatchRoom(room, routeMeta = null) {
   clearPlayerEngine();
   player.firstFrameSession = createFirstFrameSession(room, startMeta);
   state.currentRoom = room;
-  // 侧栏高亮只跟随当前播放的房间。
-  renderSidebar();
+  // 切台只改高亮，保留现有头像、滚动位置和事件绑定。
+  const activeCreator = creatorKey(room);
+  document.querySelectorAll('#favItems [data-creator], #streamerList [data-creator]').forEach(button => {
+    button.classList.toggle('is-selected', button.dataset.creator === activeCreator);
+  });
   $('#catalog').hidden = true;
   $('#watchPage').hidden = false;
   $('#watchLiveState').textContent = room.live ? '正在直播' : '准备进入';
@@ -1064,6 +1067,10 @@ const danmaku = {
 /** 发送节流。平台限频之外多留一点余量，避免用户连点把账号送进冷却 */
 const SEND_COOLDOWN_MS = 3000;
 
+// 沿用原有上屏容量，满屏后不缓存待播消息。
+const MAX_OVERLAY_NODES = 41;
+const SELF_ECHO_MS = 10_000;
+
 function startDanmaku(room) {
   danmaku.roomKey = room.key;
 
@@ -1084,8 +1091,14 @@ function startDanmaku(room) {
     applyDanmakuStatus(room, JSON.parse(event.data));
   });
 
+  const overlay = $('#danmakuOverlay');
   source.addEventListener('message', (event) => {
     if (danmaku.source !== source || !player.overlay || isDocumentHidden()) return;
+    // 满屏时仍需消费刚发送的回声，避免恢复空位后误吞同名消息。
+    if (overlay.childElementCount >= MAX_OVERLAY_NODES) {
+      const last = danmaku.selfSent.at(-1);
+      if (!last || Date.now() - last.at >= SELF_ECHO_MS) return;
+    }
     pushDanmaku(JSON.parse(event.data));
   });
 }
@@ -1228,7 +1241,7 @@ async function submitDanmaku() {
   // 先占位再发：斗鱼这类平台的回推 1 秒就到，而发送要等服务端校验几秒才返回。
   // 如果等发送成功才插自己的那条，回推会先被当成别人的弹幕显示，最后变成两条。
   const record = { content, at: Date.now() };
-  danmaku.selfSent = danmaku.selfSent.filter(item => record.at - item.at < 10_000);
+  danmaku.selfSent = danmaku.selfSent.filter(item => record.at - item.at < SELF_ECHO_MS);
   danmaku.selfSent.push(record);
   const optimistic = pushDanmaku(
     { user: senderName(room.platform), content, color: '', timestamp: Date.now() },
@@ -1306,7 +1319,7 @@ function senderName(platformId) {
 function consumeSelfEcho(msg) {
   const now = Date.now();
   const index = danmaku.selfSent.findIndex(
-    (item) => item.content === msg.content && now - item.at < 10_000,
+    (item) => item.content === msg.content && now - item.at < SELF_ECHO_MS,
   );
   if (index < 0) return false;
   danmaku.selfSent.splice(index, 1);
@@ -1342,7 +1355,7 @@ function isDarkColor(color) {
 
 function spawnOverlay(msg) {
   const overlay = $('#danmakuOverlay');
-  if (!overlay || overlay.childElementCount > 40) return;
+  if (!overlay || overlay.childElementCount >= MAX_OVERLAY_NODES) return;
   const node = document.createElement('span');
   node.className = 'danmaku-float';
   node.textContent = msg.content;
@@ -1747,6 +1760,13 @@ async function loadWatchRoom(room, options = {}) {
     if (requestId !== player.requestId) return;
     // 取流计时止于目标线路数据返回。更新房间资料和绘制界面属于后续阶段。
     let linesReadyAt = monotonicNow();
+    const cachedRoom = state.rooms.find((item) => item.key === room.key);
+    const sidebarChanged = cachedRoom && (
+      cachedRoom.live !== !!data.live ||
+      (data.anchor || room.anchor) !== cachedRoom.anchor ||
+      (data.title || room.title) !== cachedRoom.title ||
+      (data.avatar || room.avatar) !== cachedRoom.avatar
+    );
     Object.assign(room, {
       title: data.title || room.title,
       anchor: data.anchor || room.anchor,
@@ -1764,12 +1784,12 @@ async function loadWatchRoom(room, options = {}) {
     $('#watchAnchor').textContent = [creatorName(room), room.area].filter(Boolean).join(' · ');
     setWatchAvatar(room);
     $('#watchLiveState').textContent = data.live ? '正在直播' : '暂未开播';
-    const cachedRoom = state.rooms.find((item) => item.key === room.key);
     if (cachedRoom) Object.assign(cachedRoom, {
       title: room.title, anchor: room.anchor, cover: room.cover, coverAlt: room.coverAlt, area: room.area,
       avatar: room.avatar, pending: false, lastError: room.lastError,
       live: room.live, online: room.online, lastChecked: room.lastChecked,
     });
+    if (sidebarChanged) renderSidebar();
     if (!data.live) {
       clearFirstFrameSession();
       player.hostOffline = true;
@@ -1780,7 +1800,6 @@ async function loadWatchRoom(room, options = {}) {
       showPlayerMessage('主播当前未开播', 'error');
       $('#playerStatus').textContent = '暂未开播';
       scheduleOfflineRetry(room);
-      render();
       return;
     }
     player.hostOffline = false;
@@ -1822,7 +1841,6 @@ async function loadWatchRoom(room, options = {}) {
     }
     renderQualityControls();
     showQualityHint(hint);
-    render();
 
     if (!player.streams.length) throw new Error('平台没有返回可用播放线路');
     // 备用线路可以后台加载，主线路已经能独立报告播放故障。

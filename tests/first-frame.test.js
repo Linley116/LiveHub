@@ -266,6 +266,7 @@ function createFixture({ rvfc = true, online = true, onFetch } = {}) {
 
   return {
     ...app,
+    sidebarButtons,
     env,
     win,
     nav,
@@ -950,4 +951,76 @@ test('降级采样在 playing 到达时重查就绪状态，恢复后仅上报�
   assert.equal(f.firstFrames()[0].method, 'fallback');
   assert.equal(getEventListeners(f.video, 'loadeddata').length, 0);
   f.stopWatchRoom();
+});
+
+test('快速切台只更新高亮，资料变化仍重绘，迟到结果不能覆盖当前房间', async () => {
+  let stale;
+  let data = { live: true, streams: [{ type: 'flv', url: '/mock.flv' }] };
+  const f = createFixture({ onFetch: url => new URL(url, 'http://localhost').searchParams.get('room') === '1'
+    ? new Promise(resolve => { stale = resolve; }) : jsonResponse(data) });
+  installFakeFlv(f.env);
+  const rooms = [1, 2].map(i => ({
+    key: 'huya:' + i, roomId: String(i), platform: 'huya', live: true, anchor: '模拟' + i, pinned: i === 1,
+  }));
+  f.setRooms(rooms);
+  const list = f.getNode('#streamerList');
+  list.innerHTML = 'unchanged';
+  await f.enterWatchRoom(rooms[0]);
+  await f.flush();
+  const selected = () => [...f.sidebarButtons.values()].map(b => b.classList.contains('is-selected'));
+  assert.deepEqual(selected(), [true, false]);
+  await f.enterWatchRoom(rooms[1]);
+  await f.flush();
+  stale(jsonResponse({ live: false, anchor: '旧请求' }));
+  await f.flush();
+  assert.deepEqual(selected(), [false, true]);
+  assert.equal(list.innerHTML, 'unchanged');
+  assert.equal(f.state.currentRoom, rooms[1]);
+  assert.equal(rooms[0].live, true);
+  data = { ...data, anchor: '新昵称', title: '新标题', avatar: '/sample.png' };
+  await f.loadWatchRoom(rooms[1]);
+  assert.match(list.innerHTML, /新昵称/);
+  assert.match(list.innerHTML, /新标题/);
+  assert.match(list.innerHTML, /sample.png/);
+  data = { live: false };
+  await f.loadWatchRoom(rooms[1]);
+  assert.match(list.innerHTML, /未开播/);
+  f.stopWatchRoom();
+});
+
+test('弹幕满屏跳过无效解析，保留回声去重、空位接收与跨房间隔离', () => {
+  const f = createFixture();
+  const overlay = f.getNode('#danmakuOverlay');
+  let parsed = 0;
+  const shown = [];
+  overlay.childElementCount = 0;
+  overlay.appendChild = node => { shown.push(node.textContent); overlay.childElementCount++; };
+  const send = (source, content) => {
+    const message = new Event('message');
+    Object.defineProperty(message, 'data', { get() { parsed++; return JSON.stringify({ content }); } });
+    source.dispatchEvent(message);
+  };
+  f.env.startDanmaku({ key: 'huya:1', platform: 'huya', roomId: '1' });
+  f.player.overlay = true;
+  const source = f.danmaku.source;
+  for (let i = 0; i < 5000; i++) send(source, String(i));
+  assert.equal(shown.length, 41);
+  assert.equal(parsed, 41);
+  f.danmaku.selfSent.push({ content: '回声', at: f.env.Date.now() });
+  send(source, '回声');
+  assert.equal(f.danmaku.selfSent.length, 0);
+  assert.equal(shown.length, 41);
+  f.danmaku.selfSent.push({ content: '过期', at: f.env.Date.now() - 11000 });
+  send(source, '其他');
+  assert.equal(parsed, 42);
+  overlay.childElementCount--;
+  send(source, '回声');
+  assert.equal(shown.at(-1), '回声');
+  f.env.stopDanmaku();
+  f.env.startDanmaku({ key: 'huya:2', platform: 'huya', roomId: '2' });
+  overlay.childElementCount = 0;
+  send(source, '旧房间');
+  send(f.danmaku.source, '当前房间');
+  assert.deepEqual(shown.slice(-2), ['回声', '当前房间']);
+  f.env.stopDanmaku();
 });
