@@ -58,7 +58,7 @@ function page() {
 
 test('抖音窗口只提取官方同房间的播放档位与公开资料，兼容 XHR 和 fetch', async () => {
   const f = page();
-  const live = { status: 2, title: '模拟标题', stream_url: stream, cover: { url_list: ['https://img.douyinpic.com/c'] } };
+  const live = { status: 2, title: '模拟标题', stream_url: stream, cover: { url_list: ['https://img.douyinpic.com/c', 'https://img.douyinpic.com/b'] } };
   const reply = room => ({ data: { data: [room], user: { nickname: '模拟主播', uid: 'private-marker', avatar_thumb: { url_list: ['https://img.byteimg.com/a'] } } } });
   f.xhr(endpoint.replace('42', '43'), reply(live));
   f.xhr(endpoint.replace(origin, 'https://example.invalid'), reply(live));
@@ -72,7 +72,7 @@ test('抖音窗口只提取官方同房间的播放档位与公开资料，兼�
     assert.equal(channel, 'livehub:shadow-playback');
     assert.deepEqual(JSON.parse(JSON.stringify(payload)), {
       roomId: '42', ...stream, title: '模拟标题', anchor: '模拟主播',
-      cover: 'https://img.douyinpic.com/c', avatar: 'https://img.byteimg.com/a',
+      cover: 'https://img.douyinpic.com/c', coverAlt: 'https://img.douyinpic.com/b', avatar: 'https://img.byteimg.com/a',
     });
   }
   f.xhr(endpoint, {}, 429);
@@ -85,7 +85,7 @@ test('抖音窗口只提取官方同房间的播放档位与公开资料，兼�
   assert.equal(f.sent.length, 5);
 });
 
-function desktop() {
+function desktop(onPush) {
   const ipcMain = Object.assign(new EventEmitter(), { handle() {} });
   class BrowserWindow extends EventEmitter {
     webContents = Object.assign(new EventEmitter(), {
@@ -97,18 +97,20 @@ function desktop() {
   }
   const module = {};
   runInNewContext(source('shadow.cjs'), {
-    module, __dirname: '.', URL, Date, setTimeout, clearTimeout,
+    module, __dirname: '.', URL, Date, setTimeout, clearTimeout, ArrayBuffer, Buffer,
     require: name => name === 'electron' ? { ipcMain, BrowserWindow } : { join },
   });
   const shadow = module.exports;
   shadow.setServerPort(1);
-  shadow.registerShadowIpc();
+  shadow.registerShadowIpc(onPush);
   shadow.openShadow('42');
   const entry = shadow.getShadows().get('42');
   const sender = entry.win.webContents;
   const emit = (payload, event = {}) => ipcMain.emit('livehub:shadow-playback',
     { sender, senderFrame: sender.mainFrame, ...event }, { roomId: '42', ...payload });
-  return { shadow, entry, emit };
+  const push = (data, event = {}) => ipcMain.emit('livehub:danmaku-push',
+    { sender, senderFrame: sender.mainFrame, ...event }, { roomId: '42', data });
+  return { shadow, entry, emit, push };
 }
 
 test('抖音主进程校验窗口、主框架、房间、CDN、有效期，拒绝迟到响应', async () => {
@@ -217,11 +219,12 @@ test('重复导入会重查，空响应取流与资料分别记状态，补全�
   assert.equal(again.added, false);
   assert.equal(again.pending, true);
   assert.equal(count, 2);
-  const info = { anchor: '模拟主播', title: '模拟直播', avatar: 'https://img.byteimg.com/a', cover: 'https://img.douyinpic.com/c' };
+  const info = { anchor: '模拟主播', title: '模拟直播', avatar: 'https://img.byteimg.com/a', cover: 'https://img.douyinpic.com/c', coverAlt: 'https://img.douyinpic.com/b' };
   emit({ ...stream, ...info, account: 'private-marker' });
   const result = await resolve();
   assert.match(result.avatar, /^\/api\/proxy\?/);
-  assert.match(result.cover, /^\/api\/proxy\?/);
+  assert.match(result.cover, /&backup=1$/);
+  assert.match(result.coverAlt, /^\/api\/proxy\?/);
   const saved = await store.getRoom(first.key);
   for (const [key, value] of Object.entries(info)) assert.equal(saved[key], value);
   assert.equal(saved.lastError, '');
@@ -235,4 +238,24 @@ test('重复导入会重查，空响应取流与资料分别记状态，补全�
   assert.equal(updated.pinned, true);
   assert.equal(updated.customTitle, '本地备注');
   assert.equal((await api('rooms')).length, 1);
+});
+
+test('实时推送只接收当前房间的主框架，拒绝超大帧、风控后及关窗后的消息', () => {
+  let count = 0;
+  const { shadow, entry, emit, push } = desktop(() => count++);
+  const data = new ArrayBuffer(4);
+  push(data, { senderFrame: {} });
+  push(data, { sender: {} });
+  push(new ArrayBuffer(512 * 1024 + 1));
+  entry.win.url = origin + '/43';
+  push(data);
+  entry.win.url = origin + '/42';
+  assert.equal(count, 0);
+  push(data);
+  assert.equal(count, 1);
+  emit({ blocked: true });
+  push(data);
+  shadow.closeAllShadows();
+  push(data);
+  assert.equal(count, 1);
 });

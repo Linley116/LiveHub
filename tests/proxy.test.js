@@ -186,3 +186,28 @@ test('慢播放器写入受阻时等 drain，离开房间后终止上游', { tim
   }
   assert.ok(upstreamSignal.aborted && cancelled);
 });
+
+test('抖音图片按签名有效期私有缓存，过期地址不出网，非图片不缓存', async t => {
+  let requests = 0;
+  let type = 'image/png';
+  const request = async () => {
+    requests++;
+    return new Response(null, { headers: { 'content-type': type } });
+  };
+  t.mock.method(globalThis, 'fetch', () => { throw Error('意外请求'); });
+  const run = async expires => {
+    const res = Object.assign(new EventEmitter(), {
+      set(k, v) { this[k] = v; }, status(code) { this.code = code; return this; }, end() {},
+    });
+    await proxyHandler({ headers: {}, query: { p: 'douyin',
+      u: 'https://mock.douyinpic.com/mock?x-expires=' + expires } }, res, { fetchPicture: request });
+    return res;
+  };
+  assert.equal((await run(1)).code, 410);
+  assert.equal(requests, 0);
+  const now = Math.floor(Date.now() / 1000);
+  assert.equal((await run(now + 900))['Cache-Control'], 'private, max-age=300');
+  assert.match((await run(now + 30))['Cache-Control'], /^private, max-age=(29|30)$/);
+  type = 'video/mp4';
+  assert.equal((await run(now + 900))['Cache-Control'], 'no-store');
+});

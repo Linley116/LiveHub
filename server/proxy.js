@@ -59,6 +59,7 @@ function encodeTarget(url) {
 
 export function proxyURL(platform, url, extra) {
   let out = `/api/proxy?p=${platform}&u=${encodeTarget(url)}`;
+  if (extra?.hasBackup) out += '&backup=1';
   if (extra?.room) out += `&r=${encodeURIComponent(extra.room)}`;
   if (extra?.name) out += `&n=${encodeURIComponent(extra.name)}`;
   // 画质档位：断流重新解析时要按同一档位取，否则会悄悄换成原画/低清
@@ -110,6 +111,13 @@ async function handleProxy(req, res, opts = {}) {
     'Accept': '*/*',
     'Accept-Language': 'zh-CN,zh;q=0.9',
   };
+  const picture = platform === 'douyin' && /(^|\.)douyinpic\.com$/.test(url.hostname) && !roomId;
+  if (picture) {
+    const expires = Number(url.searchParams.get('x-expires'));
+    if (expires > 0 && expires * 1000 <= Date.now()) return res.status(410).end();
+    // 图片请求与普通 img 一致，保留防盗链 Referer。
+    delete headers.Origin;
+  }
   if (req.headers.range) headers.Range = req.headers.range;
 
   // 从请求发起时就监听客户端离开，连首包还没来的切台也要中断。
@@ -117,7 +125,11 @@ async function handleProxy(req, res, opts = {}) {
   res.once('close', () => client.abort());
   let upstream;
   try {
-    upstream = await fetch(url.href, { headers, redirect: 'follow', signal: client.signal });
+    const hasBackup = picture && req.query.backup === '1';
+    const signal = picture ? AbortSignal.any([client.signal, AbortSignal.timeout(hasBackup ? 6000 : 20000)]) : client.signal;
+    // 桌面端签名封面使用 Chromium 网络栈，普通头像保持原有请求路径。
+    const request = picture && !hasBackup && url.searchParams.has('x-expires') && opts.fetchPicture ? opts.fetchPicture : fetch;
+    upstream = await request(url.href, { headers, redirect: picture ? 'error' : 'follow', signal });
   } catch (err) {
     const reason = err.cause?.message || err.message || '未知网络错误';
     const code = err.cause?.code ? ` (${err.cause.code})` : '';
@@ -140,7 +152,11 @@ async function handleProxy(req, res, opts = {}) {
     /mpegurl|x-mpegURL/i.test(ctype) || url.pathname.endsWith('.m3u8') || /\.m3u8$/i.test(url.pathname + url.search);
 
   res.set('Access-Control-Allow-Origin', '*');
-  res.set('Cache-Control', 'no-store');
+  // 只在客户端短暂复用成功的图片响应，签名到期前失效。直播流仍禁止缓存。
+  const expires = Number(url.searchParams.get('x-expires'));
+  const ttl = expires > 0 ? Math.min(300, Math.floor(expires - Date.now() / 1000)) : 300;
+  const cacheImage = picture && upstream.status === 200 && /^image\/(png|jpe?g|webp|avif|gif)(;|$)/i.test(ctype);
+  res.set('Cache-Control', cacheImage && ttl > 0 ? `private, max-age=${ttl}` : 'no-store');
 
   if (isPlaylist) {
     let text;

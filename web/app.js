@@ -115,7 +115,7 @@ const REFRESH_INTERVAL_MS = 180_000;
 
 // 只有「会影响卡片显示」的字段变了才重渲染，避免每次轮询都闪一下
 const roomsSignature = (rooms) => JSON.stringify(rooms.map(room => [
-  room.key, room.live, room.online, room.title, room.anchor, room.avatar, room.cover, room.area,
+  room.key, room.live, room.online, room.title, room.anchor, room.avatar, room.cover, room.coverAlt, room.area,
   room.customTitle, room.pinned, !!room.lastError, room.pending || room.lastChecked === null,
 ]));
 
@@ -622,9 +622,15 @@ function renderCard(room) {
   const creator = creatorName(room);
   // 主播没设标题时，卡片这行改显示分区——上行已经是主播名，再重复一遍没意义
   const title = room.customTitle || (missingProfile(room) ? '资料待更新' : room.title || room.area || roomName(room));
-  const cover = room.cover
-    ? `<img class="room-cover-image" src="${escapeHTML(room.cover)}" loading="lazy" decoding="async" alt="${escapeHTML(creator)} 的直播封面" onerror="this.remove()">`
-    : `<div class="cover-placeholder" style="--platform-color:${p.color}"><span>${escapeHTML(creator.slice(0, 1))}</span></div>`;
+  // 图片加载中、签名过期或解码失败时保留头像背景，不能让卡片变成空白。
+  const fallback = room.platform === 'douyin' && room.avatar
+    ? `<img src="${escapeHTML(room.avatar)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">`
+    : '';
+  const cover = `<div class="cover-placeholder" style="--platform-color:${p.color}" aria-hidden="true">
+      <span>${escapeHTML(creator.slice(0, 1))}</span>${fallback}
+    </div>` + (room.cover
+    ? `<img class="room-cover-image" src="${escapeHTML(room.cover)}" data-backup="${escapeHTML(room.coverAlt)}" loading="lazy" decoding="async" alt="${escapeHTML(creator)} 的直播封面" onload="this.previousElementSibling.hidden=true" onerror="if(this.dataset.backup){this.src=this.dataset.backup;delete this.dataset.backup}else this.remove()">`
+    : '');
   const pending = !room.live && (room.pending || room.lastChecked === null || (missingProfile(room) && room.lastError));
   // 状态只在封面上留一个信号：直播中（红点）/ 待更新（黄点）。
   // 未开播不再放胶囊，封面压灰 + 居中「未开播」，整页少一排灰胶囊，干净很多。
@@ -1715,6 +1721,7 @@ async function loadWatchRoom(room, options = {}) {
       pending: false,
       lastError: data.anchor ? '' : room.lastError,
       cover: data.cover || room.cover,
+      coverAlt: data.cover ? data.coverAlt : room.coverAlt,
       area: data.area || room.area,
       live: !!data.live,
       online: Number(data.online) || room.online || 0,
@@ -1726,7 +1733,7 @@ async function loadWatchRoom(room, options = {}) {
     $('#watchLiveState').textContent = data.live ? '正在直播' : '暂未开播';
     const cachedRoom = state.rooms.find((item) => item.key === room.key);
     if (cachedRoom) Object.assign(cachedRoom, {
-      title: room.title, anchor: room.anchor, cover: room.cover, area: room.area,
+      title: room.title, anchor: room.anchor, cover: room.cover, coverAlt: room.coverAlt, area: room.area,
       avatar: room.avatar, pending: false, lastError: room.lastError,
       live: room.live, online: room.online, lastChecked: room.lastChecked,
     });
