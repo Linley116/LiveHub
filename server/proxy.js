@@ -259,8 +259,6 @@ async function handleProxy(req, res, opts = {}) {
   }
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
 /**
  * FLV 直播流专用转发：抖动缓冲 + 多连接时间轴对齐。
  *
@@ -282,6 +280,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const FLV_JITTER_MS = Number(process.env.LIVEHUB_FLV_JITTER_MS ?? 800);
 const FLV_MAX_QUEUE = 24 * 1024 * 1024;
 const FLV_MAX_FAILURES = 6;
+const FLV_MAX_SILENT = 8;
 /** 换线比预判的断流点提前多久 */
 const FLV_ROTATE_LOOKAHEAD_MS = Number(process.env.LIVEHUB_FLV_LOOKAHEAD_MS ?? 15000);
 /** 上游静默判定：连接活着但一个 tag 都不来多久算挂死。
@@ -465,7 +464,21 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
     resume?.();
     resume = null;
   };
-  signal.addEventListener('abort', () => { closed = true; wake(); }, { once: true });
+  // 主循环串行等待，关闭下游时立即中止退避及重签等待。
+  let interrupt;
+  const sleep = (ms, task) => new Promise(resolve => {
+    if (closed) return resolve(null);
+    const done = value => {
+      if (interrupt !== done) return;
+      interrupt = null;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(done, ms, null);
+    interrupt = done;
+    task?.then(done, () => done(null));
+  });
+  signal.addEventListener('abort', () => { closed = true; interrupt?.(null); wake(); }, { once: true });
   const onDrain = () => { blocked = false; wake(); };
 
   function pump(flush = false) {
@@ -633,7 +646,14 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
   let spareAt = 0;
   let prefetching = false;
   let refreshStopped = false;
-  const requestFresh = async () => {
+  let refreshing;
+  function requestFresh() {
+    if (closed || finished || refreshStopped) return Promise.resolve(null);
+    // 超时只结束本次等待。预取、断流和轮换共享仍在执行的同一次解析。
+    refreshing ??= fetchSignature().finally(() => { refreshing = null; });
+    return refreshing;
+  }
+  async function fetchSignature() {
     try {
       return await refresh();
     } catch (err) {
@@ -653,7 +673,7 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
     Promise.resolve()
       .then(requestFresh)
       .then((u) => {
-        if (u) { spareUrl = u; spareAt = Date.now(); log('spare_ready', {}); }
+        if (u && !closed && !finished) { spareUrl = u; spareAt = Date.now(); log('spare_ready', {}); }
       })
       .catch(() => {})
       .finally(() => { prefetching = false; });
@@ -674,8 +694,11 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
   const refreshUrl = async () => {
     if (!refresh) return null;
     try {
-      const next = await Promise.race([requestFresh(), sleep(3000).then(() => null)]);
-      if (next) currentUrl = next;
+      const next = await sleep(3000, requestFresh());
+      if (next) {
+        if (spareUrl === next) spareUrl = null;
+        currentUrl = next;
+      }
       return next;
     } catch {
       return null;
@@ -724,7 +747,7 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
         const limit = everTagged ? FLV_SILENT_KILL_MS : FLV_SILENT_KILL_MS * 2;
         if (silent > limit) {
           silentFails += 1;
-          if (silentFails >= 8) {
+          if (silentFails >= FLV_MAX_SILENT) {
             log('silent_giveup', { attempts: silentFails });
             console.error(`[flv] ${platform} 连续 ${silentFails} 条连接都无数据，结束转发`);
             break;
