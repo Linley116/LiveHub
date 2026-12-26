@@ -1,4 +1,5 @@
 // 弹幕会徽中心：按 (platform, roomId) 管理一条连接，多端订阅共享，最后一个订阅离开后延时关闭。
+import { randomUUID } from 'node:crypto';
 import * as bilibili from './bilibili.js';
 import * as douyu from './douyu.js';
 import * as huya from './huya.js';
@@ -63,6 +64,8 @@ function emitMessage(session, msg) {
     self: !!msg.self,
   };
   if (!item.content) return;
+  // 仅用于本地 EventSource 续传，不发送平台消息 ID。
+  if (session.streamId) item.eventId = session.streamId + '.' + (++session.sequence);
   session.backlog.push(item);
   if (session.backlog.length > BACKLOG_MAX) session.backlog.shift();
   for (const send of session.subscribers) send('message', item);
@@ -126,6 +129,8 @@ function createSession(platform, roomId) {
     roomId,
     subscribers: new Set(),
     backlog: [],
+    streamId: platform === 'douyin' ? randomUUID() : null,
+    sequence: 0,
     state: 'connecting',
     message: '正在准备弹幕通道…',
     updatedAt: Date.now(),
@@ -156,7 +161,7 @@ function teardown(key, session) {
  * 订阅某个房间的弹幕。send(kind, payload) 用来把事件推给 SSE 客户端。
  * 返回取消订阅函数。
  */
-export function subscribe(platform, roomId, send) {
+export function subscribe(platform, roomId, send, lastEventId = '') {
   if (!CONNECTORS[platform]) throw new Error(`不支持的平台：${platform}`);
   const key = `${platform}:${roomId}`;
   let session = sessions.get(key);
@@ -168,8 +173,22 @@ export function subscribe(platform, roomId, send) {
   session.idleTimer = null;
   session.subscribers.add(send);
 
-  send('status', publicStatus(session));
-  for (const msg of session.backlog) send('message', msg);
+  if (session.streamId) {
+    // 初次订阅从当前进度开始。首条聊天到达前断开，也能用状态事件的游标续传。
+    const prefix = session.streamId + '.';
+    const suffix = lastEventId.startsWith(prefix) ? lastEventId.slice(prefix.length) : '';
+    const requested = /^\d+$/.test(suffix) ? Number(suffix) : NaN;
+    const cursor = Number.isSafeInteger(requested) && requested <= session.sequence
+      ? requested : session.sequence;
+    send('status', { ...publicStatus(session), eventId: prefix + cursor });
+    const count = Math.min(session.backlog.length, session.sequence - cursor);
+    for (let i = session.backlog.length - count; i < session.backlog.length; i++) {
+      send('message', session.backlog[i]);
+    }
+  } else {
+    send('status', publicStatus(session));
+    for (const msg of session.backlog) send('message', msg);
+  }
 
   return () => {
     session.subscribers.delete(send);

@@ -2,6 +2,7 @@ import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import { EventEmitter, once } from 'node:events';
+import { Writable } from 'node:stream';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -210,4 +211,37 @@ test('抖音图片按签名有效期私有缓存，过期地址不出网，非�
   assert.match((await run(now + 30))['Cache-Control'], /^private, max-age=(29|30)$/);
   type = 'video/mp4';
   assert.equal((await run(now + 900))['Cache-Control'], 'no-store');
+});
+
+test('抖音头像首个响应体传输不完整可恢复，快速成功不重复请求，离开页面立即停止', async t => {
+  let requests = 0, fallback = 0;
+  const headers = { 'content-type': 'image/jpeg', 'content-length': '3' };
+  t.mock.method(globalThis, 'fetch', async (_, { signal }) => {
+    requests++;
+    if (requests === 3) return new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+    return new Response(requests === 1 ? 'ab' : 'abc', { headers });
+  });
+  const opts = { fetchPicture: async () => {
+    fallback++;
+    return new Response('abc', { headers });
+  } };
+  const req = { headers: {}, query: { p: 'douyin', u: 'https://mock.douyinpic.com/avatar' } };
+  const response = () => Object.assign(new Writable({
+    write(chunk, _, cb) { this.text = String(chunk); cb(); },
+  }), { status() { return this; }, set() {}, send() {} });
+  const first = response();
+  const keepAlive = setTimeout(() => {}, 5000);
+  try { await proxyHandler(req, first, opts); } finally { clearTimeout(keepAlive); }
+  assert.equal(first.text, 'abc');
+  assert.equal(fallback, 1);
+  const second = response();
+  await proxyHandler(req, second, opts);
+  assert.equal(second.text, 'abc');
+  const closed = response();
+  const task = proxyHandler(req, closed, opts);
+  closed.emit('close');
+  await task;
+  assert.equal(fallback, 1);
 });

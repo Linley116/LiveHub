@@ -1,5 +1,6 @@
 // 直播流代理：解决 Referer/CORS 限制，并把 m3u8 里的分片地址改写成走本代理。
 import { Readable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pipeline } from 'node:stream/promises';
 import { trace } from './lib/trace.js';
 
@@ -67,6 +68,42 @@ export function proxyURL(platform, url, extra) {
   return out;
 }
 
+// 小图读完后再发给浏览器，避免已经输出半张图片时无法切换请求。
+async function loadPicture(url, headers, request, signal) {
+  signal.throwIfAborted();
+  const expires = Number(url.searchParams.get('x-expires'));
+  if (expires > 0 && expires * 1000 <= Date.now()) return new Response(null, { status: 410 });
+  const response = await request(url.href, { headers, redirect: 'error', signal });
+  const size = Number(response.headers.get('content-length'));
+  if (response.status !== 200 || !response.body || !/^image\//i.test(response.headers.get('content-type')) ||
+      !(size > 0 && size <= 2 * 1024 * 1024) || response.headers.has('content-encoding')) return response;
+  const bytes = await response.arrayBuffer();
+  if (bytes.byteLength !== size) throw new TypeError('图片传输不完整');
+  return new Response(bytes, { headers: response.headers });
+}
+
+async function requestPicture(url, headers, client, hasBackup, chromium) {
+  // 主图有官方备用地址时让前端换图，不重复下载同一个地址。
+  if (hasBackup || !chromium) {
+    return loadPicture(url, headers, fetch, AbortSignal.any([client, AbortSignal.timeout(hasBackup ? 6000 : 20000)]));
+  }
+  // 单地址图片先走一条路径，慢请求保留原有进度。任一返回 HTTP 响应即停止另一条，
+  // 包括明确拒绝或限流。正常快速加载只发一次，离开页面会同时取消。
+  const signed = url.searchParams.has('x-expires');
+  const requests = signed ? [chromium, fetch] : [fetch, chromium];
+  const controllers = requests.map(() => new AbortController());
+  const deadline = AbortSignal.timeout(signed ? 20000 : 12000);
+  const attempts = requests.map(async (request, index) => {
+    const signal = AbortSignal.any([client, controllers[index].signal, deadline]);
+    if (index) await delay(signed ? 3000 : 1200, undefined, { signal });
+    const response = await loadPicture(url, headers, request, signal);
+    return { response, index };
+  });
+  const winner = await Promise.any(attempts);
+  controllers[1 - winner.index].abort();
+  return winner.response;
+}
+
 /**
  * 代理入口。
  * 直播流是长连接，客户端切清晰度/关页面时上游会被中断，undici 抛 `TypeError: terminated`；
@@ -125,11 +162,9 @@ async function handleProxy(req, res, opts = {}) {
   res.once('close', () => client.abort());
   let upstream;
   try {
-    const hasBackup = picture && req.query.backup === '1';
-    const signal = picture ? AbortSignal.any([client.signal, AbortSignal.timeout(hasBackup ? 6000 : 20000)]) : client.signal;
-    // 桌面端签名封面使用 Chromium 网络栈，普通头像保持原有请求路径。
-    const request = picture && !hasBackup && url.searchParams.has('x-expires') && opts.fetchPicture ? opts.fetchPicture : fetch;
-    upstream = await request(url.href, { headers, redirect: picture ? 'error' : 'follow', signal });
+    upstream = picture
+      ? await requestPicture(url, headers, client.signal, req.query.backup === '1', opts.fetchPicture)
+      : await fetch(url.href, { headers, redirect: 'follow', signal: client.signal });
   } catch (err) {
     const reason = err.cause?.message || err.message || '未知网络错误';
     const code = err.cause?.code ? ` (${err.cause.code})` : '';

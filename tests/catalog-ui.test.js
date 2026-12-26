@@ -46,3 +46,42 @@ test('导入后显示完整目录，平台切换、资料补全及重复导入�
   state.query = '恢复昵称';
   assert.equal(getVisibleRooms().length, 1);
 });
+
+test('备用封面成功后切回目录不会重复等待坏地址，主图更新或过期后恢复原顺序', () => {
+  let now = 0;
+  const { renderCard, coverFailed, coverLoaded } = runInNewContext(source + '\n({renderCard,coverFailed,coverLoaded})', {
+    window: { matchMedia: () => ({}) }, Date: { now: () => now },
+  });
+  const room = { platform: 'douyin', roomId: 'demo', key: 'douyin:demo', cover: '/a', coverAlt: '/b' };
+  const img = { dataset: { primary: '/a', backup: '/b' }, previousElementSibling: {},
+    getAttribute() { return this.src; }, remove() { this.removed = true; } };
+  coverFailed(img);
+  assert.equal(img.src, '/b');
+  assert.match(renderCard(room), /room-cover-image" src="\/a"/);
+  coverLoaded(img);
+  assert.equal(img.previousElementSibling.hidden, true);
+  assert.match(renderCard(room), /room-cover-image" src="\/b" data-primary="\/a" data-backup="\/a"/);
+  assert.match(renderCard({ ...room, cover: '/new' }), /room-cover-image" src="\/new"/);
+  now = 300001;
+  assert.match(renderCard(room), /room-cover-image" src="\/a"/);
+  coverFailed(img);
+  assert.ok(img.removed);
+});
+
+test('手动刷新修复已移除图片，静默刷新相同数据不重建卡片', async () => {
+  const rooms = [{ platform: 'douyin', roomId: 'demo', cover: '/cover' }];
+  let renders = 0;
+  const { refreshRooms } = runInNewContext(source + `
+    state.rooms = initial;
+    render = draw;
+    updateRefreshUi = renderHeaderNote = () => {};
+    ({ refreshRooms })
+  `, {
+    window: { matchMedia: () => ({}) }, initial: rooms, draw: () => renders++,
+    fetch: async () => Response.json({ rooms }),
+  });
+  await refreshRooms();
+  assert.equal(renders, 0);
+  await refreshRooms({ force: true });
+  assert.equal(renders, 1);
+});

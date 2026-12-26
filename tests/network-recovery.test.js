@@ -771,3 +771,31 @@ test('解析中断网会取消请求，迟到的结果不覆盖恢复后的播�
   assert.equal(flvs.length, 1);
   assert.equal(f.player.flv, flvs[0]);
 });
+
+test('抖音恢复联网时只通知当前房间一次，不取消用户暂停或重开受限窗口', () => {
+  const f = createFixture({ isDesktop: true });
+  const recovered = [];
+  f.win.livehub.danmaku = {
+    open: async () => {}, close: async () => {},
+    recover: async id => { recovered.push(id); },
+  };
+  const room = { key: 'douyin:1', roomId: '1', platform: 'douyin' };
+  f.state.currentRoom = room;
+  f.env.startDanmaku(room);
+  f.getNode('#watchPage').hidden = false;
+  f.player.userPaused = true;
+  f.env.handleNetworkOffline();
+  f.env.handleNetworkOnline();
+  f.env.handleNetworkOnline();
+  assert.deepEqual(recovered, ['1']);
+  assert.equal(f.player.userPaused, true);
+  assert.equal(f.resolveCalls().length, 0);
+  f.player.manualRetryRequired = true;
+  f.env.handleNetworkOffline();
+  f.env.handleNetworkOnline();
+  f.env.stopDanmaku();
+  f.player.manualRetryRequired = false;
+  f.env.handleNetworkOffline();
+  f.env.handleNetworkOnline();
+  assert.deepEqual(recovered, ['1']);
+});
