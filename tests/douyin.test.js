@@ -1,0 +1,134 @@
+import test, { after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { tmpdir } from 'node:os';
+
+const dir = await fs.mkdtemp(path.join(tmpdir(), 'livehub-douyin-'));
+process.env.LIVEHUB_DATA_DIR = dir;
+after(() => fs.rm(dir, { recursive: true }));
+
+const reply = (room) => Response.json({ data: { data: [room] } });
+const live = () => reply({
+  status: 2,
+  title: '验证直播画质',
+  stream_url: {
+    flv_pull_url: { HD1: 'https://media.invalid/sample.flv' },
+    hls_pull_url_map: { HD1: 'https://media.invalid/sample.m3u8' },
+  },
+});
+
+let sequence = 0;
+async function mockDouyin(t, enter, page = () => new Response('')) {
+  // 每个用例独立会话。只跳过重握手等待，保留请求次序和真实的响应解析。
+  const { resolve } = await import(`../server/resolvers/douyin.js?test=${sequence++}`);
+  const calls = [];
+  let pages = 0;
+  let enters = 0;
+  t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    const { pathname } = new URL(url);
+    if (pathname === '/sample') {
+      calls.push('page');
+      return page(++pages);
+    }
+    assert.equal(pathname, '/webcast/room/web/enter/');
+    calls.push('enter');
+    return enter(++enters, opts);
+  });
+  t.mock.method(globalThis, 'setTimeout', (fn, delay) => {
+    assert.ok(delay >= 700 && delay <= 1300);
+    calls.push('delay');
+    queueMicrotask(fn);
+  });
+  return { calls, open: (options) => resolve('sample', options) };
+}
+
+const single = ['page', 'enter'];
+const retried = [...single, 'delay', ...single];
+
+test('抖音 200 空正文触发一次重新初始化，使用新会话取得同档 FLV 和 HLS', async t => {
+  const { calls, open } = await mockDouyin(t, (n, opts) => {
+    assert.equal(opts.headers.Cookie, 'sample=' + n);
+    return n === 1 ? new Response('', { headers: { 'Content-Type': 'application/json' } }) : live();
+  }, n => new Response('', { headers: { 'Set-Cookie': 'sample=' + n } }));
+  const result = await open();
+  assert.equal(result.live, true);
+  assert.equal(result.quality, 'HD1');
+  assert.deepEqual(result.streams.map(s => s.type), ['flv', 'hls']);
+  assert.deepEqual(calls, retried);
+});
+
+for (const [name, enter, code, expected] of [
+  ['持续空白', () => new Response(' \n\t'), 'DOUYIN_EMPTY_RESPONSE', retried],
+  ['房间字段缺失', () => Response.json({ data: {} }), 'DOUYIN_ROOM_MISSING', retried],
+  ['空白后缺房间', n => n === 1 ? new Response('') : Response.json({}), 'DOUYIN_ROOM_MISSING', retried],
+  ['缺房间后空白不触发桌面回退', n => n === 1 ? Response.json({}) : new Response(''), 'DOUYIN_ROOM_MISSING', retried],
+  ['空白后要求验证', n => n === 1 ? new Response('') : Response.json({ message: '请完成验证' }), 'DOUYIN_VERIFICATION', retried],
+  ['HTML', () => new Response('<html>private-marker</html>'), 'DOUYIN_INVALID_RESPONSE', single],
+  ['截断 JSON', () => new Response('{"private-marker":'), 'DOUYIN_INVALID_RESPONSE', single],
+  ['缺少开播状态', () => reply({}), 'DOUYIN_INVALID_RESPONSE', single],
+  ['HTML 验证提示', () => new Response('<title>安全验证</title>private-marker'), 'DOUYIN_VERIFICATION', single],
+  ['JSON 验证提示', () => Response.json({ data: { prompts: '请验证 private-marker' } }), 'DOUYIN_VERIFICATION', single],
+  ['JSON 频控提示', () => Response.json({ status_msg: '访问频繁 private-marker' }), 'DOUYIN_RATE_LIMIT', single],
+  ['HTTP 429', () => new Response('private-marker', { status: 429 }), 'DOUYIN_RATE_LIMIT', single],
+  ['HTTP 403', () => new Response('private-marker', { status: 403 }), 'DOUYIN_ACCESS_DENIED', single],
+  ['在播但缺少流地址', () => reply({ status: 2 }), 'DOUYIN_NO_STREAM', single],
+]) {
+  test('抖音 ' + name + ' 返回固定提示并限制重试', async t => {
+    const { calls, open } = await mockDouyin(t, enter);
+    await assert.rejects(open(), err => {
+      assert.equal(err.code, code);
+      assert.equal(err.retryable, false);
+      assert.doesNotMatch(err.message, /private-marker/);
+      return true;
+    });
+    assert.deepEqual(calls, expected);
+  });
+}
+
+test('等待重试时桌面窗口出现访问限制，不再重建会话', async t => {
+  const { calls, open } = await mockDouyin(t, () => new Response(''));
+  const checkAccess = () => {
+    if (calls.includes('delay')) throw Object.assign(new Error('暂停'), { retryable: false });
+  };
+  await assert.rejects(open({ checkAccess }), { retryable: false });
+  assert.deepEqual(calls, [...single, 'delay']);
+});
+
+test('抖音重建会话时页面限流，停止后续取流', async t => {
+  const { calls, open } = await mockDouyin(t, () => new Response(''),
+    n => new Response('', { status: n === 1 ? 200 : 429 }));
+  await assert.rejects(open(), { code: 'DOUYIN_RATE_LIMIT', retryable: false });
+  assert.deepEqual(calls, [...single, 'delay', 'page']);
+});
+
+test('抖音初始化页面提示验证时不取流，之后手动重试会重新检查页面', async t => {
+  const { calls, open } = await mockDouyin(t, live, n =>
+    new Response(n === 1 ? '<title>安全验证</title>' : '<title>直播</title>'));
+  await assert.rejects(open(), { code: 'DOUYIN_VERIFICATION', retryable: false });
+  assert.deepEqual(calls, ['page']);
+  assert.equal((await open()).live, true);
+  assert.deepEqual(calls, ['page', ...single]);
+});
+
+test('抖音并发开播检查复用首个页面请求，普通标题不误报验证', async t => {
+  const { calls, open } = await mockDouyin(t, live);
+  const rooms = await Promise.all([open({ metadataOnly: true }), open()]);
+  assert.ok(rooms.every(room => room.live));
+  assert.deepEqual(calls, ['page', 'enter', 'enter']);
+});
+
+test('抖音 metadataOnly 只检查开播状态，未开播正常返回，不申请备用会话', async t => {
+  const { calls, open } = await mockDouyin(t, n => reply({ status: n === 1 ? 2 : 4 }));
+  const meta = await open({ metadataOnly: true });
+  assert.equal(meta.live, true);
+  assert.deepEqual(meta.streams, []);
+  assert.equal((await open()).live, false);
+  assert.deepEqual(calls, [...single, 'enter']);
+});
+
+test('抖音网络故障保留给播放器处理，不消耗会话重试', async t => {
+  const { calls, open } = await mockDouyin(t, () => { throw new TypeError('fetch failed'); });
+  await assert.rejects(open(), TypeError);
+  assert.deepEqual(calls, single);
+});

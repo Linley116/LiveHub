@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 
 import { PLATFORMS, parseInput, resolveRoom } from './resolvers/index.js';
+import { checkDesktopAccess, fromDesktopPlayback } from './resolvers/douyin.js';
 import * as accounts from './accounts.js';
 import { proxyHandler, proxyURL } from './proxy.js';
 import { addRoom, getRoom, listRooms, removeRoom, reorderRooms, roomKey, updateRoom, updateRooms } from './store.js';
@@ -483,18 +484,32 @@ app.post('/api/diagnostics', async (req, res) => {
   }
 });
 
+// 只在桌面服务上提供，房间目录刷新和代理重签不启动窗口或等待页面。
+const desktopPlayback = new WeakMap();
+
 app.get('/api/resolve', async (req, res) => {
   const platform = String(req.query.platform || '');
   const roomId = String(req.query.room || '');
   if (!PLATFORMS[platform] || !roomId) return res.status(400).json({ error: '缺少 platform 或 room 参数' });
 
   try {
+    const shadow = platform === 'douyin' ? desktopPlayback.get(req.socket.server) : undefined;
+    const checkAccess = shadow && (() => checkDesktopAccess(shadow, roomId));
+    checkAccess?.();
     const { loadAlternates, ...data } = await resolveCached(platform, roomId, {
       qn: req.query.qn,
       rate: req.query.rate,
       ratio: req.query.ratio,
       quality: req.query.quality,
-    }, req.query.fresh === '1');
+      checkAccess,
+    }, req.query.fresh === '1').catch(async err => {
+      if (!shadow || err.code !== 'DOUYIN_EMPTY_RESPONSE' || res.destroyed) throw err;
+      // 不进入通用解析缓存，切台关窗后旧页面的播放地址不可复用。
+      const room = await fromDesktopPlayback(shadow, roomId);
+      if (!room) throw err;
+      return room;
+    });
+    checkAccess?.();
     // 备用只补充线路，不能修改共享缓存中的主线路，也不重复更新房间资料。
     if (platform === 'douyu' && req.query.lines === 'extra') {
       const streams = loadAlternates ? await loadAlternates() : [];
@@ -517,6 +532,10 @@ app.get('/api/resolve', async (req, res) => {
     }
     res.json(payload);
   } catch (err) {
+    // 解析器已完成有限恢复或明确要求停止。只传递可展示的错误，不回传上游正文。
+    if (err.retryable === false) {
+      return res.status(502).json({ error: err.message, code: err.code, retryable: false });
+    }
     res.status(502).json({ error: err.message });
   }
 });
@@ -568,13 +587,14 @@ process.on('uncaughtException', (err) => {
 });
 
 /** 启动 HTTP 服务。桌面端直接调用（端口传 0 让系统分配），CLI 走下面的直接运行分支。 */
-export function startServer({ port = PORT } = {}) {
+export function startServer({ port = PORT, douyinShadow } = {}) {
   return new Promise((resolve, reject) => {
     const server = app.listen(port, '127.0.0.1', () => {
       const actual = server.address().port;
       console.log(`\n  LiveHub 已启动  →  http://127.0.0.1:${actual}\n`);
       resolve({ server, port: actual });
     });
+    if (douyinShadow) desktopPlayback.set(server, douyinShadow);
     server.once('error', reject);
   });
 }

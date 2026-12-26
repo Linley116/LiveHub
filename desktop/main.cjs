@@ -65,10 +65,11 @@ const DESKTOP_PORTS = Array.from({ length: 10 }, (_, i) => 8756 + i);
 async function bootServer() {
   const entry = pathToFileURL(path.join(__dirname, '..', 'server', 'index.js')).href;
   const mod = await import(entry);
+  const douyinShadow = { getPlayback: shadow.getPlayback, isBlocked: shadow.isBlocked };
   let conflictError = null;
   for (const port of DESKTOP_PORTS) {
     try {
-      const started = await mod.startServer({ port });
+      const started = await mod.startServer({ port, douyinShadow });
       httpServer = started.server;
       if (port !== DESKTOP_PORTS[0]) {
         console.warn(`[server] 默认端口 ${DESKTOP_PORTS[0]} 被占用，改用 ${started.port}`);
@@ -84,7 +85,7 @@ async function bootServer() {
     '[server] 端口 8756-8765 均被占用，回退到随机端口；本次会话的观看偏好将无法跨启动保留',
     conflictError?.message || '',
   );
-  const started = await mod.startServer({ port: 0 });
+  const started = await mod.startServer({ port: 0, douyinShadow });
   httpServer = started.server;
   return started.port;
 }

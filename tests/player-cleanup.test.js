@@ -92,13 +92,13 @@ test('离开房间时清理短流重试、采样、看门狗和控制条计时�
   assert.equal(app.frames.size, 0);
 });
 
-function makeLoader(env, signal) {
+function makeLoader(env, signal, onProcessingError) {
   env.mpegts = {
     BaseLoader: class { destroy() {} },
     LoaderStatus: { kConnecting: 1, kBuffering: 2, kError: 3, kComplete: 4 },
     LoaderErrors: { HTTP_STATUS_CODE_INVALID: 'http', EARLY_EOF: 'eof', EXCEPTION: 'error' },
   };
-  const Loader = env.flvLoaderFor(signal);
+  const Loader = env.flvLoaderFor(signal, onProcessingError);
   return new Loader({ getConfig: (url, range) => ({ url, headers: { Range: 'bytes=' + range.from + '-' } }) });
 }
 
@@ -168,6 +168,38 @@ test('FLV 区分 HTTP 错误和提前结束，错误响应立即中止', async (
   env.fetch = async () => new Response('FLV', { headers: { 'content-length': '8' } });
   await loader.open({ url: '/mock.flv' }, { from: 0 });
   assert.deepEqual(errors, [['http', 503], ['eof', -1]]);
+});
+
+test('FLV 重封装及收尾抛错时终止当前读取，不能误报为网络错误并再次分发坏数据', async () => {
+  for (const stage of ['onDataArrival', 'onComplete']) {
+    const { env } = fixture();
+    const controller = new AbortController();
+    const results = [];
+    const loader = makeLoader(env, controller.signal, () => results.push('processing'));
+    let request;
+    env.fetch = async (_, { signal }) => {
+      request = signal;
+      return new Response('FLV');
+    };
+    loader[stage] = () => { throw new RangeError('模拟重封装超限'); };
+    loader.onError = () => results.push('network');
+    await loader.open({ url: '/mock.flv' }, { from: 0 });
+    assert.deepEqual(results, ['processing']);
+    assert.equal(request.aborted, true);
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  }
+});
+
+test('FLV 读取流中断仍通知网络错误，保留原有自动恢复路径', async () => {
+  const { env } = fixture();
+  const errors = [];
+  const loader = makeLoader(env, new AbortController().signal, () => errors.push('processing'));
+  env.fetch = async () => new Response(new ReadableStream({
+    start(c) { c.error(new TypeError('模拟网络中断')); },
+  }));
+  loader.onError = type => errors.push(type);
+  await loader.open({ url: '/mock.flv' }, { from: 0 });
+  assert.deepEqual(errors, ['error']);
 });
 
 test('降档请求在退出后完成时不能重新挂上 20 秒计时器', async () => {

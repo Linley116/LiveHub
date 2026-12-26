@@ -326,6 +326,57 @@ test('解析返回 502 时按指数退避，404 不自动重试', async () => {
   assert.equal(f404.player.retryTimer, null);
 });
 
+test('抖音解析已停止重试时，保留服务端提示，断网恢复不再取流，手动重连仍可播放', async t => {
+  const { PLATFORMS } = await import('../server/resolvers/index.js');
+  const { startServer } = await import('../server/index.js');
+  const { server, port } = await startServer({ port: 0 });
+  t.after(() => server.close());
+  const message = '抖音未返回房间信息，请稍后手动重连';
+  t.mock.method(PLATFORMS.douyin, 'resolve', async () => {
+    throw Object.assign(new Error(message), { code: 'DOUYIN_EMPTY_RESPONSE', retryable: false, detail: 'private' });
+  });
+  const response = await fetch(`http://127.0.0.1:${port}/api/resolve?platform=douyin&room=42`);
+  assert.equal(response.status, 502);
+  const failure = await response.json();
+  assert.deepEqual(failure, { error: message, code: 'DOUYIN_EMPTY_RESPONSE', retryable: false });
+
+  let attempts = 0;
+  const f = createFixture({ onFetch: async url => {
+    if (url === '/api/prefs') return jsonResponse({});
+    if (++attempts === 1) return jsonResponse(failure, 502);
+    return jsonResponse({ live: true, streams: [{ type: 'flv', url: '/live.flv' }] });
+  } });
+  installFakeFlv(f.env);
+  const room = f.state.currentRoom = { platform: 'douyin', roomId: '42', key: 'douyin:42' };
+  await f.loadWatchRoom(room);
+  f.win.dispatchEvent(new Event('offline'));
+  f.win.dispatchEvent(new Event('online'));
+  await f.advanceBy(120_000);
+  assert.equal(f.resolveCalls().length, 1);
+  assert.equal(f.getNode('#playerMessageText').textContent, message);
+  assert.equal(f.player.retryTimer, null);
+  await f.loadWatchRoom(room, { fresh: true });
+  await f.flush();
+  assert.equal(f.resolveCalls().length, 2);
+  assert.ok(f.player.flv);
+});
+
+test('下播轮询遇到抖音验证提示，停止倒计时和自动重试', async () => {
+  let attempts = 0;
+  const f = createFixture({ onFetch: async url => {
+    if (url === '/api/prefs') return jsonResponse({});
+    if (++attempts === 1) return jsonResponse({ live: false });
+    return jsonResponse({ error: '请完成验证', retryable: false, code: 'DOUYIN_VERIFICATION' }, 502);
+  } });
+  f.state.currentRoom = { platform: 'douyin', roomId: '42', key: 'douyin:42' };
+  await f.loadWatchRoom(f.state.currentRoom);
+  await f.advanceBy(120_000);
+  assert.equal(f.resolveCalls().length, 2);
+  assert.equal(f.player.hostOffline, false);
+  assert.equal(f.getNode('#playerMessageText').textContent, '请完成验证');
+  assert.equal(f.player.retryTimer, null);
+});
+
 test('浏览器 offline/online 事件：离线暂停重试风暴，恢复后立即保留房间与画质重连', async () => {
   let fail = false;
   const f = createFixture({

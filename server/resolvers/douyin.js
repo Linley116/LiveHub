@@ -1,5 +1,5 @@
-// 抖音直播解析：web/enter 接口，靠 ttwid 设备指纹即可访问，流地址在 stream_url 里。
-import { CookieJar, getJSON, request } from '../lib/http.js';
+// 抖音直播解析：web/enter 接口，流地址在 stream_url 里。
+import { CookieJar, getText, request } from '../lib/http.js';
 import { applyAccount } from '../accounts.js';
 
 const jar = new CookieJar();
@@ -28,6 +28,7 @@ const ENTER_PARAMS = {
 };
 
 const QUALITY_LABEL = {
+  ORIGIN: '原画',
   FULL_HD1: '原画',
   HD1: '高清',
   SD1: '标清',
@@ -37,58 +38,120 @@ const QUALITY_LABEL = {
   ORIGION: '原画',
 };
 
+// 这些失败已在解析器内处理完毕，不再让播放器按普通 502 重试。
+// 上游正文可能带房间或账号信息，只向页面返回固定提示。
+function fail(code, message) {
+  throw Object.assign(new Error(message), { code, retryable: false });
+}
+
+function checkAccess(status, message = '') {
+  if (status === 429 || /频繁|限流|too many requests|rate.?limit/i.test(message)) {
+    fail('DOUYIN_RATE_LIMIT', '抖音请求过于频繁，请稍后手动重试');
+  }
+  if (/验证|风控|captcha|verify|verification/i.test(message)) {
+    fail('DOUYIN_VERIFICATION', '抖音需要验证，请在官方页面完成验证后重试');
+  }
+  if ([401, 403, 412].includes(status) || /登录|访问受限|禁止访问|access denied|forbidden/i.test(message)) {
+    fail('DOUYIN_ACCESS_DENIED', '抖音访问受限，请在官方页面检查登录状态与观看权限');
+  }
+}
+
+async function initSession(roomId) {
+  const res = await request(`https://live.douyin.com/${roomId || ''}`, {
+    jar,
+    headers: { Referer: 'https://live.douyin.com/' },
+  }).catch(() => null);
+  if (!res) return false;
+  // 只检查页面开头的明确验证提示，避免下载和缓存整份页面。
+  const reader = res.body?.getReader();
+  try {
+    checkAccess(res.status, res.redirected ? new URL(res.url).pathname : '');
+    if (reader && res.ok) {
+      const { value } = await reader.read();
+      const head = new TextDecoder().decode(value?.subarray(0, 8192));
+      const title = head.match(/<title[^>]*>([^<]*)<\/title>/i)?.[1];
+      if (title && /安全验证|请完成验证|captcha|访问受限|访问频繁/i.test(title)) checkAccess(200, title);
+    }
+    return res.ok;
+  } finally {
+    reader?.cancel().catch(() => {});
+  }
+}
+
 async function ensureSession(roomId, { force = false } = {}) {
   const fresh = sessionReady && Date.now() - sessionAt < SESSION_TTL;
   if (fresh && !force) return sessionReady;
 
   sessionAt = Date.now();
-  sessionReady = request(`https://live.douyin.com/${roomId || ''}`, {
-    jar,
-    headers: { Referer: 'https://live.douyin.com/' },
-  })
-    .catch(() => null)
-    .then((res) => {
-      if (!res) {
-        // 拿不到页面就把缓存作废，下次进来重新握手，而不是一直用坏会话
-        sessionReady = null;
-        sessionAt = 0;
-      }
-      return res;
-    });
-  return sessionReady;
+  const pending = initSession(roomId);
+  sessionReady = pending;
+  let ready = false;
+  try {
+    ready = await pending;
+  } finally {
+    if (!ready && sessionReady === pending) sessionReady = null;
+  }
 }
 
-/** 请求 enter 接口；返回 null 表示没拿到房间数据（风控/会话失效都长这样） */
+function invalidResponse() {
+  fail('DOUYIN_INVALID_RESPONSE', '抖音房间信息格式异常，请稍后重试');
+}
+
+/** 空正文与缺失房间可重建一次会话，明确验证、限流或无效格式立即停止。 */
 async function fetchEnter(rid) {
   const qs = new URLSearchParams({ ...ENTER_PARAMS, web_rid: rid });
-  const res = await getJSON(`https://live.douyin.com/webcast/room/web/enter/?${qs}`, {
+  const text = await getText(`https://live.douyin.com/webcast/room/web/enter/?${qs}`, {
     jar,
     headers: {
       Referer: `https://live.douyin.com/${rid}`,
       Accept: 'application/json, text/plain, */*',
     },
+  }).catch((error) => {
+    checkAccess(error.status, error.detail);
+    throw error;
   });
-  return res?.data?.data?.[0] ? res : null;
+  if (!text.trim()) return { empty: true };
+  let res;
+  try {
+    res = JSON.parse(text);
+  } catch {
+    checkAccess(200, text);
+    invalidResponse();
+  }
+  if (!res || typeof res !== 'object' || Array.isArray(res)) invalidResponse();
+  // 只看错误字段，直播标题、主播昵称等正常内容也可能含有“验证”等词。
+  const data = res.data;
+  checkAccess(Number(res.status_code ?? res.code), [
+    res.status_msg, res.message, res.msg, res.prompts, res.error,
+    data?.message, data?.msg, data?.prompts, data?.status_msg,
+  ].filter(value => typeof value === 'string').join(' '));
+  if (data?.data != null && !Array.isArray(data.data)) invalidResponse();
+  const room = data?.data?.[0];
+  if (room && !/^\d+$/.test(String(room.status))) invalidResponse();
+  return { room, user: data?.user || {} };
 }
 
 export async function resolve(roomId, opts = {}) {
   const rid = String(roomId).trim();
   await ensureSession(rid);
+  opts.checkAccess?.();
   applyAccount('douyin', jar);
 
   let res = await fetchEnter(rid);
-  if (!res) {
-    // 十有八九是 ttwid 过期或被风控拦了一次：重握手再试一遍，能自愈绝大多数偶发失败。
-    // 重试前稍等一下：连续快速重握手反而容易把风控彻底触发（实测连打十几次会被锁）。
+  const firstEmpty = res.empty;
+  if (!res.room) {
+    // 空白和缺字段共用一次重试预算，避免交替出现时重复请求。
     await new Promise((r) => setTimeout(r, 700 + Math.random() * 600));
+    opts.checkAccess?.();
     await ensureSession(rid, { force: true });
+    opts.checkAccess?.();
     applyAccount('douyin', jar);
     res = await fetchEnter(rid);
   }
-  if (!res) throw new Error('房间不存在，或抖音触发了风控验证');
+  if (firstEmpty && res.empty) fail('DOUYIN_EMPTY_RESPONSE', '抖音未返回房间信息，请稍后手动重试');
+  if (!res.room) fail('DOUYIN_ROOM_MISSING', '未找到抖音房间信息，请检查房间链接后重试');
 
-  const room = res.data.data[0];
-  const user = res?.data?.user || {};
+  const { room, user } = res;
   const live = Number(room.status) === 2;
 
   const result = {
@@ -107,9 +170,27 @@ export async function resolve(roomId, opts = {}) {
 
   result.streams = extractStreams(room.stream_url);
   if (!result.streams.length) {
-    throw new Error('抖音未返回可播放地址，可能需要先在浏览器完成一次验证');
+    fail('DOUYIN_NO_STREAM', '抖音正在直播但未返回播放地址，请在官方页面检查观看权限');
   }
+  return withQualities(result);
+}
 
+export function checkDesktopAccess(shadow, roomId) {
+  if (shadow?.isBlocked(roomId)) {
+    fail('DOUYIN_ACCESS_DENIED', '抖音访问受限，请在官方页面检查验证提示或稍后重试');
+  }
+}
+
+export async function fromDesktopPlayback(shadow, roomId) {
+  checkDesktopAccess(shadow, roomId);
+  const playback = await shadow.getPlayback(roomId);
+  checkDesktopAccess(shadow, roomId);
+  if (!playback || playback.blocked) return null;
+  const streams = extractStreams(playback);
+  return streams.length ? withQualities({ platform: 'douyin', roomId, live: true, streams }) : null;
+}
+
+function withQualities(result) {
   // 抖音一次就把所有档位下发完了，前端直接本地切档，不需要重新请求
   const seenQuality = new Set();
   result.qualities = [];
@@ -174,7 +255,7 @@ function extractStreams(streamUrl) {
     }
   }
 
-  const order = { ORIGION: 0, FULL_HD1: 0, HD1: 1, SD1: 2, SD2: 3, LD1: 4, LD2: 5 };
+  const order = { ORIGIN: 0, ORIGION: 0, FULL_HD1: 0, HD1: 1, SD1: 2, SD2: 3, LD1: 4, LD2: 5 };
   // 同档位内优先 FLV：抖音的 HLS 分片是 4 秒一段，播放器只能贴着分片边界走，
   // 实测时间轴每 4 秒才推进一次、帧率掉到 23fps（丢帧却是 0），画面明显一顿一顿。
   // 换成 FLV 后时间轴每 0.5 秒平滑推进、稳定 60fps、延迟反而更低。
