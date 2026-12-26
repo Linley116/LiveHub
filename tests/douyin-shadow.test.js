@@ -1,3 +1,4 @@
+import douyinMedia from '../server/lib/douyin-media.cjs';
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
@@ -36,7 +37,7 @@ function page() {
   };
   runInNewContext(source('shadow-preload.cjs'), {
     window: w, document, process: { argv: ['--livehub-room=42'] },
-    require: name => name === 'electron' ? electron : {},
+    require: name => name === 'electron' ? electron : name.endsWith('douyin-media.cjs') ? douyinMedia : {},
   });
   return {
     sent,
@@ -344,4 +345,25 @@ test('同一官方页面较早发出的 fetch 晚于 XHR 完成，不得覆盖�
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.sent.length, 1);
   assert.equal(f.sent[0].payload.offline, true);
+});
+
+test('桌面 SDK 与直接接口共用解析规则，未知档位仍受主进程 CDN 校验', async () => {
+  const f = page();
+  const { shadow, emit } = desktop();
+  try {
+    const stream_data = JSON.stringify({ data: {
+      future: { main: { flv, hls, secret: 'private-marker' } },
+      other: { main: { flv: 'https://example.invalid/live' } },
+    } });
+    f.xhr(endpoint, { data: { data: [{ status: 2, stream_url: { live_core_sdk_data: { pull_data: { stream_data } } } }] } });
+    assert.equal(f.sent.length, 1);
+    assert.ok(!JSON.stringify(f.sent).includes('private-marker'));
+    emit(f.sent[0].payload);
+    const { fromDesktopPlayback } = await import('../server/resolvers/douyin.js');
+    const data = await fromDesktopPlayback(shadow, '42');
+    assert.deepEqual(data.streams.map(s => [s.quality, s.type]), [['future', 'flv'], ['future', 'hls']]);
+    f.xhr(endpoint, { data: { data: [{ status: 2, stream_url: { hls_pull_url: hls } }] } });
+    emit(f.sent[1].payload);
+    assert.deepEqual((await fromDesktopPlayback(shadow, '42')).streams.map(s => s.type), ['hls']);
+  } finally { shadow.closeAllShadows(); }
 });

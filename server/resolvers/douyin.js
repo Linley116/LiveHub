@@ -1,4 +1,5 @@
 // 抖音直播解析：web/enter 接口，流地址在 stream_url 里。
+import { extractStreams } from './douyin-streams.js';
 import { assertRoom } from '../lib/room-identity.js';
 import { CookieJar, getText, request } from '../lib/http.js';
 import { onSessionChange } from '../lib/session.js';
@@ -32,17 +33,6 @@ const ENTER_PARAMS = {
   browser_platform: 'MacIntel',
   browser_name: 'Chrome',
   browser_version: '131.0.0.0',
-};
-
-const QUALITY_LABEL = {
-  ORIGIN: '原画',
-  FULL_HD1: '原画',
-  HD1: '高清',
-  SD1: '标清',
-  SD2: '标清 2',
-  LD1: '流畅',
-  LD2: '流畅 2',
-  ORIGION: '原画',
 };
 
 // 这些失败已在解析器内处理完毕，不再让播放器按普通 502 重试。
@@ -227,54 +217,4 @@ function pickURL(obj) {
   if (Array.isArray(list) && list.length) return list[0];
   if (obj.url) return obj.url;
   return '';
-}
-
-/** 抖音流地址有两种下发格式：结构化 stream_url 和 JSON 字符串 pull_data.stream_data */
-function extractStreams(streamUrl) {
-  const out = [];
-  if (!streamUrl) return out;
-
-  const hls = streamUrl.hls_pull_url_map || {};
-  for (const [key, url] of Object.entries(hls)) {
-    if (!url) continue;
-    out.push({ name: `${QUALITY_LABEL[key] || key} · HLS`, type: 'hls', url, quality: key });
-  }
-
-  const flv = streamUrl.flv_pull_url || {};
-  for (const [key, url] of Object.entries(flv)) {
-    if (!url) continue;
-    out.push({ name: `${QUALITY_LABEL[key] || key} · FLV`, type: 'flv', url, quality: key });
-  }
-
-  if (streamUrl.hls_pull_url) {
-    out.push({ name: '原画 · HLS', type: 'hls', url: streamUrl.hls_pull_url });
-  }
-
-  if (!out.length) {
-    const raw =
-      streamUrl.pull_data?.stream_data ||
-      streamUrl.live_core_sdk_data?.pull_data?.stream_data;
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw);
-        for (const item of parsed.data || []) {
-          const main = item.main || {};
-          if (main.hls) out.push({ name: '原画 · HLS', type: 'hls', url: main.hls });
-          if (main.flv) out.push({ name: '原画 · FLV', type: 'flv', url: main.flv });
-        }
-      } catch {
-        /* 忽略解析失败，交给上层报错 */
-      }
-    }
-  }
-
-  const order = { ORIGIN: 0, ORIGION: 0, FULL_HD1: 0, HD1: 1, SD1: 2, SD2: 3, LD1: 4, LD2: 5 };
-  // 同档位内优先 FLV：抖音的 HLS 分片是 4 秒一段，播放器只能贴着分片边界走，
-  // 实测时间轴每 4 秒才推进一次、帧率掉到 23fps（丢帧却是 0），画面明显一顿一顿。
-  // 换成 FLV 后时间轴每 0.5 秒平滑推进、稳定 60fps、延迟反而更低。
-  return out.sort(
-    (a, b) =>
-      (order[a.quality] ?? 9) - (order[b.quality] ?? 9) ||
-      (a.type === 'flv' ? -1 : 1),
-  );
 }

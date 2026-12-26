@@ -42,7 +42,9 @@ function validPage(entry) {
 // 页面消息不是可信输入。只保留指定档位、指定 CDN 的媒体地址。
 function mediaMap(input) {
   const result = {};
-  for (const key of ['ORIGIN', 'ORIGION', 'FULL_HD1', 'HD1', 'SD1', 'SD2', 'LD1', 'LD2']) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return result;
+  for (const key of Object.keys(input).slice(0, 32)) {
+    if (!/^[a-z0-9][a-z0-9_-]{0,39}$/i.test(key) || Object.hasOwn(Object.prototype, key)) continue;
     const value = input?.[key];
     if (typeof value !== 'string' || value.length > 8192) continue;
     try {
@@ -92,8 +94,10 @@ function receivePlayback(event, payload) {
   } else {
     const flv = mediaMap(payload.flv_pull_url);
     const hls = mediaMap(payload.hls_pull_url_map);
-    if (!Object.keys(flv).length && !Object.keys(hls).length) return;
+    const single = mediaMap({ single: payload.hls_pull_url }).single;
+    if (!Object.keys(flv).length && !Object.keys(hls).length && !single) return;
     entry.playback = { flv_pull_url: flv, hls_pull_url_map: hls, ...publicProfile(payload) };
+    if (single) entry.playback.hls_pull_url = single;
     entry.receivedAt = Date.now();
   }
   entry.wake?.();

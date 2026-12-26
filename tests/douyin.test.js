@@ -132,3 +132,44 @@ test('抖音网络故障保留给播放器处理，不消耗会话重试', async
   await assert.rejects(open(), TypeError);
   assert.deepEqual(calls, single);
 });
+
+test('抖音同时保留未知档位与已知档位，过滤空字段并保持同档 FLV 优先', async t => {
+  const { open } = await mockDouyin(t, () => reply({ status: 2, stream_url: {
+    flv_pull_url: { FUTURE: 'https://media.invalid/f.flv', SD1: null, HD1: 'https://media.invalid/hd.flv' },
+    hls_pull_url_map: { HD1: 'https://media.invalid/hd.m3u8', OTHER: {} },
+    hls_pull_url: 'https://media.invalid/hd.m3u8',
+  } }));
+  const data = await open();
+  assert.deepEqual(data.streams.map(line => [line.quality, line.type]),
+    [['HD1', 'flv'], ['HD1', 'hls'], ['FUTURE', 'flv']]);
+  assert.deepEqual(data.qualities.map(q => q.id), ['HD1', 'FUTURE']);
+});
+
+for (const [name, stream_url, expected] of [
+  ['单 HLS', { hls_pull_url: 'https://media.invalid/s.m3u8' }, ['hls']],
+  ['SDK 数组字符串', { pull_data: { stream_data: JSON.stringify({ data: [
+    null, { main: { flv: 'https://media.invalid/s.flv' } },
+  ] }) } }, ['flv']],
+  ['SDK 档位对象', { pull_data: { stream_data: '{' }, live_core_sdk_data: { pull_data: { stream_data: {
+    data: { hd: { main: { flv: 'https://media.invalid/s.flv', hls: 'https://media.invalid/s.m3u8' } } },
+  } } } }, ['flv', 'hls']],
+  ['无效映射回退 SDK', { flv_pull_url: 'bad', pull_data: { stream_data: {
+    data: { hd: { main: { hls: 'https://media.invalid/s.m3u8' } } },
+  } } }, ['hls']],
+  ['主映射有效时不混入 SDK', { flv_pull_url: { HD1: 'https://media.invalid/s.flv' },
+    pull_data: { stream_data: { data: [{ main: { hls: 'https://media.invalid/s.m3u8' } }] } } }, ['flv']],
+]) {
+  test('抖音解析 ' + name, async t => {
+    const { open } = await mockDouyin(t, () => reply({ status: 2, stream_url }));
+    assert.deepEqual((await open()).streams.map(line => line.type), expected);
+  });
+}
+
+test('抖音异常流字段不能生成伪线路或触发新请求', async t => {
+  const { calls, open } = await mockDouyin(t, () => reply({ status: 2, stream_url: {
+    hls_pull_url_map: ['junk'], flv_pull_url: { HD1: {} },
+    pull_data: { stream_data: { data: { SD1: { main: null } } } },
+  } }));
+  await assert.rejects(open(), { code: 'DOUYIN_NO_STREAM', retryable: false });
+  assert.deepEqual(calls, single);
+});

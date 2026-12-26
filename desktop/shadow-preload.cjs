@@ -4,6 +4,7 @@
 // 不是在 fetch 上，所以两套都要钩。
 const { ipcRenderer, webFrame } = require('electron');
 require('./background-video.cjs');
+const douyinMedia = require('../server/lib/douyin-media.cjs');
 
 const roomArg = process.argv.find((arg) => arg.startsWith('--livehub-room='));
 const roomId = roomArg ? roomArg.slice('--livehub-room='.length) : '';
@@ -17,7 +18,8 @@ window.addEventListener('DOMContentLoaded', () => {
   if (roomId && pageBlocked()) ipcRenderer.send('livehub:shadow-playback', { roomId, blocked: true });
 }, { once: true });
 
-function install() {
+/** @param {typeof douyinMedia} parseMedia */
+function install(parseMedia) {
   if (window.__livehubDanmakuHooked) return;
   window.__livehubDanmakuHooked = true;
   const MATCH = '/webcast/im/fetch/';
@@ -61,13 +63,13 @@ function install() {
     // 下播页也会预加载推荐流。仅接受本次 enter 的主记录，不取 similar_rooms。
     if (Number(room.status) === 4 && !room.stream_url) return send({ offline: true });
     if (Number(room.status) !== 2 || !room.stream_url) return;
-    const { flv_pull_url, hls_pull_url_map } = room.stream_url;
+    const media = parseMedia(room.stream_url);
     // 只传公开展示字段，禁止透传用户对象、响应正文和请求信息。
     const owner = room.owner || {};
     const user = data.user || {};
     const image = value => typeof value === 'string' ? value : value?.url_list?.[0] || value?.url;
     send({
-      flv_pull_url, hls_pull_url_map,
+      ...media,
       anchor: owner.nickname || user.nickname,
       title: room.title,
       avatar: image(owner.avatar_thumb) || image(user.avatar_thumb),
@@ -188,7 +190,7 @@ function install() {
   }
 }
 
-webFrame.executeJavaScript(`(${install.toString()})()`).catch(() => {});
+webFrame.executeJavaScript(`(${install.toString()})(${douyinMedia.toString()})`).catch(() => {});
 
 window.addEventListener('message', (event) => {
   const data = event.data;
@@ -211,6 +213,7 @@ window.addEventListener('message', (event) => {
         return;
       }
       const payload = { roomId, flv_pull_url, hls_pull_url_map };
+      if (data.hls_pull_url) payload.hls_pull_url = data.hls_pull_url;
       for (const key of ['anchor', 'title', 'avatar', 'cover', 'coverAlt']) {
         if (typeof data[key] === 'string' && data[key].length <= 8192) payload[key] = data[key];
       }
