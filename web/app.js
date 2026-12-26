@@ -2693,22 +2693,26 @@ function resumeVisualProbes() {
 /**
  * 按帧计时：0.5 秒采样只能发现 0.5 秒以上的冻结，
  * 而「卡一下」经常只有 100~300ms（掉几帧）。requestVideoFrameCallback
- * 能拿到每一帧真正上屏的时刻，用它统计帧间隔，才能量化这种轻微顿挫。
+ * 回调可能合并多次提交，按 presentedFrames 增量计数，回调间隔单独记录。
  */
 function startFrameProbe() {
   const video = $('#watchVideo');
   const st = { since: Date.now(), frames: 0, over100: 0, over200: 0, maxGap: 0, last: 0 };
   player.frameStats = st;
   if (!video?.requestVideoFrameCallback) return;
-  const onFrame = (now) => {
+  const onFrame = (now, metadata) => {
     if (player.frameStats !== st) return;
+    const presented = metadata?.presentedFrames;
     if (st.last) {
       const gap = now - st.last;
-      st.frames += 1;
+      // 兼容没有元数据的环境及重建视频源后的计数归零。
+      const delta = presented - st.presented;
+      st.frames += Number.isSafeInteger(delta) && delta > 0 ? delta : 1;
       if (gap > 100) st.over100 += 1;
       if (gap > 200) st.over200 += 1;
       if (gap > st.maxGap) st.maxGap = Math.round(gap);
     }
+    st.presented = presented;
     st.last = now;
     const stall = player.stallState;
     if (stall && !stall.signal?.aborted && !stall.triggered) {
