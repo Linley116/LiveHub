@@ -97,3 +97,47 @@ test('停读的 SSE 客户端只保留有限条消息和最新状态，不阻塞
   assert.equal(closed, 1);
   assert.equal(getDanmakuStatus('huya').activeRooms, 0);
 });
+
+test('抖音断线仅续传漏掉的弹幕，重新进房或切台不重播，过期游标最多补一屏', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const original = CONNECTORS.douyin;
+  const feeds = new Map();
+  CONNECTORS.douyin = { meta: {}, connect(options) {
+    feeds.set(options.roomId, options.onMessage);
+    return { close() {} };
+  } };
+  t.after(() => { CONNECTORS.douyin = original; });
+  const received = [];
+  let initial;
+  const receive = (kind, msg) => {
+    if (kind === 'message') received.push(msg);
+    else initial ??= msg.eventId;
+  };
+  const enter = (room, cursor) => subscribe('douyin', room, receive, cursor);
+  const leave = enter('a');
+  feeds.get('a')({ content: 'first' });
+  const cursor = received.pop().eventId;
+  leave();
+  assert.match(initial, /\.0$/);
+  enter('a', initial)();
+  assert.equal(received.pop().eventId, cursor);
+  feeds.get('a')({ content: 'missed' });
+  enter('a')();
+  assert.equal(received.length, 0);
+  enter('a', cursor)();
+  assert.deepEqual(received.map(row => row.content), ['missed']);
+  const next = received.pop().eventId;
+  enter('a', next)();
+  enter('b')();
+  feeds.get('b')({ content: 'other' });
+  enter('b', cursor)();
+  assert.equal(received.length, 0);
+  for (let i = 0; i < 80; i++) feeds.get('a')({ content: String(i) });
+  enter('a', next)();
+  assert.equal(received.length, 60);
+  assert.equal(received[0].content, '20');
+  assert.equal(received.at(-1).content, '79');
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(60000);
+  assert.equal(getDanmakuStatus('douyin').activeRooms, 0);
+});

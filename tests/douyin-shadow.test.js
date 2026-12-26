@@ -259,3 +259,24 @@ test('实时推送只接收当前房间的主框架，拒绝超大帧、风控�
   push(data);
   assert.equal(count, 1);
 });
+
+test('网络恢复只重载一次当前抖音窗口，清除旧帧，切台关闭或遇到访问限制后不重载', async () => {
+  const { shadow, entry, emit } = desktop();
+  let loads = 0;
+  entry.win.loadURL = async () => { loads++; };
+  emit(stream);
+  shadow.queueChunk('42', 'mock');
+  assert.equal(shadow.recoverShadow('43'), false);
+  assert.equal(shadow.recoverShadow('42'), true);
+  assert.equal(entry.queue.length, 0);
+  assert.equal(entry.timer, null);
+  assert.equal(entry.playback, null);
+  assert.equal(shadow.recoverShadow('42'), false);
+  await new Promise(resolve => setImmediate(resolve));
+  entry.recoveredAt = 0;
+  emit({ blocked: true });
+  assert.equal(shadow.recoverShadow('42'), false);
+  shadow.closeAllShadows();
+  assert.equal(shadow.recoverShadow('42'), false);
+  assert.equal(loads, 1);
+});

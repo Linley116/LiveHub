@@ -169,6 +169,24 @@ function openShadow(roomId) {
   return { ok: true };
 }
 
+// 网络恢复时旧窗口仍在，但页面的长连接可能已经退出。只重载当前未受限的窗口。
+function recoverShadow(roomId) {
+  const entry = shadowWindows.get(String(roomId));
+  if (!entry || entry.blocked || entry.win.isDestroyed()) return false;
+  if (entry.recovering || (entry.recoveredAt && Date.now() - entry.recoveredAt < 5000)) return false;
+  entry.recovering = true;
+  entry.recoveredAt = Date.now();
+  clearTimeout(entry.timer);
+  entry.timer = null;
+  entry.queue.length = 0;
+  entry.wake?.();
+  entry.pending = null;
+  entry.playback = null;
+  entry.win.loadURL(`https://live.douyin.com/${entry.roomId}`)
+    .catch(() => {}).finally(() => { entry.recovering = false; });
+  return true;
+}
+
 function closeShadow(roomId) {
   const key = String(roomId || '');
   const entry = shadowWindows.get(key);
@@ -231,6 +249,7 @@ function registerShadowIpc(onPush) {
   });
   ipcMain.on('livehub:shadow-playback', receivePlayback);
   ipcMain.handle('livehub:danmaku-open', (_event, roomId) => openShadow(roomId));
+  ipcMain.handle('livehub:danmaku-recover', (_event, roomId) => recoverShadow(roomId));
   ipcMain.handle('livehub:danmaku-close', (_event, roomId) => closeShadow(roomId));
   ipcMain.on('livehub:danmaku-chunk', (event, payload) => {
     if (!acceptsChat(event, payload?.roomId) || !payload.b64) return;
@@ -245,6 +264,7 @@ module.exports = {
   isBlocked,
   openShadow,
   closeShadow,
+  recoverShadow,
   closeAllShadows,
   queueChunk,
   registerShadowIpc,

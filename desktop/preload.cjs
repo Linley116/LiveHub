@@ -19,6 +19,7 @@ contextBridge.exposeInMainWorld('livehub', {
    */
   danmaku: {
     open: (roomId) => ipcRenderer.invoke('livehub:danmaku-open', String(roomId)),
+    recover: (roomId) => ipcRenderer.invoke('livehub:danmaku-recover', String(roomId)),
     close: (roomId) => ipcRenderer.invoke('livehub:danmaku-close', String(roomId)),
     /**
      * 发弹幕。斗鱼/虎牙/抖音的发送必须由真实页面完成（签名与登录态都在页面里），

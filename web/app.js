@@ -163,7 +163,8 @@ async function refreshRooms({ force = false, silent = true } = {}) {
     });
     state.rooms = result.rooms;
     state.lastRefreshAt = Date.now();
-    if (roomsSignature(state.rooms) !== before) render();
+    // 手动刷新也重建加载失败后已被移除的图片，即使房间字段完全没有变化。
+    if (force || roomsSignature(state.rooms) !== before) render();
     else renderHeaderNote();
     if (!silent) {
       toast(
@@ -617,6 +618,30 @@ function getVisibleRooms() {
   return rooms;
 }
 
+// 仅在内存短暂记住加载成功的备用地址。主地址刷新后立即重新尝试。
+const coverChoices = new Map();
+
+function coverLoaded(img) {
+  img.previousElementSibling.hidden = true;
+  const { primary } = img.dataset;
+  if (!primary) return;
+  const src = img.getAttribute('src');
+  const previous = coverChoices.get(primary);
+  if (src === primary) {
+    coverChoices.delete(primary);
+  } else if (previous?.src !== src || previous.until <= Date.now()) {
+    coverChoices.set(primary, { src, until: Date.now() + 300_000 });
+    if (coverChoices.size > 64) coverChoices.delete(coverChoices.keys().next().value);
+  }
+}
+
+function coverFailed(img) {
+  const backup = img.dataset.backup;
+  if (!backup) return img.remove();
+  delete img.dataset.backup;
+  img.src = backup;
+}
+
 function renderCard(room) {
   const p = platform(room.platform);
   const creator = creatorName(room);
@@ -626,10 +651,14 @@ function renderCard(room) {
   const fallback = room.platform === 'douyin' && room.avatar
     ? `<img src="${escapeHTML(room.avatar)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">`
     : '';
+  const choice = room.coverAlt && coverChoices.get(room.cover);
+  const preferAlt = choice && choice.src === room.coverAlt && choice.until > Date.now();
+  const src = preferAlt ? room.coverAlt : room.cover;
+  const backup = preferAlt ? room.cover : room.coverAlt;
   const cover = `<div class="cover-placeholder" style="--platform-color:${p.color}" aria-hidden="true">
       <span>${escapeHTML(creator.slice(0, 1))}</span>${fallback}
     </div>` + (room.cover
-    ? `<img class="room-cover-image" src="${escapeHTML(room.cover)}" data-backup="${escapeHTML(room.coverAlt)}" loading="lazy" decoding="async" alt="${escapeHTML(creator)} 的直播封面" onload="this.previousElementSibling.hidden=true" onerror="if(this.dataset.backup){this.src=this.dataset.backup;delete this.dataset.backup}else this.remove()">`
+    ? `<img class="room-cover-image" src="${escapeHTML(src)}" data-primary="${escapeHTML(room.coverAlt ? room.cover : '')}" data-backup="${escapeHTML(backup)}" loading="lazy" decoding="async" alt="${escapeHTML(creator)} 的直播封面" onload="coverLoaded(this)" onerror="coverFailed(this)">`
     : '');
   const pending = !room.live && (room.pending || room.lastChecked === null || (missingProfile(room) && room.lastError));
   // 状态只在封面上留一个信号：直播中（红点）/ 待更新（黄点）。
@@ -2039,6 +2068,10 @@ function handleNetworkOnline() {
   player.networkOffline = false;
   // 只消费一次离线到在线的转换，重复 online 不能绕过失败退避。
   if (!wasOffline || !player.needsReconnect || player.hostOffline || player.manualRetryRequired) return;
+  if (danmaku.shadowRoom && state.currentRoom?.platform === 'douyin' &&
+      String(state.currentRoom.roomId) === danmaku.shadowRoom) {
+    window.livehub?.danmaku?.recover?.(danmaku.shadowRoom).catch(() => {});
+  }
   if (player.userPaused) {
     $('#watchLiveState').textContent = '已暂停';
     showPlayerMessage('网络已恢复，点击播放继续');

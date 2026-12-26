@@ -214,7 +214,8 @@ app.get('/api/danmaku/stream', (req, res) => {
       }
       return;
     }
-    blocked = !res.write(`event: ${kind}\ndata: ${JSON.stringify(payload)}\n\n`);
+    const cursor = payload.eventId ? `id: ${payload.eventId}\n` : '';
+    blocked = !res.write(`event: ${kind}\n${cursor}data: ${JSON.stringify(payload)}\n\n`);
   };
   const flush = () => {
     blocked = false;
@@ -228,7 +229,7 @@ app.get('/api/danmaku/stream', (req, res) => {
 
   let unsubscribe = () => {};
   try {
-    unsubscribe = subscribe(platform, roomId, send);
+    unsubscribe = subscribe(platform, roomId, send, req.get('Last-Event-ID'));
   } catch (err) {
     send('status', { platform, roomId, state: 'error', message: err.message, read: false, send: false });
     res.end();
