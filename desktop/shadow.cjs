@@ -4,7 +4,7 @@
 // 跟登录态无关。与其把这套签名移植到服务端（易碎，改一次崩一次），
 // 不如开一个隐藏窗口加载官方直播间页，让页面自己算、自己收，我们从旁把响应体复制一份。
 //
-// 我们只做三件事：加载页面 → 收 preload 抄送的响应体分片 → 攒一攒回灌给本地服务解码。
+// 房间信息接口持续为空时，允许复用该窗口刚收到的同房间播放信息。
 const path = require('node:path');
 const { ipcMain, BrowserWindow } = require('electron');
 
@@ -27,9 +27,80 @@ function getShadows() {
   return shadowWindows;
 }
 
+const PLAYBACK_TTL = 30_000;
+
+function validPage(entry) {
+  if (!entry || entry.win.isDestroyed()) return false;
+  try {
+    const u = new URL(entry.win.webContents.getURL());
+    return u.origin === 'https://live.douyin.com' && u.pathname === '/' + entry.roomId;
+  } catch { return false; }
+}
+
+// 页面消息不是可信输入。只保留指定档位、指定 CDN 的媒体地址。
+function mediaMap(input) {
+  const result = {};
+  for (const key of ['ORIGIN', 'ORIGION', 'FULL_HD1', 'HD1', 'SD1', 'SD2', 'LD1', 'LD2']) {
+    const value = input?.[key];
+    if (typeof value !== 'string' || value.length > 8192) continue;
+    try {
+      const u = new URL(value);
+      if (!/^https?:$/.test(u.protocol) || u.username || u.password || u.port) continue;
+      if (/(^|\.)(douyincdn\.com|douyinvod\.com|volccdn\.com|zjcdn\.com)$/.test(u.hostname)) {
+        result[key] = u.href;
+      }
+    } catch { /* 忽略无效地址 */ }
+  }
+  return result;
+}
+
+function receivePlayback(event, payload) {
+  const entry = shadowWindows.get(payload?.roomId);
+  if (!entry || event.sender !== entry.win.webContents || event.senderFrame !== event.sender.mainFrame ||
+      !validPage(entry) || entry.blocked) return;
+  if (payload.blocked) {
+    entry.blocked = true;
+    entry.playback = null;
+  } else {
+    const flv = mediaMap(payload.flv_pull_url);
+    const hls = mediaMap(payload.hls_pull_url_map);
+    if (!Object.keys(flv).length && !Object.keys(hls).length) return;
+    entry.playback = { flv_pull_url: flv, hls_pull_url_map: hls };
+    entry.receivedAt = Date.now();
+  }
+  entry.wake?.();
+}
+
+function isBlocked(roomId) {
+  return shadowWindows.get(roomId)?.blocked === true;
+}
+
+async function getPlayback(roomId) {
+  const entry = shadowWindows.get(roomId);
+  if (!entry) return null;
+  // 页面可能仍在加载。并发调用共享同一次等待，退出或切台时立刻结束。
+  if (!entry.blocked && !entry.playback) {
+    entry.pending ??= new Promise(resolve => {
+      const timeout = setTimeout(() => entry.wake(), 3500);
+      entry.wake = () => { clearTimeout(timeout); entry.wake = null; resolve(); };
+    });
+    await entry.pending;
+  }
+  if (shadowWindows.get(roomId) !== entry || !validPage(entry)) return null;
+  if (entry.blocked) return { blocked: true };
+  return Date.now() - entry.receivedAt <= PLAYBACK_TTL ? entry.playback : null;
+}
+
+function release(entry) {
+  clearTimeout(entry.timer);
+  entry.wake?.();
+  entry.playback = null;
+  if (shadowWindows.get(entry.roomId) === entry) shadowWindows.delete(entry.roomId);
+}
+
 function openShadow(roomId) {
   const key = String(roomId || '');
-  if (!key) return { ok: false, error: '缺少房间号' };
+  if (!/^\d{1,20}$/.test(key)) return { ok: false, error: '无效房间号' };
   if (!serverPort) return { ok: false, error: '本地服务还没就绪' };
 
   const existing = shadowWindows.get(key);
@@ -56,16 +127,21 @@ function openShadow(roomId) {
   const entry = { win, roomId: key, queue: [], timer: null };
   shadowWindows.set(key, entry);
 
-  win.webContents.on('did-fail-load', (_event, code, desc) => {
-    console.error(`[danmaku] 抖音影子窗口加载失败 ${code} ${desc}`);
+  win.webContents.on('did-fail-load', (_event, code) => {
+    console.error('[danmaku] 抖音影子窗口加载失败', code);
   });
-  win.on('closed', () => {
-    clearTimeout(entry.timer);
-    shadowWindows.delete(key);
+  win.webContents.on('did-start-navigation', ({ url, isSameDocument, isMainFrame }) => {
+    if (!isMainFrame || isSameDocument) return;
+    entry.playback = null;
+    if (url && /\/(?:captcha|verify|passport)(?:[/?]|$)/i.test(url)) {
+      entry.blocked = true;
+      entry.wake?.();
+    }
   });
+  win.on('closed', () => release(entry));
 
-  win.loadURL(`https://live.douyin.com/${key}`).catch((err) => {
-    console.error('[danmaku] 抖音影子窗口打开失败:', err.message);
+  win.loadURL(`https://live.douyin.com/${key}`).catch(() => {
+    console.error('[danmaku] 抖音影子窗口打开失败');
   });
   return { ok: true };
 }
@@ -74,16 +150,14 @@ function closeShadow(roomId) {
   const key = String(roomId || '');
   const entry = shadowWindows.get(key);
   if (!entry) return { ok: true };
-  clearTimeout(entry.timer);
-  entry.timer = null;
+  release(entry);
   if (!entry.win.isDestroyed()) entry.win.destroy();
-  shadowWindows.delete(key);
   return { ok: true };
 }
 
 function closeAllShadows() {
   for (const entry of shadowWindows.values()) {
-    clearTimeout(entry.timer);
+    release(entry);
     if (!entry.win.isDestroyed()) entry.win.destroy();
   }
   shadowWindows.clear();
@@ -121,6 +195,7 @@ async function flushChunks(entry) {
 }
 
 function registerShadowIpc() {
+  ipcMain.on('livehub:shadow-playback', receivePlayback);
   ipcMain.handle('livehub:danmaku-open', (_event, roomId) => openShadow(roomId));
   ipcMain.handle('livehub:danmaku-close', (_event, roomId) => closeShadow(roomId));
   ipcMain.on('livehub:danmaku-chunk', (_event, payload) => {
@@ -132,6 +207,8 @@ function registerShadowIpc() {
 module.exports = {
   setServerPort,
   getShadows,
+  getPlayback,
+  isBlocked,
   openShadow,
   closeShadow,
   closeAllShadows,

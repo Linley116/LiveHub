@@ -44,6 +44,66 @@ test('换线时跳过重叠 tag，重置时间戳后输出仍递增', () => {
   assert.equal(out.readUIntBE(4, 3), 8001);
 });
 
+function packet(type, ts, bytes) {
+  const item = tag(type, bytes.length, ts);
+  item.buf.set(bytes, 11);
+  return item;
+}
+
+function timestamp(buf) {
+  return buf[7] * 0x1000000 + buf.readUIntBE(4, 3);
+}
+
+test('斗鱼 FLV 秒断重连时零时间戳配置包不能把旧媒体时钟叠加到新段', () => {
+  const audio = ts => packet(8, ts, [0xaf, 1, 0x21, 0x10]);
+  const config = packet(8, 0, [0xaf, 0, 0x11, 0x90]);
+  const base = 3600000;
+  const timeline = new FlvTimeline();
+  function feed(items) {
+    const segment = timeline.segment();
+    const bytes = Buffer.concat([header, ...items.map(t => t.buf)]);
+    return new FlvTagSplitter().push(bytes).map(t => timeline.accept(segment, t)).filter(Boolean);
+  }
+  const first = feed([config, audio(base), audio(base + 21), audio(base + 43), audio(base + 64)]);
+  const next = feed([config, audio(base + 85), audio(base + 107)]);
+  assert.equal(next.length, 3);
+  assert.deepEqual(next[0].subarray(11), config.buf.subarray(11));
+  const last = timestamp(first.at(-1));
+  assert.equal(timestamp(next[0]), last);
+  assert.equal(timestamp(next[1]), last + 1);
+  assert.equal(timestamp(next[2]), last + 23);
+});
+
+test('FLV 重连的脚本和视频配置不参与重叠判定，首次媒体帧锚定后保持帧间距', () => {
+  for (const config of [
+    packet(18, 0, [0x02]), // metadata
+    packet(9, 0, [0x17, 0, 0, 0, 0]), // AVC
+    packet(9, 0, [0x1c, 0, 0, 0, 0]), // HEVC
+    packet(9, 0, [0x90, 0x68, 0x76, 0x63, 0x31]), // Enhanced HEVC
+  ]) {
+    const timeline = new FlvTimeline();
+    const video = ts => packet(9, ts, [0x17, 1, 0, 0, 0]);
+    timeline.accept(timeline.segment(), video(8000));
+    const next = timeline.segment();
+    assert.equal(timestamp(timeline.accept(next, config)), 8000);
+    assert.equal(timeline.accept(next, video(7900)), null);
+    assert.equal(timestamp(timeline.accept(next, video(8040))), 8001);
+    assert.equal(timestamp(timeline.accept(next, video(8080))), 8041);
+  }
+});
+
+test('FLV 时钟归零后，后续重连按当前时钟去重并保留带零字节的普通音频包', () => {
+  const timeline = new FlvTimeline();
+  const audio = ts => packet(8, ts, [0x2f, 0, 1]); // MP3 没有 AACPacketType
+  timeline.accept(timeline.segment(), audio(8000));
+  const reset = timeline.segment();
+  assert.equal(timestamp(timeline.accept(reset, audio(0))), 8001);
+  assert.equal(timestamp(timeline.accept(reset, audio(26))), 8027);
+  const next = timeline.segment();
+  assert.equal(timeline.accept(next, audio(26)), null);
+  assert.equal(timestamp(timeline.accept(next, audio(52))), 8028);
+});
+
 // 上游按脚本依次返回指定寿命的流，脚本用完后所有建连均失败。
 async function reconnect(t, lifetimes, leave = false) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 100000 });

@@ -1,5 +1,4 @@
-// 影子窗口 preload：在原页面里钩住 XHR / fetch，把 /webcast/im/fetch/ 的响应体
-// 增量复制一份，通过 postMessage 交给隔离世界，再用 IPC 发给主进程。
+// 影子窗口 preload：观察弹幕分片及同房间的播放档位，通过 IPC 发给主进程。
 //
 // 注意：抖音的弹幕长轮询走的是 XMLHttpRequest（responseType=arraybuffer），
 // 不是在 fetch 上，所以两套都要钩。
@@ -9,10 +8,56 @@ require('./background-video.cjs');
 const roomArg = process.argv.find((arg) => arg.startsWith('--livehub-room='));
 const roomId = roomArg ? roomArg.slice('--livehub-room='.length) : '';
 
-const HOOK = `(() => {
+function pageBlocked() {
+  return /安全验证|请完成验证|访问频繁|访问受限|captcha/i.test(document.title) ||
+    !!document.querySelector('iframe[src*="captcha"]');
+}
+
+window.addEventListener('DOMContentLoaded', () => {
+  if (roomId && pageBlocked()) ipcRenderer.send('livehub:shadow-playback', { roomId, blocked: true });
+}, { once: true });
+
+function install() {
   if (window.__livehubDanmakuHooked) return;
   window.__livehubDanmakuHooked = true;
   const MATCH = '/webcast/im/fetch/';
+
+  // 仅观察官方页面自身的同房间响应，不发起新请求，也不传递请求头或完整响应。
+  const isEnter = (url) => {
+    if (!String(url).includes('/webcast/room/web/enter/')) return false;
+    try {
+      const u = new URL(url, location.href);
+      return u.origin === 'https://live.douyin.com' && u.pathname === '/webcast/room/web/enter/' &&
+        u.searchParams.get('web_rid') === location.pathname.slice(1);
+    } catch { return false; }
+  };
+  const capture = (url, status, body) => {
+    if (!isEnter(url)) return;
+    const send = (data) => window.postMessage({
+      __livehub: 'room-playback', roomId: location.pathname.slice(1), ...data,
+    }, location.origin);
+    if ([401, 403, 412, 429].includes(status)) return send({ blocked: true });
+    if (status !== 200) return;
+    let result;
+    try {
+      if (body instanceof ArrayBuffer) body = new TextDecoder().decode(body);
+      result = typeof body === 'string' ? JSON.parse(body) : body;
+    } catch {
+      if (/验证|访问受限|频繁|captcha/i.test(body)) send({ blocked: true });
+      return;
+    }
+    const data = result?.data;
+    const messages = [result, data].flatMap(x => [x?.status_msg, x?.message, x?.msg, x?.prompts, x?.error]);
+    if ([401, 403, 412, 429].includes(Number(result?.status_code ?? result?.code)) ||
+        messages.some(s => typeof s === 'string' && /验证|登录|风控|受限|频繁|限流|captcha|verify|denied|forbidden|rate.?limit/i.test(s))) {
+      return send({ blocked: true });
+    }
+    const room = data?.data?.[0];
+    if (Number(room?.status) !== 2 || !room.stream_url) return;
+    if (room.web_rid && String(room.web_rid) !== location.pathname.slice(1)) return;
+    const { flv_pull_url, hls_pull_url_map } = room.stream_url;
+    send({ flv_pull_url, hls_pull_url_map });
+  };
 
   const emit = (bytes) => {
     if (!bytes || !bytes.length) return;
@@ -35,6 +80,9 @@ const HOOK = `(() => {
 
   XMLHttpRequest.prototype.send = function (...args) {
     const url = this.__livehubUrl || '';
+    if (isEnter(url)) {
+      this.addEventListener('load', () => capture(this.responseURL, this.status, this.response), { once: true });
+    }
     if (url.includes(MATCH)) {
       let sent = 0;
       const flush = () => {
@@ -71,6 +119,11 @@ const HOOK = `(() => {
       const input = args[0];
       const url = typeof input === 'string' ? input : (input && input.url) || '';
       const promise = origFetch.apply(this, args);
+      if (isEnter(url)) {
+        promise.then(async res => {
+          if (isEnter(res.url)) capture(res.url, res.status, await res.clone().text());
+        }).catch(() => {});
+      }
       if (!url.includes(MATCH)) return promise;
       return promise.then((res) => {
         try {
@@ -92,12 +145,22 @@ const HOOK = `(() => {
       });
     };
   }
-})();`;
+}
 
-webFrame.executeJavaScript(HOOK).catch(() => {});
+webFrame.executeJavaScript(`(${install.toString()})()`).catch(() => {});
 
 window.addEventListener('message', (event) => {
   const data = event.data;
+  if (data?.__livehub === 'room-playback') {
+    if (event.source !== window || event.origin !== 'https://live.douyin.com' || data.roomId !== roomId) return;
+    const { blocked, flv_pull_url, hls_pull_url_map } = data;
+    if (blocked || pageBlocked()) {
+      ipcRenderer.send('livehub:shadow-playback', { roomId, blocked: true });
+    } else {
+      ipcRenderer.send('livehub:shadow-playback', { roomId, flv_pull_url, hls_pull_url_map });
+    }
+    return;
+  }
   if (!data || data.__livehub !== 'chunk' || !data.b64) return;
   ipcRenderer.send('livehub:danmaku-chunk', { roomId, b64: data.b64 });
 });

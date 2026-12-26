@@ -294,9 +294,20 @@ function retag(buf, ts) {
   return out;
 }
 
+// FLV 的 11 字节 tag 头之后是编码标识，末尾 4 字节是 PreviousTagSize。
+function isSequenceHeader({ type, buf }) {
+  if (buf.length < 17) return false;
+  const format = buf[11];
+  if (type === 8) return (format >>> 4) === 10 && buf[12] === 0; // AAC
+  if (type !== 9) return false;
+  const codec = format & 0x0f;
+  if (format & 0x80) return codec === 0; // Enhanced FLV 的低四位是 PacketType
+  return (codec === 7 || codec === 12) && buf[12] === 0; // AVC / HEVC
+}
+
 /**
  * 把多段上游连接拼成一条连续时间轴。
- * 每段连接有自己的 seg（baseIn/baseOut），新段的第一个 tag 决定平移量，
+ * 每段连接有自己的 seg（baseIn/baseOut），新段的第一个有效媒体帧决定平移量，
  * 落在老段时间轴里的重复内容按时间戳丢掉。
  */
 export class FlvTimeline {
@@ -316,6 +327,11 @@ export class FlvTimeline {
     if (tag.type === 18) {
       if (this.scriptSent) { this.dropped += 1; return null; }
       this.scriptSent = true;
+    }
+    // FLV 重连时可能重发时间戳为 0 的配置包。拿它做基准会把整个上游时钟
+    // 再加一遍，导致 AAC 重封装尝试填补巨量静音帧。保留配置但不推动时钟。
+    if (tag.type === 18 || isSequenceHeader(tag)) {
+      return this.lastOut < 0 || tag.ts === this.lastOut ? tag.buf : retag(tag.buf, this.lastOut);
     }
 
     // 上游时间轴整体回退（部分 CDN 重连后从 0 开始计时）
@@ -339,7 +355,8 @@ export class FlvTimeline {
     // 换线瞬间老连接可能还会漏进来几条（取消是异步的）：只要落在已播位置之后
     // 就已经被新连接替代了，直接丢，避免时间轴倒退
     if (outTs < this.lastOut) { this.dropped += 1; return null; }
-    if (tag.ts > this.lastIn) this.lastIn = tag.ts;
+    // 时间轴归零后，下一次重连也要按当前段的输入时钟去重。
+    this.lastIn = tag.ts;
     this.lastOut = outTs;
     return outTs === tag.ts ? tag.buf : retag(tag.buf, outTs);
   }

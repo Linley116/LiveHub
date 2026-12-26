@@ -58,6 +58,7 @@ const player = {
   needsReconnect: false,
   networkOffline: false,
   hostOffline: false,
+  manualRetryRequired: false,
   awaitingHealthyPlay: false,
   autoplayBlocked: false,
   stallRetry: false,
@@ -102,6 +103,7 @@ async function api(path, options) {
     error.status = response.status;
     // 带上错误码，前端要据此区分「发言受限」和其他失败
     if (data.code) error.code = data.code;
+    if (data.retryable === false) error.retryable = false;
     throw error;
   }
   return data;
@@ -811,6 +813,7 @@ function cancelWatchRequests() {
   player.resolving = false;
   player.needsReconnect = false;
   player.hostOffline = false;
+  player.manualRetryRequired = false;
   player.awaitingHealthyPlay = false;
   player.autoplayBlocked = false;
   player.stallRetry = false;
@@ -1656,6 +1659,7 @@ async function loadDouyuLines(url, signal) {
 async function loadWatchRoom(room, options = {}) {
   clearRetryTimer();
   clearOfflineTimer();
+  player.manualRetryRequired = false;
   player.resolveController?.abort();
   const controller = new AbortController();
   player.resolveController = controller;
@@ -1803,6 +1807,15 @@ async function loadWatchRoom(room, options = {}) {
     const message = (error.message || '直播流连接失败').slice(0, 80);
     showPlayerMessage(message, 'error');
     $('#watchLiveState').textContent = '连接失败';
+    // 服务端已尝试恢复，或平台要求用户操作。停止重连和未开播轮询，保留手动入口。
+    if (error.retryable === false) {
+      clearFirstFrameSession();
+      player.hostOffline = false;
+      player.manualRetryRequired = true;
+      player.needsReconnect = true;
+      showQualityHint('');
+      return;
+    }
     if (player.userPaused) {
       clearFirstFrameSession();
       player.needsReconnect = true;
@@ -1995,7 +2008,7 @@ function scheduleReconnectRetry(reason, { delay, minDelay = 0 } = {}) {
 
 function handleNetworkOffline() {
   player.networkOffline = true;
-  if (!state.currentRoom || $('#watchPage')?.hidden || player.hostOffline) return;
+  if (!state.currentRoom || $('#watchPage')?.hidden || player.hostOffline || player.manualRetryRequired) return;
   clearRetryTimer();
   player.needsReconnect = true;
   if (player.firstFrameSession && !player.firstFrameSession.recorded) {
@@ -2018,7 +2031,7 @@ function handleNetworkOnline() {
   const wasOffline = player.networkOffline;
   player.networkOffline = false;
   // 只消费一次离线到在线的转换，重复 online 不能绕过失败退避。
-  if (!wasOffline || !player.needsReconnect || player.hostOffline) return;
+  if (!wasOffline || !player.needsReconnect || player.hostOffline || player.manualRetryRequired) return;
   if (player.userPaused) {
     $('#watchLiveState').textContent = '已暂停';
     showPlayerMessage('网络已恢复，点击播放继续');
@@ -2851,7 +2864,7 @@ async function playStream(stream) {
 
 // mpegts.js 的默认加载器在 Chrome 缓冲期间要等下一包才取消读取。
 // 直播停流时可能永远没有下一包，因此让本地 FLV 代理请求直接跟随引擎退出。
-function flvLoaderFor(engineSignal) {
+function flvLoaderFor(engineSignal, onProcessingError) {
   const { BaseLoader, LoaderStatus, LoaderErrors } = mpegts;
   return class LiveFlvLoader extends BaseLoader {
     constructor(seekHandler) {
@@ -2875,6 +2888,7 @@ function flvLoaderFor(engineSignal) {
       engineSignal.addEventListener('abort', cancel, { once: true });
       this._status = LoaderStatus.kConnecting;
       let reader;
+      let processing = false;
       try {
         const { url, headers } = this.seekHandler.getConfig(source.url, range);
         const res = await fetch(url, { headers, signal });
@@ -2886,12 +2900,15 @@ function flvLoaderFor(engineSignal) {
           return;
         }
         const length = Number(res.headers.get('content-length'));
+        processing = true;
         if (length > 0) this.onContentLengthKnown?.(length);
         reader = res.body.getReader();
         let received = 0;
         while (!signal.aborted) {
+          processing = false;
           const { value, done } = await reader.read();
           if (signal.aborted) return;
+          processing = true;
           if (done) {
             if (received < length) {
               this._status = LoaderStatus.kError;
@@ -2912,6 +2929,9 @@ function flvLoaderFor(engineSignal) {
         if (signal.aborted) return;
         controller.abort();
         this._status = LoaderStatus.kError;
+        // mpegts 的 onDataArrival / onComplete 会同步解封装和重封装。
+        // 若将处理异常交回 onError，IOController 会再次分发同一份出错的暂存数据。
+        if (processing) return onProcessingError();
         this.onError?.(LoaderErrors.EXCEPTION, { code: -1, msg: error.message });
       } finally {
         reader?.releaseLock();
@@ -2995,7 +3015,12 @@ function attachStream(stream, video, signal) {
     }
   } else if (stream.type === 'flv' && window.mpegts && mpegts.isSupported()) {
     const flv = mpegts.createPlayer({ type: 'flv', isLive: true, url: stream.url }, {
-      customLoader: flvLoaderFor(signal),
+      customLoader: flvLoaderFor(signal, () => {
+        if (signal.aborted || player.userPaused) return;
+        console.warn('[flv] 媒体数据处理失败，尝试自动重连');
+        showPlayerMessage('FLV 数据处理异常，正在自动重连…', 'error');
+        reconnectLiveStream('FLV 数据处理异常，正在自动重连…');
+      }),
       // 注：mpegts 的 worker 在 Electron 渲染进程里同样建不起来（实测开了直接起播失败），
       // demux 只能留在主线程，所以高码率流的性能上限要靠在清晰度上让一步
       //
