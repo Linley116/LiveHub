@@ -52,7 +52,7 @@ test('三个弹幕发送窗口均阻止动态视频播放和重试，复用窗�
     isVisible() { return false; }
     async loadURL() { throw new Error('模拟窗口，无网络'); }
   }
-  const sender = load(desktop + 'sender.cjs', { electron: { BrowserWindow } });
+  const sender = load(desktop + 'sender.cjs', { electron: { BrowserWindow }, setTimeout() {}, clearTimeout() {} });
   for (const platform of ['huya', 'douyu', 'douyin']) {
     await sender.sendDanmaku({ platform, roomId: '1', content: 'test' });
     await sender.sendDanmaku({ platform, roomId: '2', content: 'test' });
@@ -82,4 +82,55 @@ test('读取弹幕的影子窗口立即暂停视频，已暂停的元素无需�
   emit('playing', video);
   assert.equal(video.paused, true);
   assert.equal(video.pauses, 1);
+});
+
+test('发送窗口只在队尾空闲后回收，复用、迟到回调和关窗互不影响', async () => {
+  const timers = new Set(), windows = [], loads = [];
+  class BrowserWindow extends EventEmitter {
+    webContents = { setAudioMuted() {}, isLoading: () => false };
+    constructor() { super(); windows.push(this); }
+    isDestroyed() { return !!this.closed; }
+    isVisible() { return false; }
+    destroy() { this.closed = true; this.emit('closed'); }
+    loadURL() {
+      const gate = Promise.withResolvers();
+      loads.push(gate);
+      return gate.promise;
+    }
+  }
+  const sender = load(desktop + 'sender.cjs', {
+    electron: { BrowserWindow },
+    setTimeout(fn, ms) { assert.equal(ms, 60_000); timers.add(fn); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
+  });
+  const send = roomId => sender.sendDanmaku({ platform: 'huya', roomId, content: 'mock' });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const first = send('1'), next = send('2');
+  await flush();
+  loads[0].reject(Error('模拟失败'));
+  await first;
+  await flush();
+  assert.equal(timers.size, 0);
+  loads[1].reject(Error('模拟失败'));
+  await next;
+  await flush();
+  const [stale] = timers;
+  const last = send('3');
+  assert.equal(timers.size, 0);
+  stale();
+  assert.equal(windows[0].isDestroyed(), false);
+  await flush();
+  loads[2].reject(Error('模拟失败'));
+  await last;
+  await flush();
+  [...timers][0]();
+  assert.equal(windows[0].isDestroyed(), true);
+  const reopened = send('4');
+  await flush();
+  assert.equal(windows.length, 2);
+  sender.closeAllSenders();
+  loads[3].reject(Error('已关窗'));
+  await reopened;
+  await flush();
+  assert.equal(timers.size, 0);
 });

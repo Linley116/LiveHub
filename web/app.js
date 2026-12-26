@@ -116,10 +116,18 @@ async function api(path, options) {
 const REFRESH_INTERVAL_MS = 180_000;
 
 // 只有「会影响卡片显示」的字段变了才重渲染，避免每次轮询都闪一下
-const roomsSignature = (rooms) => JSON.stringify(rooms.map(room => [
-  room.key, room.live, room.online, room.title, room.anchor, room.avatar, room.cover, room.coverAlt, room.area,
+const cardSignature = room => JSON.stringify([
+  room.key, room.live, room.importedName, room.title, room.anchor, room.avatar, room.cover, room.coverAlt, room.area,
   room.customTitle, room.pinned, !!room.lastError, room.pending || room.lastChecked === null,
-]));
+]);
+
+function refreshDueRooms() {
+  if (document.hidden || state.currentRoom) return;
+  const now = Date.now();
+  if (state.rooms.some(room => !room.lastChecked || now - room.lastChecked > 60_000)) {
+    return refreshRooms({ silent: true });
+  }
+}
 
 function relativeTime(timestamp) {
   if (!timestamp) return '尚未检查';
@@ -156,18 +164,18 @@ async function refreshRooms({ force = false, silent = true } = {}) {
   if (state.refreshing || !state.rooms.length) return;
   state.refreshing = true;
   updateRefreshUi();
-  const before = roomsSignature(state.rooms);
   try {
     const result = await api('/api/rooms/refresh', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ force }),
     });
+    const previous = state.rooms;
     state.rooms = result.rooms;
     state.lastRefreshAt = Date.now();
     // 手动刷新也重建加载失败后已被移除的图片，即使房间字段完全没有变化。
-    if (force || roomsSignature(state.rooms) !== before) render();
-    else renderHeaderNote();
+    if (force) render();
+    else updateCatalog(previous);
     if (!silent) {
       toast(
         result.failed
@@ -644,7 +652,11 @@ function coverFailed(img) {
   img.src = backup;
 }
 
-function renderCard(room) {
+function audienceBadge(room) {
+  return room.live && room.online ? `<span class="cover-audience" title="房间人气">${fmtNum(room.online)}<em>人气</em></span>` : '';
+}
+
+function renderCard(room, index = 0) {
   const p = platform(room.platform);
   const creator = creatorName(room);
   // 主播没设标题时，卡片这行改显示分区——上行已经是主播名，再重复一遍没意义
@@ -660,7 +672,7 @@ function renderCard(room) {
   const cover = `<div class="cover-placeholder" style="--platform-color:${p.color}" aria-hidden="true">
       <span>${escapeHTML(creator.slice(0, 1))}</span>${fallback}
     </div>` + (room.cover
-    ? `<img class="room-cover-image" src="${escapeHTML(src)}" data-primary="${escapeHTML(room.coverAlt ? room.cover : '')}" data-backup="${escapeHTML(backup)}" loading="lazy" decoding="async" alt="${escapeHTML(creator)} 的直播封面" onload="coverLoaded(this)" onerror="coverFailed(this)">`
+    ? `<img class="room-cover-image" src="${escapeHTML(src)}" data-primary="${escapeHTML(room.coverAlt ? room.cover : '')}" data-backup="${escapeHTML(backup)}" ${index < 3 && !state.currentRoom ? 'loading="eager" fetchpriority="high"' : 'loading="lazy"'} decoding="async" alt="${escapeHTML(creator)} 的直播封面" onload="coverLoaded(this)" onerror="coverFailed(this)">`
     : '');
   const pending = !room.live && (room.pending || room.lastChecked === null || (missingProfile(room) && room.lastError));
   // 状态只在封面上留一个信号：直播中（红点）/ 待更新（黄点）。
@@ -672,7 +684,7 @@ function renderCard(room) {
       ? '<span class="live-state is-live" title="直播中" aria-label="直播中"><i></i></span>'
       : '';
   // 人气从标题行挪到封面左下角，标题行只留标题
-  const audience = room.live && room.online ? `<span class="cover-audience" title="房间人气">${fmtNum(room.online)}<em>人气</em></span>` : '';
+  const audience = audienceBadge(room);
   const url = `#/room/${encodeURIComponent(room.key)}`;
   const cardState = pending ? ' is-pending' : room.live ? ' is-live' : '';
 
@@ -697,12 +709,60 @@ function renderCard(room) {
   </article>`;
 }
 
-function renderRooms() {
+// 服务端按 lastChecked 跳过新鲜房间。前端按 key 对齐，排序变化时移动原卡片。
+function updateCatalog(previous) {
+  const old = new Map(previous.map(room => [room.key, room]));
+  const changed = new Set();
+  let reordered = previous.length !== state.rooms.length;
+  let audienceChanged = false;
+  state.rooms.forEach((room, i) => {
+    const before = old.get(room.key);
+    if (!before || cardSignature(before) !== cardSignature(room)) changed.add(room.key);
+    if (before?.online !== room.online) audienceChanged = true;
+    if (previous[i]?.key !== room.key || before?.order !== room.order) reordered = true;
+  });
+  if (!changed.size && !reordered && !audienceChanged) return;
+  if (changed.size || reordered) renderSidebar();
+  if (state.currentRoom) return;
+  if (reordered) renderPlatformFilters();
+  renderRooms({ old, changed });
+}
+
+function patchCards(grid, rooms, { old, changed }) {
+  const visible = new Set(rooms.map(room => room.key));
+  const nodes = new Map();
+  for (const card of [...grid.children]) {
+    const key = card.querySelector('[data-room-key]').dataset.roomKey;
+    if (!visible.has(key) || changed.has(key)) card.remove();
+    else nodes.set(key, card);
+  }
+  rooms.forEach((room, index) => {
+    let card = nodes.get(room.key);
+    if (!card) {
+      const template = document.createElement('template');
+      template.innerHTML = renderCard(room, index);
+      card = template.content.firstElementChild;
+    } else {
+      if (room.live && old.get(room.key)?.online !== room.online) {
+        const badge = card.querySelector('.cover-audience');
+        if (!room.online) badge?.remove();
+        else if (badge) badge.firstChild.textContent = fmtNum(room.online);
+        else card.querySelector('.cover-play').insertAdjacentHTML('beforebegin', audienceBadge(room));
+      }
+    }
+    const at = grid.children[index];
+    if (at !== card) grid.insertBefore(card, at || null);
+  });
+}
+
+function renderRooms(delta) {
   const rooms = getVisibleRooms();
   $('#catalogTitle').textContent = '全部主播';
   const liveCount = rooms.filter((room) => room.live).length;
   $('#catalogSubtitle').textContent = `${rooms.length} 个房间 · ${liveCount} 个正在直播`;
-  $('#roomGrid').innerHTML = rooms.map(renderCard).join('');
+  const grid = $('#roomGrid');
+  if (delta) patchCards(grid, rooms, delta);
+  else grid.innerHTML = rooms.map(renderCard).join('');
   $('#catalogEmpty').hidden = rooms.length > 0;
   if (!rooms.length) {
     const libraryEmpty = state.rooms.length === 0;
@@ -1033,7 +1093,10 @@ async function handleRoute() {
   const key = decodeRouteKey(location.hash);
   if (!key) {
     clearPendingRoomSelect();
-    if (state.currentRoom) stopWatchRoom();
+    if (state.currentRoom) {
+      stopWatchRoom();
+      refreshDueRooms();
+    }
     return;
   }
   const startMeta = consumeRoomSelect(key);
@@ -3804,20 +3867,9 @@ async function init() {
   handleRoute();
 
   // 进页面先把过期的开播状态拉一遍；之后每 3 分钟轮询（页面可见且不在观看页时）
-  const needsRefresh = state.rooms.some(
-    (room) => !room.lastChecked || Date.now() - room.lastChecked > 60_000,
-  );
-  if (needsRefresh && !state.currentRoom && !document.hidden) refreshRooms({ silent: true });
-
-  setInterval(() => {
-    if (document.hidden || !$('#watchPage').hidden) return;
-    refreshRooms({ silent: true });
-  }, REFRESH_INTERVAL_MS);
-
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden || state.currentRoom) return;
-    if (Date.now() - state.lastRefreshAt > 60_000) refreshRooms({ silent: true });
-  });
+  refreshDueRooms();
+  setInterval(refreshDueRooms, REFRESH_INTERVAL_MS);
+  document.addEventListener('visibilitychange', refreshDueRooms);
 
   // 关闭 App / 切到后台前，把还没发出去的观看偏好补发掉
   window.addEventListener('pagehide', flushAllRoomPrefs);

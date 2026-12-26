@@ -85,3 +85,67 @@ test('手动刷新修复已移除图片，静默刷新相同数据不重建卡�
   await refreshRooms({ force: true });
   assert.equal(renders, 1);
 });
+
+test('目录只优先加载前三张封面，后续懒加载，观看时不抢占带宽', () => {
+  const { renderCard, state } = runInNewContext(source + '\n({renderCard,state})', {
+    window: { matchMedia: () => ({}) },
+  });
+  const room = { key: 'mock', platform: 'huya', cover: '/cover' };
+  assert.match(renderCard(room, 2), /loading="eager" fetchpriority="high"/);
+  assert.match(renderCard(room, 3), /loading="lazy"/);
+  state.currentRoom = room;
+  assert.doesNotMatch(renderCard(room, 0), /fetchpriority="high"/);
+});
+
+test('增量刷新跳过新鲜、后台和观看中的目录，过期房间触发一次刷新', async () => {
+  const calls = [], document = { hidden: false };
+  const { refreshDueRooms, state } = runInNewContext(source + `
+    refreshRooms = opts => calls.push(opts);
+    ({ refreshDueRooms, state })
+  `, { document, calls, Date: { now: () => 100_000 }, window: { matchMedia: () => ({}) } });
+  state.rooms = [{ lastChecked: 85_000 }];
+  refreshDueRooms();
+  state.rooms.push({ lastChecked: 30_000 });
+  document.hidden = true;
+  refreshDueRooms();
+  document.hidden = false;
+  state.currentRoom = state.rooms[0];
+  refreshDueRooms();
+  assert.equal(calls.length, 0);
+  state.currentRoom = null;
+  refreshDueRooms();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].silent, true);
+});
+
+test('增量刷新复用未变卡片，开播重排、修改人气和移除房间不丢失顺序', () => {
+  const children = [];
+  function node(key) {
+    const badge = { firstChild: { textContent: '1' } };
+    return {
+      key, badge,
+      remove() { if (children.includes(this)) children.splice(children.indexOf(this), 1); },
+      querySelector(sel) { return sel === '.cover-audience' ? badge : { dataset: { roomKey: key } }; },
+    };
+  }
+  const grid = { children, insertBefore(card, at) {
+    card.remove();
+    children.splice(at ? children.indexOf(at) : children.length, 0, card);
+  } };
+  const a = node('a'), b = node('b'), c = node('c');
+  children.push(a, b, c, node('removed'));
+  const document = { createElement: () => ({
+    set innerHTML(html) { this.content = { firstElementChild: node(html.match(/data-room-key="([^"]+)"/)[1]) }; },
+  }) };
+  const { patchCards } = runInNewContext(source + '\n({ patchCards })', {
+    window: { matchMedia: () => ({}) }, document,
+  });
+  const rooms = ['c', 'b', 'a'].map(key => ({ key, platform: 'huya', live: true, online: 20 }));
+  const old = new Map(rooms.map(room => [room.key, { ...room, online: 1 }]));
+  patchCards(grid, rooms, { old, changed: new Set(['b']) });
+  assert.deepEqual(children.map(card => card.key), ['c', 'b', 'a']);
+  assert.equal(children[0], c);
+  assert.notEqual(children[1], b);
+  assert.equal(children[2], a);
+  assert.equal(a.badge.firstChild.textContent, '20');
+});

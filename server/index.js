@@ -54,9 +54,9 @@ function withProxy(data, platform) {
     key: roomKey(platform, data.roomId),
     author: PLATFORMS[platform]?.name || platform,
     // 封面同样走代理：各平台图片 CDN 会校验 Referer，直连在浏览器里多半 403
-    cover: data.cover ? proxyURL(platform, data.cover, { hasBackup: !!data.coverAlt }) : '',
-    coverAlt: data.coverAlt ? proxyURL(platform, data.coverAlt) : '',
-    avatar: data.avatar ? proxyURL(platform, data.avatar) : '',
+    cover: data.cover ? proxyURL(platform, data.cover, { image: true, hasBackup: !!data.coverAlt }) : '',
+    coverAlt: data.coverAlt ? proxyURL(platform, data.coverAlt, { image: true }) : '',
+    avatar: data.avatar ? proxyURL(platform, data.avatar, { image: true }) : '',
     // r/n 让代理在断流时能自己重新解析一条新签名（CDN 的地址是一次性的）
     streams: (data.streams || []).map((s) => ({
       ...s,
@@ -346,9 +346,9 @@ app.post('/api/rooms/refresh', asyncRoute(async (req, res) => {
 function decorateRoom(room) {
   return {
     ...room,
-    cover: room.cover ? proxyURL(room.platform, room.cover, { hasBackup: !!room.coverAlt }) : '',
-    coverAlt: room.coverAlt ? proxyURL(room.platform, room.coverAlt) : '',
-    avatar: room.avatar ? proxyURL(room.platform, room.avatar) : '',
+    cover: room.cover ? proxyURL(room.platform, room.cover, { image: true, hasBackup: !!room.coverAlt }) : '',
+    coverAlt: room.coverAlt ? proxyURL(room.platform, room.coverAlt, { image: true }) : '',
+    avatar: room.avatar ? proxyURL(room.platform, room.avatar, { image: true }) : '',
   };
 }
 
