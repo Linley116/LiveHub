@@ -152,7 +152,7 @@ test('后发的强制解析优先，缓存命中不重写目录，退出后旧�
       started.resolve();
       await reply.promise;
     }
-    return { roomId, live: true, title, streams: [{ url: 'https://example.invalid/mock.flv' }] };
+    return { roomId, live: true, title, streams: [{ type: 'flv', url: 'https://example.invalid/mock.flv' }] };
   });
   const slow = api(route);
   await started.promise;
@@ -179,7 +179,7 @@ test('抖音同页冲突、关闭重开、异房和访问受限都不会复用�
   const { room } = await store.addRoom({ platform: 'douyin', roomId: '42', anchor: '保留资料' });
   const route = '/api/resolve?platform=douyin&room=42';
   const read = async () => (await api(route)).json();
-  let response = { roomId: '42', live: true, streams: [{ url: 'https://example.invalid/mock.flv' }] };
+  let response = { roomId: '42', live: true, streams: [{ type: 'flv', url: 'https://example.invalid/mock.flv' }] };
   const delayed = Promise.withResolvers();
   let calls = 0;
   t.mock.method(PLATFORMS.douyin, 'resolve', async () => {

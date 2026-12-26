@@ -1,5 +1,6 @@
 // 哔哩哔哩直播解析：官方 Web 接口。getInfoByRoom / playurl 有 -352 风控，
 // 需要先用 finger/spi 拿 buvid3 设备指纹，带 cookie 就不需要登录。
+import { records } from './contract.js';
 import { assertRoom } from '../lib/room-identity.js';
 import { CookieJar, getJSON, UAS } from '../lib/http.js';
 import { currentSignal, onSessionChange } from '../lib/session.js';
@@ -53,14 +54,15 @@ export async function resolve(roomId, opts = {}) {
     { jar, headers },
   );
   if (init.code !== 0) throw new Error(`房间不存在：${init.message || init.msg}`);
-  const realId = init.data.room_id;
+  const realId = init.data?.room_id;
+  if (!realId) throw Object.assign(Error('房间信息不完整'), { code: 'UNKNOWN_STATUS', retryable: false });
 
   const info = await getJSON(
     `https://api.live.bilibili.com/room/v1/Room/get_info?room_id=${realId}`,
     { jar, headers },
   );
   if (info.code !== 0) throw new Error(`房间信息获取失败：${info.message || info.code}`);
-  const ri = info.data;
+  const ri = info.data || {};
   assertRoom('bilibili', roomId, realId, ri.short_id);
   if (ri.room_id != null) assertRoom('bilibili', realId, ri.room_id);
   if (![0, 1, 2].includes(ri.live_status)) {
@@ -116,16 +118,19 @@ async function resolveStreams(result, realId, opts, headers) {
   }
 
   const streams = [];
-  for (const st of play?.data?.playurl_info?.playurl?.stream || []) {
+  const playurl = play.data.playurl_info?.playurl;
+  const formats = records(playurl?.stream);
+  for (const st of formats) {
     const isHls = st.protocol_name === 'http_hls';
-    for (const fmt of st.format || []) {
-      for (const codec of fmt.codec || []) {
+    for (const fmt of records(st.format)) {
+      for (const codec of records(fmt.codec)) {
         // B 站每个档位会给多个 CDN 节点（url_info）。以前只用第 0 个，
         // 碰上那个节点不好就无解。这里把前 3 个都下发，作为用户**手动**可选线路
         // （不做自动切换：实测卡顿多是用户侧链路整体降速，换节点救不了）。
-        const nodes = (codec.url_info || []).slice(0, 3);
+        if (typeof codec.base_url !== 'string' || !codec.base_url) continue;
+        const nodes = records(codec.url_info).slice(0, 3);
         nodes.forEach((node, hostIndex) => {
-          if (!node) return;
+          if (typeof node.host !== 'string' || !/^https?:\/\//i.test(node.host)) return;
           const baseName = `${QN_NAME[codec.current_qn] || codec.current_qn + 'P'} · ${isHls ? 'HLS' : 'FLV'}`;
           streams.push({
             name: hostIndex ? `${baseName} · 线路${hostIndex + 1}` : baseName,
@@ -143,14 +148,15 @@ async function resolveStreams(result, realId, opts, headers) {
 
   // 房间支持的清晰度来自 accept_qn，中文名来自 g_qn_desc。
   // 未登录时 B 站会把 current_qn 压到 250，accept_qn 仍然列出原画——正好用来说明「登录后可选」。
-  const playurl = play.data.playurl_info?.playurl;
-  const qnDesc = new Map((playurl?.g_qn_desc || []).map((q) => [Number(q.qn), q.desc]));
+  const qnDesc = new Map(records(playurl?.g_qn_desc).map((q) => [Number(q.qn), q.desc]));
   const accepted = new Set();
   let currentQn = 0;
-  for (const st of playurl?.stream || []) {
-    for (const fmt of st.format || []) {
-      for (const codec of fmt.codec || []) {
-        for (const qn of codec.accept_qn || []) accepted.add(Number(qn));
+  for (const st of formats) {
+    for (const fmt of records(st.format)) {
+      for (const codec of records(fmt.codec)) {
+        if (Array.isArray(codec.accept_qn)) {
+          for (const qn of codec.accept_qn) if (Number.isFinite(qn)) accepted.add(qn);
+        }
         currentQn = Math.max(currentQn, Number(codec.current_qn) || 0);
       }
     }

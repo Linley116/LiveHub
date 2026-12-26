@@ -1,20 +1,6 @@
-// 平台注册表 + 输入识别
-import * as bilibili from './bilibili.js';
-import * as huya from './huya.js';
-import * as douyu from './douyu.js';
-import * as douyin from './douyin.js';
-import { assertRoom } from '../lib/room-identity.js';
-import { inSession } from '../lib/session.js';
+// 保持原有解析、注册表和链接识别入口。
+export { PLATFORMS, PLATFORM_IDS, resolveRoom } from './registry.js';
 import { request } from '../lib/http.js';
-
-export const PLATFORMS = {
-  bilibili: { ...bilibili.meta, resolve: bilibili.resolve },
-  huya: { ...huya.meta, resolve: huya.resolve },
-  douyu: { ...douyu.meta, resolve: douyu.resolve },
-  douyin: { ...douyin.meta, resolve: douyin.resolve },
-};
-
-export const PLATFORM_IDS = Object.keys(PLATFORMS);
 
 const HOST_RULES = [
   { platform: 'bilibili', test: /(^|\.)bilibili\.com$/ },
@@ -102,27 +88,4 @@ async function followShortLink(href) {
   } catch {
     return null;
   }
-}
-
-export async function resolveRoom(platform, roomId, opts = {}) {
-  const p = PLATFORMS[platform];
-  if (!Object.hasOwn(PLATFORMS, platform)) throw new Error(`未知平台：${platform}`);
-  const result = await inSession(platform, () => p.resolve(roomId, opts)).catch(err => {
-    if ([401, 403, 412, 429].includes(err.status)) {
-      throw Object.assign(Error('平台访问受限，请稍后手动重试'), { code: 'ACCESS_DENIED', retryable: false });
-    }
-    throw err;
-  });
-  const alias = platform === 'bilibili' ? result.shortId : result.alias;
-  assertRoom(platform, roomId, result.roomId, alias);
-  if (result.platform && result.platform !== platform) {
-    throw Object.assign(Error('房间平台不匹配'), { code: 'ROOM_MISMATCH', retryable: false });
-  }
-  if (typeof result.live !== 'boolean') {
-    throw Object.assign(Error('开播状态未知'), { code: 'UNKNOWN_STATUS', retryable: false });
-  }
-  if (result.live && !opts.metadataOnly && !result.streams?.some(stream => stream.url)) {
-    throw Object.assign(Error('正在直播，但没有可用线路'), { code: 'NO_STREAM', retryable: false });
-  }
-  return result;
 }

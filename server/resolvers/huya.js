@@ -10,6 +10,7 @@
 //   fmPrefix = base64decode(fm).split('_')[0]
 // 算法与 biliup / yt-dlp 的实现一致，实测可稳定拉流（12 秒 3.4MB 持续推流）。
 import crypto from 'node:crypto';
+import { records } from './contract.js';
 import { assertRoom } from '../lib/room-identity.js';
 import { CookieJar, getJSON, request } from '../lib/http.js';
 import { onSessionChange } from '../lib/session.js';
@@ -122,7 +123,7 @@ function buildAntiCode(streamName, antiCode, presenterUid) {
 
 /** 从 baseSteamInfoList 提取可用的 CDN 线路 */
 function extractCandidates(data) {
-  const list = data.stream?.baseSteamInfoList || [];
+  const list = records(data.stream?.baseSteamInfoList);
   const fallbackUid = Number(list[0]?.lPresenterUid) || Number(list[0]?.lChannelId) || 0;
   const out = [];
   for (const item of list) {
@@ -163,9 +164,9 @@ function extractQualities(data) {
   } catch {
     info = [];
   }
-  for (const item of info) push(String(Number(item.iBitRate) || 0), item.sDisplayName);
+  for (const item of records(info)) push(String(Number(item.iBitRate) || 0), item.sDisplayName);
 
-  for (const item of data.stream?.flv?.rateArray || []) {
+  for (const item of records(data.stream?.flv?.rateArray)) {
     push(String(Number(item.iBitRate) || 0), item.sDisplayName);
   }
 
