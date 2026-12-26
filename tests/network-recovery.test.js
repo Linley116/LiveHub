@@ -338,7 +338,7 @@ test('抖音解析已停止重试时，保留服务端提示，断网恢复不�
   const response = await fetch(`http://127.0.0.1:${port}/api/resolve?platform=douyin&room=42`);
   assert.equal(response.status, 502);
   const failure = await response.json();
-  assert.deepEqual(failure, { error: message, code: 'DOUYIN_EMPTY_RESPONSE', retryable: false });
+  assert.deepEqual(failure, { error: message, code: 'DOUYIN_EMPTY_RESPONSE', retryable: false, roomStatus: 'unknown' });
 
   let attempts = 0;
   const f = createFixture({ onFetch: async url => {

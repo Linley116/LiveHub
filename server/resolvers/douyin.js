@@ -1,4 +1,5 @@
 // 抖音直播解析：web/enter 接口，流地址在 stream_url 里。
+import { assertRoom } from '../lib/room-identity.js';
 import { CookieJar, getText, request } from '../lib/http.js';
 import { onSessionChange } from '../lib/session.js';
 import { applyAccount } from '../accounts.js';
@@ -131,9 +132,11 @@ async function fetchEnter(rid) {
     res.status_msg, res.message, res.msg, res.prompts, res.error,
     data?.message, data?.msg, data?.prompts, data?.status_msg,
   ].filter(value => typeof value === 'string').join(' '));
+  if (Number(res.status_code ?? res.code ?? 0) !== 0) invalidResponse();
   if (data?.data != null && !Array.isArray(data.data)) invalidResponse();
   const room = data?.data?.[0];
-  if (room && !/^\d+$/.test(String(room.status))) invalidResponse();
+  if (room?.web_rid != null) assertRoom('douyin', rid, room.web_rid);
+  if (room && !['2', '4'].includes(String(room.status))) invalidResponse();
   return { room, user: data?.user || {} };
 }
 

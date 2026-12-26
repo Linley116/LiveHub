@@ -67,6 +67,8 @@ async function bootServer() {
   const mod = await import(entry);
   const douyinShadow = {
     getPlayback: shadow.getPlayback,
+    playbackSession: shadow.playbackSession,
+    playbackState: shadow.playbackState,
     isBlocked: shadow.isBlocked,
     fetchPicture: (url, options) => session.defaultSession.fetch(url, { ...options, credentials: 'omit' }),
   };

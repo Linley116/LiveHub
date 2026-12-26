@@ -58,12 +58,12 @@ export function addRoom(room) {
 }
 
 // 只合并补丁，保留网络请求期间发生的置顶、改名和排序，已删除的房间不会复活。
-export function updateRooms(patches, snapshots) {
+export function updateRooms(patches, snapshots, guards) {
   return mutate((rooms) => {
     const updated = new Map();
     const next = rooms.map((room) => {
       const patch = patches.get(room.key);
-      if (!patch) return room;
+      if (!patch || guards?.get(room.key)?.() === false) return room;
       const before = snapshots?.get(room.key);
       if (before && (before.addedAt !== room.addedAt || before.lastChecked !== room.lastChecked)) return room;
       const record = { ...room, ...patch };

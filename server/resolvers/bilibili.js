@@ -1,5 +1,6 @@
 // 哔哩哔哩直播解析：官方 Web 接口。getInfoByRoom / playurl 有 -352 风控，
 // 需要先用 finger/spi 拿 buvid3 设备指纹，带 cookie 就不需要登录。
+import { assertRoom } from '../lib/room-identity.js';
 import { CookieJar, getJSON, UAS } from '../lib/http.js';
 import { currentSignal, onSessionChange } from '../lib/session.js';
 import { applyAccount } from '../accounts.js';
@@ -60,6 +61,12 @@ export async function resolve(roomId, opts = {}) {
   );
   if (info.code !== 0) throw new Error(`房间信息获取失败：${info.message || info.code}`);
   const ri = info.data;
+  assertRoom('bilibili', roomId, realId, ri.short_id);
+  if (ri.room_id != null) assertRoom('bilibili', realId, ri.room_id);
+  if (![0, 1, 2].includes(ri.live_status)) {
+    throw Object.assign(Error('B 站开播状态未知'), { code: 'UNKNOWN_STATUS', retryable: false });
+  }
+
   // 主播资料与取流互不依赖，进房时并行请求。
   const master = ri.uid ? getJSON(
     `https://api.live.bilibili.com/live_user/v1/Master/info?uid=${ri.uid}`,
@@ -99,7 +106,11 @@ async function resolveStreams(result, realId, opts, headers) {
   );
 
   if (play.code !== 0) throw new Error(`取流失败：${play.message || play.code}`);
-  if (!play.data?.live_status) {
+  if (play.data?.room_id != null) assertRoom('bilibili', realId, play.data.room_id);
+  if (![0, 1, 2].includes(play.data?.live_status)) {
+    throw Object.assign(Error('B 站开播状态未知'), { code: 'UNKNOWN_STATUS', retryable: false });
+  }
+  if (play.data.live_status !== 1) {
     result.live = false;
     return result;
   }

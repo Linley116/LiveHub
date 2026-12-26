@@ -25,27 +25,35 @@ app.use(express.json({ limit: '2mb' }));
 // 15 秒内复用解析结果，避免前端重连时把平台接口打爆
 const cache = new Map();
 const accountEdits = new Map();
-onSessionChange(() => cache.clear());
+onSessionChange(platform => {
+  for (const [key, entry] of cache) if (entry.platform === platform) cache.delete(key);
+});
 const CACHE_TTL = 15_000;
 
-// 同一房间同一画质的并发请求只解析一次。登出清缓存后，旧请求不能写回。
-async function resolveCached(platform, roomId, opts = {}, fresh = false) {
-  const key = JSON.stringify([platform, roomId, opts.qn, opts.rate, opts.ratio, opts.quality]);
-  const hit = cache.get(key);
-  if (hit?.pending) return hit.pending;
-  if (!fresh && hit && Date.now() - hit.at < CACHE_TTL) return hit.data;
-
-  const entry = { pending: resolveRoom(platform, roomId, opts) };
-  if (!hit && cache.size >= 128) cache.delete(cache.keys().next().value);
-  cache.set(key, entry);
-  try {
-    const data = await entry.pending;
-    if (cache.get(key) === entry) cache.set(key, { at: Date.now(), data });
-    return data;
-  } catch (err) {
-    if (cache.get(key) === entry) cache.delete(key);
-    throw err;
+// 每次新观察都取代同房间的旧任务。只保留尚未结束的任务，不按完成时间排序。
+const observations = new Map();
+function observe(platform, roomId) {
+  const key = roomKey(platform, roomId);
+  const signal = sessionSignal(platform);
+  const current = () => observations.get(key) === current && !signal.aborted;
+  observations.set(key, current);
+  for (const [id, hit] of cache) {
+    if (hit.room === key) cache.delete(id);
   }
+  return {
+    current,
+    finish() { if (observations.get(key) === current) observations.delete(key); },
+  };
+}
+
+function failurePatch(err) {
+  const status = ['ACCESS_DENIED', 'DOUYIN_ACCESS_DENIED', 'DOUYIN_VERIFICATION', 'DOUYIN_RATE_LIMIT'].includes(err.code)
+    ? 'restricted' : ['NO_STREAM', 'DOUYIN_NO_STREAM'].includes(err.code) ? 'no_stream' : 'unknown';
+  return { status, lastChecked: Date.now(), lastError: '平台资料暂时不可用' };
+}
+
+function expired() {
+  throw Object.assign(Error('房间会话或状态已改变，请重新进入'), { code: 'ROOM_CHANGED', retryable: false });
 }
 
 // Express 4 不会自动把异步路由的 rejected Promise 交给错误中间件。
@@ -296,7 +304,8 @@ function roomPatch(room, data) {
     coverAlt: data.cover ? data.coverAlt : room.coverAlt,
     area: data.area || room.area,
     online: Number(data.online ?? room.online) || 0,
-    live: !!data.live,
+    status: data.live ? 'live' : 'offline',
+    live: data.live,
     lastChecked: Date.now(),
     lastError: missingAnchor ? room.lastError || '主播资料待更新' : '',
   };
@@ -306,21 +315,24 @@ async function refreshCatalog(force) {
   const rooms = await listRooms();
   const now = Date.now();
   const targets = rooms.filter(
-    (room) => force || !room.lastChecked || now - room.lastChecked > REFRESH_MIN_INTERVAL,
+    (room) => !observations.has(room.key) && (force || (room.status !== 'restricted' &&
+      (!room.lastChecked || now - room.lastChecked > REFRESH_MIN_INTERVAL))),
   );
 
   const patches = new Map();
+  const jobs = new Map();
   const snapshots = new Map(targets.map(room => [room.key, room]));
   let cursor = 0;
   const worker = async () => {
     while (cursor < targets.length) {
       const room = targets[cursor++];
+      if (observations.has(room.key)) continue;
+      jobs.set(room.key, observe(room.platform, room.roomId));
       try {
         const data = await resolveRoom(room.platform, room.roomId, { metadataOnly: true });
         patches.set(room.key, roomPatch(room, data));
       } catch (err) {
-        console.error(`[refresh] ${room.key} 刷新失败:`, err.message);
-        patches.set(room.key, { lastChecked: Date.now(), lastError: err.message });
+        if (err.code !== 'ROOM_MISMATCH') patches.set(room.key, failurePatch(err));
       }
     }
   };
@@ -329,11 +341,15 @@ async function refreshCatalog(force) {
     Array.from({ length: Math.min(REFRESH_CONCURRENCY, targets.length) }, () => worker()),
   );
 
-  if (patches.size) await updateRooms(patches, snapshots);
+  try {
+    if (patches.size) await updateRooms(patches, snapshots, new Map([...jobs].map(([k, job]) => [k, job.current])));
+  } finally {
+    for (const job of jobs.values()) job.finish();
+  }
   const updated = await listRooms();
   return {
     rooms: updated.sort((a, b) => (a.order ?? 0) - (b.order ?? 0)).map(decorateRoom),
-    refreshed: targets.length,
+    refreshed: jobs.size,
     failed: [...patches.values()].filter(patch => patch.lastError).length,
   };
 }
@@ -379,14 +395,16 @@ app.post('/api/rooms', async (req, res) => {
       lastChecked: null,
     });
     // 用户主动重复导入也应刷新。用快照防止慢请求覆盖期间取得的新资料。
-    let patch;
+    const job = observe(platform, room.roomId);
+    let changed = new Map();
     try {
-      const data = await resolveRoom(platform, room.roomId, { metadataOnly: true });
-      patch = roomPatch(room, data);
-    } catch {
-      patch = { lastError: '平台资料暂时不可用' };
+      const patch = await resolveRoom(platform, room.roomId, { metadataOnly: true })
+        .then(data => roomPatch(room, data), err => err.code === 'ROOM_MISMATCH' ? null : failurePatch(err));
+      if (patch) changed = await updateRooms(new Map([[room.key, patch]]), new Map([[room.key, room]]),
+        new Map([[room.key, job.current]]));
+    } finally {
+      job.finish();
     }
-    const changed = await updateRooms(new Map([[room.key, patch]]), new Map([[room.key, room]]));
     const result = changed.get(room.key) || await getRoom(room.key);
     if (!result) return res.status(404).json({ error: '房间已移除' });
     const pending = !!result.lastError || !result.lastChecked;
@@ -397,6 +415,8 @@ app.post('/api/rooms', async (req, res) => {
 });
 
 app.delete('/api/rooms/:key', asyncRoute(async (req, res) => {
+  observations.delete(req.params.key);
+  for (const [key, hit] of cache) if (hit.room === req.params.key) cache.delete(key);
   const ok = await removeRoom(req.params.key);
   res.json({ ok });
 }));
@@ -500,47 +520,100 @@ app.post('/api/diagnostics', async (req, res) => {
 // 只在桌面服务上提供，房间目录刷新和代理重签不启动窗口或等待页面。
 const desktopPlayback = new WeakMap();
 
+// 缓存命中只复用结果，不把上次观察重新写成今天的新状态。抖音只共享同页在途请求。
+async function resolveCached(platform, roomId, opts, fresh, shadow, client) {
+  const { qn, rate, ratio, quality } = opts;
+  const key = JSON.stringify([platform, roomId, qn, rate, ratio, quality]);
+  const generation = shadow?.playbackSession?.(roomId);
+  const signal = sessionSignal(platform);
+  const checkAccess = () => {
+    signal.throwIfAborted();
+    checkDesktopAccess(shadow, roomId);
+    if (generation !== shadow?.playbackSession?.(roomId)) expired();
+  };
+  const hit = cache.get(key);
+  if (!fresh && hit && hit.shadow === shadow && hit.generation === generation &&
+      (hit.pending || Date.now() - hit.at < CACHE_TTL)) {
+    checkAccess();
+    if (hit.pending) hit.clients.add(client);
+    return hit.pending || hit.data;
+  }
+
+  const room = roomKey(platform, roomId);
+  const job = observe(platform, roomId);
+  const entry = { platform, generation, room, shadow, clients: new Set([client]) };
+  if (cache.size >= 128) cache.delete(cache.keys().next().value);
+  cache.set(key, entry);
+  entry.pending = (async () => {
+    const before = await getRoom(room).catch(() => null);
+    const current = () => job.current() && generation === shadow?.playbackSession?.(roomId) &&
+      [...entry.clients].some(response => !response.destroyed);
+    const save = async patch => {
+      if (!before || !current()) return;
+      await updateRooms(new Map([[room, patch]]), new Map([[room, before]]), new Map([[room, current]]))
+        .catch(() => console.warn('[store] 直播间资料更新失败'));
+    };
+    try {
+      checkAccess();
+      if (!current()) expired();
+      const data = await resolveRoom(platform, roomId, { ...opts, checkAccess }).catch(async err => {
+        checkAccess();
+        if (!current()) expired();
+        if (!shadow || err.code !== 'DOUYIN_EMPTY_RESPONSE') throw err;
+        const result = await fromDesktopPlayback(shadow, roomId);
+        if (!result) throw err;
+        return result;
+      });
+      checkAccess();
+      if (!current()) expired();
+      const pageLive = shadow?.playbackState?.(roomId);
+      if (pageLive != null && pageLive !== data.live) {
+        throw Object.assign(Error('开播状态不一致，请稍后手动重试'), { code: 'STATUS_CONFLICT', retryable: false });
+      }
+      if (before) await save(roomPatch(before, data));
+      checkAccess();
+      if (!current()) expired();
+      if (platform !== 'douyin' && cache.get(key) === entry) {
+        cache.set(key, { platform, room, data, at: Date.now() });
+      }
+      return data;
+    } catch (err) {
+      if (err.code !== 'ROOM_MISMATCH') await save(failurePatch(err));
+      throw err;
+    }
+  })().finally(() => {
+    job.finish();
+    if (cache.get(key) === entry) cache.delete(key);
+  });
+  return entry.pending;
+}
+
 app.get('/api/resolve', async (req, res) => {
   const platform = String(req.query.platform || '');
   const roomId = String(req.query.room || '');
-  if (!PLATFORMS[platform] || !roomId) return res.status(400).json({ error: '缺少 platform 或 room 参数' });
+  if (!Object.hasOwn(PLATFORMS, platform) || !roomId) return res.status(400).json({ error: '缺少 platform 或 room 参数' });
 
   try {
     const shadow = platform === 'douyin' ? desktopPlayback.get(req.socket.server) : undefined;
-    const checkAccess = shadow && (() => checkDesktopAccess(shadow, roomId));
-    checkAccess?.();
-    const { loadAlternates, ...data } = await resolveCached(platform, roomId, {
-      qn: req.query.qn,
-      rate: req.query.rate,
-      ratio: req.query.ratio,
-      quality: req.query.quality,
-      checkAccess,
-    }, req.query.fresh === '1').catch(async err => {
-      if (!shadow || err.code !== 'DOUYIN_EMPTY_RESPONSE' || res.destroyed) throw err;
-      // 不进入通用解析缓存，切台关窗后旧页面的播放地址不可复用。
-      const room = await fromDesktopPlayback(shadow, roomId);
-      if (!room) throw err;
-      return room;
-    });
-    checkAccess?.();
-    // 备用只补充线路，不能修改共享缓存中的主线路，也不重复更新房间资料。
+    const signal = sessionSignal(platform);
+    const { qn, rate, ratio, quality } = req.query;
+    const { loadAlternates, ...data } = await resolveCached(platform, roomId,
+      { qn, rate, ratio, quality }, req.query.fresh === '1', shadow, res);
+    signal.throwIfAborted();
     if (platform === 'douyu' && req.query.lines === 'extra') {
-      const streams = loadAlternates ? await loadAlternates() : [];
+      const streams = loadAlternates ? await inSession(platform, loadAlternates) : [];
+      signal.throwIfAborted();
       return res.json(withProxy({ roomId: data.roomId, streams }, platform));
     }
     const payload = withProxy(data, platform);
     if (loadAlternates) payload.hasAlternates = true;
-    // 顺手更新本地缓存里的房间标题/在线状态
-    const existing = await getRoom(roomKey(platform, roomId));
-    if (existing && !res.destroyed) {
-      await updateRoom(existing.key, roomPatch(existing, data))
-        .catch(err => console.warn('[store] 直播间资料更新失败:', err.message));
-    }
     res.json(payload);
   } catch (err) {
     // 解析器已完成有限恢复或明确要求停止。只传递可展示的错误，不回传上游正文。
     if (err.retryable === false) {
-      return res.status(502).json({ error: err.message, code: err.code, retryable: false });
+      return res.status(502).json({
+        error: err.message, code: err.code, retryable: false, roomStatus: failurePatch(err).status,
+      });
     }
     res.status(502).json({ error: err.message });
   }

@@ -106,7 +106,7 @@ test('FLV 时钟归零后，后续重连按当前时钟去重并保留带零字�
 });
 
 // 上游按脚本依次返回指定寿命的流，脚本用完后所有建连均失败。
-async function reconnect(t, lifetimes, leave = false) {
+async function reconnect(t, lifetimes, leave = false, resolveFresh) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 100000 });
   let attempts = 0, ended = 0, finished = false;
   const res = Object.assign(new EventEmitter(), {
@@ -127,7 +127,7 @@ async function reconnect(t, lifetimes, leave = false) {
   });
   const room = t.name;
   const req = { headers: {}, query: { p: 'huya', r: room, u: 'https://test.huya.com/live.flv' } };
-  const task = proxyHandler(req, res).finally(() => { finished = true; });
+  const task = proxyHandler(req, res, { resolveFresh }).finally(() => { finished = true; });
   // 按步推进，给每次计时器触发后的流读取和 Promise 留出执行机会。
   for (let i = 0; !finished && i < 200; i++) {
     await new Promise(resolve => setImmediate(resolve));
@@ -268,4 +268,9 @@ test('目录图片只短暂私有缓存，遵守上游期限，查询签名、�
   assert.equal(await cache({ r: 'mock' }), 'no-store');
   assert.equal(await cache({}, {}, { range: 'bytes=0-50' }), 'no-store');
   assert.equal(await cache({}, { 'content-type': 'video/mp4' }), 'no-store');
+});
+
+test('FLV 重新解析明确受限后停止，不再尝试旧地址', async t => {
+  const restricted = async () => { throw Object.assign(Error('访问受限'), { retryable: false }); };
+  assert.deepEqual(await reconnect(t, [3050], false, restricted), { attempts: 1, failures: [] });
 });

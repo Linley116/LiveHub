@@ -1,5 +1,6 @@
 // 斗鱼直播解析：破解其 web-encrypt 签名（getEncryption + MD5 链）后调用 getH5PlayV1。
 import crypto from 'node:crypto';
+import { assertRoom } from '../lib/room-identity.js';
 import { CookieJar, getJSON, request } from '../lib/http.js';
 import { onSessionChange } from '../lib/session.js';
 import { applyAccount } from '../accounts.js';
@@ -105,6 +106,7 @@ export async function resolve(roomId, opts = {}) {
   const result = {
     platform: 'douyu',
     roomId: String(room.room_id || rid),
+    alias: room.show_id || undefined,
     title: room.room_name || '',
     anchor: room.nickname || '',
     avatar: room.owner_avatar || '',
@@ -115,6 +117,10 @@ export async function resolve(roomId, opts = {}) {
     streams: [],
   };
   if (!room.room_id) throw new Error('房间不存在');
+  assertRoom('douyu', roomId, result.roomId, result.alias);
+  if (!['1', '2', '0'].includes(String(room.show_status))) {
+    throw Object.assign(Error('斗鱼开播状态未知'), { code: 'UNKNOWN_STATUS', retryable: false });
+  }
   if (opts.metadataOnly || !result.live) return result;
 
   let data;
@@ -122,6 +128,7 @@ export async function resolve(roomId, opts = {}) {
     data = await getStream(result.roomId, opts);
   } catch (err) {
     // 指定档位拿不到（多半是原画要登录，或该档位已下线）时回退到自动，保证有画面
+    if ([401, 403, 412, 429].includes(err.status)) throw err;
     if (opts.rate !== undefined && Number(opts.rate) >= 0) {
       data = await getStream(result.roomId, { ...opts, rate: -1 });
       result.qualityFallback = err.message;

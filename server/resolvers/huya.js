@@ -10,6 +10,7 @@
 //   fmPrefix = base64decode(fm).split('_')[0]
 // 算法与 biliup / yt-dlp 的实现一致，实测可稳定拉流（12 秒 3.4MB 持续推流）。
 import crypto from 'node:crypto';
+import { assertRoom } from '../lib/room-identity.js';
 import { CookieJar, getJSON, request } from '../lib/http.js';
 import { onSessionChange } from '../lib/session.js';
 import { applyAccount } from '../accounts.js';
@@ -198,10 +199,14 @@ export async function resolve(roomId, opts = {}) {
   const ld = data.liveData || {};
   const pi = data.profileInfo || {};
   const live = data.liveStatus === 'ON' || data.realLiveStatus === 'ON';
+  if (!live && data.liveStatus !== 'OFF' && data.realLiveStatus !== 'OFF') {
+    throw Object.assign(Error('虎牙开播状态未知'), { code: 'UNKNOWN_STATUS', retryable: false });
+  }
 
   const result = {
     platform: 'huya',
     roomId: String(ld.profileRoom || roomId),
+    alias: ld.privateHost || pi.sPrivateHost || undefined,
     // 虎牙页面上的「直播间标题」位是 roomName，主播没设标题时它会是空串，
     // 此时页面改显示 introduction（主播公告，如「感谢 xx 的至尊守护」）。照这个顺序补，别退回占位符。
     title: ld.roomName || ld.introduction || pi.sRoomName || '',
@@ -217,6 +222,7 @@ export async function resolve(roomId, opts = {}) {
     qualityMode: 'remote',
     streams: [],
   };
+  assertRoom('huya', roomId, result.roomId, result.alias);
   if (opts.metadataOnly || !live || !data.stream) return result;
 
   result.qualities = extractQualities(data);
@@ -224,7 +230,7 @@ export async function resolve(roomId, opts = {}) {
   const ratio = Number.isFinite(requested) && requested > 0 ? requested : 0;
 
   const candidates = extractCandidates(data);
-  if (!candidates.length) throw new Error('虎牙未下发可用的 CDN 线路');
+  if (!candidates.length) throw Object.assign(Error('虎牙未下发可用的 CDN 线路'), { code: 'NO_STREAM', retryable: false });
 
   // 同房间所有 CDN 的 streamName 相同，签名只算一次
   const antiCode = buildAntiCode(candidates[0].streamName, candidates[0].antiCode, candidates[0].presenterUid);
