@@ -56,10 +56,10 @@ function page() {
   };
 }
 
-test('抖音窗口只提取官方同房间的播放档位，不携带房间资料，兼容 XHR 和 fetch', async () => {
+test('抖音窗口只提取官方同房间的播放档位与公开资料，兼容 XHR 和 fetch', async () => {
   const f = page();
-  const live = { status: 2, title: 'private-marker', stream_url: stream };
-  const reply = room => ({ data: { data: [room], user: { nickname: 'private-marker' } } });
+  const live = { status: 2, title: '模拟标题', stream_url: stream, cover: { url_list: ['https://img.douyinpic.com/c'] } };
+  const reply = room => ({ data: { data: [room], user: { nickname: '模拟主播', uid: 'private-marker', avatar_thumb: { url_list: ['https://img.byteimg.com/a'] } } } });
   f.xhr(endpoint.replace('42', '43'), reply(live));
   f.xhr(endpoint.replace(origin, 'https://example.invalid'), reply(live));
   f.xhr(endpoint, reply({ ...live, web_rid: '43' }));
@@ -70,7 +70,10 @@ test('抖音窗口只提取官方同房间的播放档位，不携带房间资�
   assert.equal(f.sent.length, 2);
   for (const { channel, payload } of f.sent) {
     assert.equal(channel, 'livehub:shadow-playback');
-    assert.deepEqual(JSON.parse(JSON.stringify(payload)), { roomId: '42', ...stream });
+    assert.deepEqual(JSON.parse(JSON.stringify(payload)), {
+      roomId: '42', ...stream, title: '模拟标题', anchor: '模拟主播',
+      cover: 'https://img.douyinpic.com/c', avatar: 'https://img.byteimg.com/a',
+    });
   }
   f.xhr(endpoint, {}, 429);
   await f.fetch({ status_msg: '安全验证' });
@@ -172,4 +175,64 @@ test('仅桌面端持续空响应可使用当前窗口，关闭后不命中旧�
   assert.equal((await open()).code, 'DOUYIN_ACCESS_DENIED');
   shadow.closeShadow('42');
   assert.equal((await open()).code, code);
+});
+
+test('桌面补全只接收同房间公开资料，拒绝异常文本、非 CDN 图片和额外字段', async () => {
+  const { shadow, emit } = desktop();
+  emit({ ...stream, anchor: 'x'.repeat(257), title: 'a\nb', avatar: 'https://127.0.0.1/a',
+    cover: 'https://douyinpic.com.invalid/c', token: 'private-marker' });
+  assert.deepEqual(JSON.parse(JSON.stringify(await shadow.getPlayback('42'))), stream);
+  shadow.closeAllShadows();
+});
+
+test('重复导入会重查，空响应取流与资料分别记状态，补全后保留旧图和用户设置', async t => {
+  const { startServer } = await import('../server/index.js');
+  const { PLATFORMS } = await import('../server/resolvers/index.js');
+  const store = await import('../server/store.js');
+  const { shadow, emit } = desktop();
+  const { server, port } = await startServer({ port: 0, douyinShadow: shadow });
+  t.after(() => { shadow.closeAllShadows(); server.close(); });
+  let count = 0;
+  let profile;
+  t.mock.method(PLATFORMS.douyin, 'resolve', async (_, opts) => {
+    if (opts.metadataOnly) count++;
+    if (profile) return profile;
+    throw Object.assign(new Error('模拟空正文'), { code: 'DOUYIN_EMPTY_RESPONSE' });
+  });
+  const api = async (path, options) => {
+    const res = await fetch('http://127.0.0.1:' + port + '/api/' + path, options);
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+  const add = () => api('rooms', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ input: 'douyin 42' }) });
+  const resolve = () => api('resolve?platform=douyin&room=42');
+  const first = await add();
+  assert.equal(first.pending, true);
+  await store.updateRoom(first.key, { pinned: true, customTitle: '本地备注' });
+  emit(stream);
+  assert.equal((await resolve()).live, true);
+  assert.ok((await store.getRoom(first.key)).lastError);
+  const again = await add();
+  assert.equal(again.added, false);
+  assert.equal(again.pending, true);
+  assert.equal(count, 2);
+  const info = { anchor: '模拟主播', title: '模拟直播', avatar: 'https://img.byteimg.com/a', cover: 'https://img.douyinpic.com/c' };
+  emit({ ...stream, ...info, account: 'private-marker' });
+  const result = await resolve();
+  assert.match(result.avatar, /^\/api\/proxy\?/);
+  assert.match(result.cover, /^\/api\/proxy\?/);
+  const saved = await store.getRoom(first.key);
+  for (const [key, value] of Object.entries(info)) assert.equal(saved[key], value);
+  assert.equal(saved.lastError, '');
+  assert.ok(!JSON.stringify(saved).includes('private-marker'));
+  assert.ok(!JSON.stringify(saved).includes(flv));
+  profile = { anchor: '新昵称', live: true };
+  const updated = await add();
+  assert.equal(updated.pending, false);
+  assert.equal(updated.anchor, '新昵称');
+  assert.equal(updated.avatar, result.avatar);
+  assert.equal(updated.pinned, true);
+  assert.equal(updated.customTitle, '本地备注');
+  assert.equal((await api('rooms')).length, 1);
 });

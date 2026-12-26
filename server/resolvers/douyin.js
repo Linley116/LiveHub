@@ -158,8 +158,8 @@ export async function resolve(roomId, opts = {}) {
     platform: 'douyin',
     roomId: String(room.web_rid || rid),
     title: room.title || '',
-    anchor: user.nickname || '',
-    avatar: pickURL(user.avatar_thumb) || '',
+    anchor: room.owner?.nickname || user.nickname || '',
+    avatar: pickURL(room.owner?.avatar_thumb) || pickURL(user.avatar_thumb) || '',
     cover: pickURL(room.cover) || '',
     online: Number(room.stats?.total_user || room.user_count_str || 0),
     live,
@@ -187,7 +187,9 @@ export async function fromDesktopPlayback(shadow, roomId) {
   checkDesktopAccess(shadow, roomId);
   if (!playback || playback.blocked) return null;
   const streams = extractStreams(playback);
-  return streams.length ? withQualities({ platform: 'douyin', roomId, live: true, streams }) : null;
+  if (!streams.length) return null;
+  const { anchor, avatar, cover, title } = playback;
+  return withQualities({ platform: 'douyin', roomId, live: true, streams, anchor, avatar, cover, title });
 }
 
 function withQualities(result) {

@@ -56,7 +56,17 @@ function install() {
     if (Number(room?.status) !== 2 || !room.stream_url) return;
     if (room.web_rid && String(room.web_rid) !== location.pathname.slice(1)) return;
     const { flv_pull_url, hls_pull_url_map } = room.stream_url;
-    send({ flv_pull_url, hls_pull_url_map });
+    // 只传公开展示字段，禁止透传用户对象、响应正文和请求信息。
+    const owner = room.owner || {};
+    const user = data.user || {};
+    const image = value => typeof value === 'string' ? value : value?.url_list?.[0] || value?.url;
+    send({
+      flv_pull_url, hls_pull_url_map,
+      anchor: owner.nickname || user.nickname,
+      title: room.title,
+      avatar: image(owner.avatar_thumb) || image(user.avatar_thumb),
+      cover: image(room.cover),
+    });
   };
 
   const emit = (bytes) => {
@@ -157,7 +167,11 @@ window.addEventListener('message', (event) => {
     if (blocked || pageBlocked()) {
       ipcRenderer.send('livehub:shadow-playback', { roomId, blocked: true });
     } else {
-      ipcRenderer.send('livehub:shadow-playback', { roomId, flv_pull_url, hls_pull_url_map });
+      const payload = { roomId, flv_pull_url, hls_pull_url_map };
+      for (const key of ['anchor', 'title', 'avatar', 'cover']) {
+        if (typeof data[key] === 'string' && data[key].length <= 8192) payload[key] = data[key];
+      }
+      ipcRenderer.send('livehub:shadow-playback', payload);
     }
     return;
   }

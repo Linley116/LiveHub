@@ -12,7 +12,6 @@ const IS_DESKTOP = !!window.livehub?.isDesktop;
 
 const state = {
   rooms: [],
-  selectedCreator: 'all',
   platform: 'all',
   query: '',
   sort: 'live',
@@ -91,6 +90,7 @@ const fmtNum = (value) => {
 const roomName = (room) =>
   room.customTitle || room.title || room.anchor || `${platform(room.platform).short} 房间 ${room.roomId}`;
 const creatorName = (room) => room.anchor || room.importedName || room.customTitle || `${platform(room.platform).short} ${room.roomId}`;
+const missingProfile = (room) => room.platform === 'douyin' && !room.anchor;
 const creatorKey = (room) => room.anchor
   ? `name:${room.anchor.trim().toLocaleLowerCase()}`
   : `room:${room.platform}:${room.roomId}`;
@@ -116,7 +116,7 @@ const REFRESH_INTERVAL_MS = 180_000;
 // 只有「会影响卡片显示」的字段变了才重渲染，避免每次轮询都闪一下
 const roomsSignature = (rooms) => JSON.stringify(rooms.map(room => [
   room.key, room.live, room.online, room.title, room.anchor, room.avatar, room.cover, room.area,
-  room.customTitle, room.pinned, room.pending || room.lastChecked === null,
+  room.customTitle, room.pinned, !!room.lastError, room.pending || room.lastChecked === null,
 ]));
 
 function relativeTime(timestamp) {
@@ -223,7 +223,7 @@ function renderSidebar() {
       ? `<img class="creator-avatar-img" src="${escapeHTML(creator.avatar)}" alt="" loading="lazy" decoding="async" onerror="this.classList.add('is-broken')">`
       : '';
     const primaryRoom = creator.live ? (creator.rooms.find((room) => room.live) || creator.rooms[0]) : creator.rooms[0];
-    const title = roomName(primaryRoom) || (creator.live ? '直播中' : '未开播');
+    const title = missingProfile(primaryRoom) ? '资料待更新' : roomName(primaryRoom) || (creator.live ? '直播中' : '未开播');
     const dot = `<span class="nav-dot ${creator.live ? 'is-on' : 'is-off'}" title="${creator.live ? '直播中' : '未开播'}" aria-label="${creator.live ? '直播中' : '未开播'}"></span>`;
     const watchingThis = state.currentRoom && creatorKey(state.currentRoom) === creator.key;
     return `<button class="creator-nav ${compact ? 'is-pinned' : ''} ${watchingThis ? 'is-selected' : ''} ${creator.live ? 'is-live' : ''}" data-creator="${escapeHTML(creator.key)}" draggable="true">
@@ -601,9 +601,8 @@ function renderPlatformFilters() {
 function getVisibleRooms() {
   const query = state.query.trim().toLocaleLowerCase();
   const rooms = state.rooms.filter((room) => {
-    const matchesCreator = state.selectedCreator === 'all' || creatorKey(room) === state.selectedCreator;
     const matchesPlatform = state.platform === 'all' || room.platform === state.platform;
-    if (!matchesCreator || !matchesPlatform) return false;
+    if (!matchesPlatform) return false;
     if (!query) return true;
     const text = [creatorName(room), roomName(room), room.area, room.roomId, platform(room.platform).name]
       .join(' ').toLocaleLowerCase();
@@ -622,11 +621,11 @@ function renderCard(room) {
   const p = platform(room.platform);
   const creator = creatorName(room);
   // 主播没设标题时，卡片这行改显示分区——上行已经是主播名，再重复一遍没意义
-  const title = room.customTitle || room.title || room.area || roomName(room);
+  const title = room.customTitle || (missingProfile(room) ? '资料待更新' : room.title || room.area || roomName(room));
   const cover = room.cover
     ? `<img class="room-cover-image" src="${escapeHTML(room.cover)}" loading="lazy" decoding="async" alt="${escapeHTML(creator)} 的直播封面" onerror="this.remove()">`
     : `<div class="cover-placeholder" style="--platform-color:${p.color}"><span>${escapeHTML(creator.slice(0, 1))}</span></div>`;
-  const pending = room.pending || room.lastChecked === null;
+  const pending = !room.live && (room.pending || room.lastChecked === null || (missingProfile(room) && room.lastError));
   // 状态只在封面上留一个信号：直播中（红点）/ 待更新（黄点）。
   // 未开播不再放胶囊，封面压灰 + 居中「未开播」，整页少一排灰胶囊，干净很多。
   // 状态只用一个小圆点表达，不再每条都挂「直播中」胶囊——四张卡片重复同一个标签很吵
@@ -663,9 +662,7 @@ function renderCard(room) {
 
 function renderRooms() {
   const rooms = getVisibleRooms();
-  const creator = state.selectedCreator === 'all' ? null
-    : state.rooms.find(room => creatorKey(room) === state.selectedCreator);
-  $('#catalogTitle').textContent = creator ? creatorName(creator) : (state.selectedCreator === 'all' ? '全部主播' : '主播房间');
+  $('#catalogTitle').textContent = '全部主播';
   const liveCount = rooms.filter((room) => room.live).length;
   $('#catalogSubtitle').textContent = `${rooms.length} 个房间 · ${liveCount} 个正在直播`;
   $('#roomGrid').innerHTML = rooms.map(renderCard).join('');
@@ -923,8 +920,7 @@ async function enterWatchRoom(room, routeMeta = null) {
   clearPlayerEngine();
   player.firstFrameSession = createFirstFrameSession(room, startMeta);
   state.currentRoom = room;
-  // 侧栏高亮跟着当前房间走。不动 state.selectedCreator——那是目录的筛选条件，
-  // 改了会让「返回目录」落在一个只剩该主播的列表里。
+  // 侧栏高亮只跟随当前播放的房间。
   renderSidebar();
   $('#catalog').hidden = true;
   $('#watchPage').hidden = false;
@@ -1715,6 +1711,9 @@ async function loadWatchRoom(room, options = {}) {
     Object.assign(room, {
       title: data.title || room.title,
       anchor: data.anchor || room.anchor,
+      avatar: data.avatar || room.avatar,
+      pending: false,
+      lastError: data.anchor ? '' : room.lastError,
       cover: data.cover || room.cover,
       area: data.area || room.area,
       live: !!data.live,
@@ -1728,6 +1727,7 @@ async function loadWatchRoom(room, options = {}) {
     const cachedRoom = state.rooms.find((item) => item.key === room.key);
     if (cachedRoom) Object.assign(cachedRoom, {
       title: room.title, anchor: room.anchor, cover: room.cover, area: room.area,
+      avatar: room.avatar, pending: false, lastError: room.lastError,
       live: room.live, online: room.online, lastChecked: room.lastChecked,
     });
     if (!data.live) {
@@ -3460,11 +3460,17 @@ async function addRoom(input) {
     const index = state.rooms.findIndex((item) => item.key === room.key);
     if (index === -1) state.rooms.push(room);
     else state.rooms[index] = room;
-    state.selectedCreator = creatorKey(room);
+    // 导入后返回完整目录，避免先前的查询条件隐藏新房间。
+    state.query = '';
+    $('#searchInput').value = '';
     state.platform = 'all';
     $('#addInput').value = '';
     render();
-    toast(room.pending ? '房间已保存，平台信息暂时不可用' : '已导入主播，房间卡片已更新');
+    if (room.pending || missingProfile(room)) {
+      toast(room.added ? '房间已保存，资料待更新' : '房间已存在，资料暂未更新');
+    } else {
+      toast(room.added ? '已导入主播' : '房间已存在，已刷新资料');
+    }
   } catch (error) {
     $('#addError').textContent = error.message;
   } finally {
@@ -3685,7 +3691,6 @@ async function init() {
     try {
       await Promise.all(state.rooms.map((room) => api(`/api/rooms/${encodeURIComponent(room.key)}`, { method: 'DELETE' })));
       state.rooms = [];
-      state.selectedCreator = 'all';
       state.platform = 'all';
       render();
       toast('已清空房间库');

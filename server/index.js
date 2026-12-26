@@ -55,6 +55,7 @@ function withProxy(data, platform) {
     author: PLATFORMS[platform]?.name || platform,
     // 封面同样走代理：各平台图片 CDN 会校验 Referer，直连在浏览器里多半 403
     cover: data.cover ? proxyURL(platform, data.cover) : '',
+    avatar: data.avatar ? proxyURL(platform, data.avatar) : '',
     // r/n 让代理在断流时能自己重新解析一条新签名（CDN 的地址是一次性的）
     streams: (data.streams || []).map((s) => ({
       ...s,
@@ -271,6 +272,22 @@ app.put('/api/prefs', asyncRoute(async (req, res) => {
 const REFRESH_CONCURRENCY = 3;
 const REFRESH_MIN_INTERVAL = 45_000;
 
+// 导入、刷新和播放共用同一套合并规则。取流成功不代表已拿到主播资料。
+function roomPatch(room, data) {
+  const missingAnchor = room.platform === 'douyin' && !data.anchor;
+  return {
+    title: data.title || room.title,
+    anchor: data.anchor || room.anchor,
+    avatar: data.avatar || room.avatar,
+    cover: data.cover || room.cover,
+    area: data.area || room.area,
+    online: Number(data.online ?? room.online) || 0,
+    live: !!data.live,
+    lastChecked: Date.now(),
+    lastError: missingAnchor ? room.lastError || '主播资料待更新' : '',
+  };
+}
+
 async function refreshCatalog(force) {
   const rooms = await listRooms();
   const now = Date.now();
@@ -286,17 +303,7 @@ async function refreshCatalog(force) {
       const room = targets[cursor++];
       try {
         const data = await resolveRoom(room.platform, room.roomId, { metadataOnly: true });
-        patches.set(room.key, {
-          title: data.title || room.title,
-          anchor: data.anchor || room.anchor,
-          avatar: data.avatar || room.avatar,
-          cover: data.cover || room.cover,
-          area: data.area || room.area,
-          online: Number(data.online) || 0,
-          live: !!data.live,
-          lastChecked: Date.now(),
-          lastError: '',
-        });
+        patches.set(room.key, roomPatch(room, data));
       } catch (err) {
         console.error(`[refresh] ${room.key} 刷新失败:`, err.message);
         patches.set(room.key, { lastChecked: Date.now(), lastError: err.message });
@@ -356,27 +363,18 @@ app.post('/api/rooms', async (req, res) => {
       live: false,
       lastChecked: null,
     });
-    let result = room;
-    let pending = room.lastChecked === null;
-    if (pending) {
-      try {
-        const data = await resolveRoom(platform, room.roomId, { metadataOnly: true });
-        result = await updateRoom(room.key, {
-          title: data.title || room.title,
-          anchor: data.anchor || '',
-          avatar: data.avatar || '',
-          area: data.area || '',
-          cover: data.cover || '',
-          online: Number(data.online) || 0,
-          live: !!data.live,
-          lastChecked: Date.now(),
-        });
-        if (!result) return res.status(404).json({ error: '房间已移除' });
-        pending = false;
-      } catch {
-        // 保留基础房间记录，之后仍可从 LiveHub 内的观看页重新解析。
-      }
+    // 用户主动重复导入也应刷新。用快照防止慢请求覆盖期间取得的新资料。
+    let patch;
+    try {
+      const data = await resolveRoom(platform, room.roomId, { metadataOnly: true });
+      patch = roomPatch(room, data);
+    } catch {
+      patch = { lastError: '平台资料暂时不可用' };
     }
+    const changed = await updateRooms(new Map([[room.key, patch]]), new Map([[room.key, room]]));
+    const result = changed.get(room.key) || await getRoom(room.key);
+    if (!result) return res.status(404).json({ error: '房间已移除' });
+    const pending = !!result.lastError || !result.lastChecked;
     res.json({ ...decorateRoom(result), added, pending });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -520,15 +518,8 @@ app.get('/api/resolve', async (req, res) => {
     // 顺手更新本地缓存里的房间标题/在线状态
     const existing = await getRoom(roomKey(platform, roomId));
     if (existing && !res.destroyed) {
-      await updateRoom(existing.key, {
-        lastError: '',
-        title: data.title || existing.title,
-        anchor: data.anchor || existing.anchor,
-        cover: data.cover || existing.cover,
-        live: data.live,
-        online: Number(data.online) || 0,
-        lastChecked: Date.now(),
-      }).catch(err => console.warn('[store] 直播间资料更新失败:', err.message));
+      await updateRoom(existing.key, roomPatch(existing, data))
+        .catch(err => console.warn('[store] 直播间资料更新失败:', err.message));
     }
     res.json(payload);
   } catch (err) {
