@@ -53,6 +53,7 @@ export async function resolve(roomId, opts = {}) {
     `https://api.live.bilibili.com/room/v1/Room/room_init?id=${encodeURIComponent(roomId)}`,
     { jar, headers },
   );
+  if (!init) throw new Error('B 站接口响应为空');
   if (init.code !== 0) throw new Error(`房间不存在：${init.message || init.msg}`);
   const realId = init.data?.room_id;
   if (!realId) throw Object.assign(Error('房间信息不完整'), { code: 'UNKNOWN_STATUS', retryable: false });
@@ -61,6 +62,7 @@ export async function resolve(roomId, opts = {}) {
     `https://api.live.bilibili.com/room/v1/Room/get_info?room_id=${realId}`,
     { jar, headers },
   );
+  if (!info) throw new Error('B 站接口响应为空');
   if (info.code !== 0) throw new Error(`房间信息获取失败：${info.message || info.code}`);
   const ri = info.data || {};
   assertRoom('bilibili', roomId, realId, ri.short_id);
@@ -107,6 +109,7 @@ async function resolveStreams(result, realId, opts, headers) {
     { jar, headers },
   );
 
+  if (!play) throw new Error('B 站接口响应为空');
   if (play.code !== 0) throw new Error(`取流失败：${play.message || play.code}`);
   if (play.data?.room_id != null) assertRoom('bilibili', realId, play.data.room_id);
   if (![0, 1, 2].includes(play.data?.live_status)) {

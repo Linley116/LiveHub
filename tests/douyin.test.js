@@ -66,6 +66,8 @@ for (const [name, enter, code, expected] of [
   ['空白后要求验证', n => n === 1 ? new Response('') : Response.json({ message: '请完成验证' }), 'DOUYIN_VERIFICATION', retried],
   ['HTML', () => new Response('<html>private-marker</html>'), 'DOUYIN_INVALID_RESPONSE', single],
   ['截断 JSON', () => new Response('{"private-marker":'), 'DOUYIN_INVALID_RESPONSE', single],
+  ['数组伪装下播', () => reply({ status: [4] }), 'DOUYIN_INVALID_RESPONSE', single],
+  ['布尔值伪装成功', () => Response.json({ status_code: false, data: { data: [{ status: 4 }] } }), 'DOUYIN_INVALID_RESPONSE', single],
   ['缺少开播状态', () => reply({}), 'DOUYIN_INVALID_RESPONSE', single],
   ['HTML 验证提示', () => new Response('<title>安全验证</title>private-marker'), 'DOUYIN_VERIFICATION', single],
   ['JSON 验证提示', () => Response.json({ data: { prompts: '请验证 private-marker' } }), 'DOUYIN_VERIFICATION', single],

@@ -192,8 +192,8 @@ export async function resolve(roomId, opts = {}) {
     `https://mp.huya.com/cache.php?m=Live&do=profileRoom&roomid=${encodeURIComponent(roomId)}&showSecret=1`,
     { jar, headers: HEADERS },
   );
-  if (raw.status !== 200 || !raw.data) {
-    throw new Error(`房间不存在或接口异常（${raw.message || raw.status}）`);
+  if (raw?.status !== 200 || !raw.data) {
+    throw new Error(`房间不存在或接口异常（${raw?.message || raw?.status || '响应为空'}）`);
   }
 
   const data = raw.data;

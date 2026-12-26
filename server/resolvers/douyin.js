@@ -118,15 +118,16 @@ async function fetchEnter(rid) {
   if (!res || typeof res !== 'object' || Array.isArray(res)) invalidResponse();
   // 只看错误字段，直播标题、主播昵称等正常内容也可能含有“验证”等词。
   const data = res.data;
-  checkAccess(Number(res.status_code ?? res.code), [
+  const status = res.status_code ?? res.code ?? 0;
+  checkAccess(typeof status === 'string' || typeof status === 'number' ? Number(status) : NaN, [
     res.status_msg, res.message, res.msg, res.prompts, res.error,
     data?.message, data?.msg, data?.prompts, data?.status_msg,
   ].filter(value => typeof value === 'string').join(' '));
-  if (Number(res.status_code ?? res.code ?? 0) !== 0) invalidResponse();
+  if (status !== 0 && status !== '0') invalidResponse();
   if (data?.data != null && !Array.isArray(data.data)) invalidResponse();
   const room = data?.data?.[0];
   if (room?.web_rid != null) assertRoom('douyin', rid, room.web_rid);
-  if (room && !['2', '4'].includes(String(room.status))) invalidResponse();
+  if (room && ![2, 4, '2', '4'].includes(room.status)) invalidResponse();
   return { room, user: data?.user || {} };
 }
 

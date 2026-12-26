@@ -113,13 +113,13 @@ export async function resolve(roomId, opts = {}) {
     avatar: room.owner_avatar || '',
     cover: room.room_pic || '',
     online: Number(room.online || 0),
-    live: Number(room.show_status) === 1,
+    live: room.show_status === 1 || room.show_status === '1',
     area: room.cate_name || '',
     streams: [],
   };
   if (!room.room_id) throw new Error('房间不存在');
   assertRoom('douyu', roomId, result.roomId, result.alias);
-  if (!['1', '2', '0'].includes(String(room.show_status))) {
+  if (![0, 1, 2, '0', '1', '2'].includes(room.show_status)) {
     throw Object.assign(Error('斗鱼开播状态未知'), { code: 'UNKNOWN_STATUS', retryable: false });
   }
   if (opts.metadataOnly || !result.live) return result;
