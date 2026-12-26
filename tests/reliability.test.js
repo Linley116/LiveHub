@@ -11,6 +11,49 @@ const accounts = await import('../server/accounts.js');
 const { resolveRoom, PLATFORMS } = await import('../server/resolvers/index.js');
 const platforms = accounts.ACCOUNT_PLATFORMS;
 
+for (const platform of platforms) {
+  test(platform + ' 换号、登出和迟到响应均不得带回上一会话字段', async t => {
+    const seen = [];
+    const started = Promise.withResolvers(), delayed = Promise.withResolvers();
+    let hold = false, signedIn = true;
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      const { pathname } = new URL(url);
+      if (pathname === '/' || pathname === '/42' || pathname.endsWith('/spi')) return Response.json({});
+      seen.push(opts.headers.Cookie || '');
+      if (hold) {
+        hold = false;
+        started.resolve();
+        await delayed.promise;
+      }
+      const data = {
+        bilibili: { code: 0, data: { room_id: 42, live_status: 0 } },
+        huya: { status: 200, data: { liveStatus: 'OFF', liveData: { profileRoom: 42 } } },
+        douyu: { room: { room_id: 42, show_status: 0 } },
+        douyin: { data: { data: [{ status: 4, web_rid: '42' }] } },
+      };
+      return Response.json(data[platform], signedIn || opts.headers.Cookie ? { headers: { 'Set-Cookie': 'device=fixture' } } : {});
+    });
+    const open = () => resolveRoom(platform, '42', { metadataOnly: true });
+    await accounts.saveAccount(platform, 'first=fixture');
+    await open();
+    assert.match(seen.at(-1), /first=/);
+    await accounts.saveAccount(platform, 'second=fixture');
+    await open();
+    assert.match(seen.at(-1), /second=/);
+    assert.doesNotMatch(seen.at(-1), /first=/);
+    hold = true;
+    const pending = open();
+    await started.promise;
+    await accounts.removeAccount(platform);
+    signedIn = false;
+    delayed.resolve();
+    await assert.rejects(pending, { code: 'SESSION_CHANGED' });
+    seen.length = 0;
+    await open();
+    assert.doesNotMatch(seen.join(';'), /first=|second=|device=/);
+  });
+}
+
 test('拒绝写入、替换中断不会发布未落盘的账号，队列可继续', async t => {
   await accounts.saveAccount('huya', 'initial=fixture');
   for (const method of ['writeFile', 'rename']) {
@@ -52,4 +95,35 @@ test('损坏的账号文件不被覆盖，普通数据从有效备份恢复且�
   for (const name of ['rooms', 'prefs']) {
     JSON.parse(await fs.readFile(file(name) + '.bak', 'utf8'));
   }
+});
+
+async function local(t, douyinShadow) {
+  const { startServer } = await import('../server/index.js');
+  const { server, port } = await startServer({ port: 0, douyinShadow });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const request = fetch;
+  return (route, method = 'GET', body) => request('http://127.0.0.1:' + port + route, {
+    method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+}
+
+test('账号查询迟于退出不能恢复账号，删除写盘失败明确返回失败', async t => {
+  const api = await local(t);
+  const route = '/api/accounts/bilibili';
+  const started = Promise.withResolvers(), reply = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', async () => {
+    started.resolve();
+    await reply.promise;
+    return Response.json({ code: 0, data: { isLogin: true, uname: '旧账号' } });
+  });
+  const slow = api(route, 'POST', { cookie: 'old=fixture' });
+  await started.promise;
+  assert.equal((await api(route, 'DELETE')).status, 200);
+  reply.resolve();
+  assert.equal((await slow).status, 409);
+  assert.equal(accounts.getCookie('bilibili'), '');
+  await accounts.saveAccount('bilibili', 'new=fixture');
+  t.mock.method(fs, 'rename', async () => { throw Error('模拟写失败'); }, { times: 1 });
+  assert.equal((await api(route, 'DELETE')).status, 500);
+  assert.equal(accounts.getCookie('bilibili'), 'new=fixture');
 });

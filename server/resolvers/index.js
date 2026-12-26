@@ -3,6 +3,7 @@ import * as bilibili from './bilibili.js';
 import * as huya from './huya.js';
 import * as douyu from './douyu.js';
 import * as douyin from './douyin.js';
+import { inSession } from '../lib/session.js';
 import { request } from '../lib/http.js';
 
 export const PLATFORMS = {
@@ -104,6 +105,6 @@ async function followShortLink(href) {
 
 export async function resolveRoom(platform, roomId, opts = {}) {
   const p = PLATFORMS[platform];
-  if (!p) throw new Error(`未知平台：${platform}`);
-  return p.resolve(roomId, opts);
+  if (!Object.hasOwn(PLATFORMS, platform)) throw new Error(`未知平台：${platform}`);
+  return inSession(platform, () => p.resolve(roomId, opts));
 }

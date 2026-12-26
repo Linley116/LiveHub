@@ -2,6 +2,8 @@
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pipeline } from 'node:stream/promises';
+import { randomUUID } from 'node:crypto';
+import { sessionSignal } from './lib/session.js';
 import { trace } from './lib/trace.js';
 
 const UA =
@@ -58,8 +60,16 @@ function encodeTarget(url) {
   return encodeURIComponent(url);
 }
 
+const revisions = new WeakMap();
+function playbackRevision(platform) {
+  const signal = sessionSignal(platform);
+  if (!revisions.has(signal)) revisions.set(signal, randomUUID());
+  return revisions.get(signal);
+}
+
 export function proxyURL(platform, url, extra) {
   let out = `/api/proxy?p=${platform}&u=${encodeTarget(url)}`;
+  if (!extra?.image) out += '&v=' + playbackRevision(platform);
   if (extra?.image) out += '&img=1';
   if (extra?.hasBackup) out += '&backup=1';
   if (extra?.room) out += `&r=${encodeURIComponent(extra.room)}`;
@@ -129,6 +139,9 @@ async function handleProxy(req, res, opts = {}) {
   const roomId = String(req.query.r || '');
   const streamName = String(req.query.n || '');
   const quality = req.query.b === undefined ? '' : String(req.query.b);
+  if (req.query.v && (!Object.hasOwn(REFERER, platform) || req.query.v !== playbackRevision(platform))) {
+    return res.status(410).end();
+  }
   if (!target) return res.status(400).send('missing u');
 
   let url;
@@ -160,7 +173,13 @@ async function handleProxy(req, res, opts = {}) {
 
   // 从请求发起时就监听客户端离开，连首包还没来的切台也要中断。
   const client = new AbortController();
-  res.once('close', () => client.abort());
+  const session = req.query.v ? sessionSignal(platform) : null;
+  const stop = () => { client.abort(); res.destroy(); };
+  session?.addEventListener('abort', stop, { once: true });
+  res.once('close', () => {
+    session?.removeEventListener('abort', stop);
+    client.abort();
+  });
   let upstream;
   try {
     upstream = picture

@@ -1,8 +1,14 @@
 // 抖音直播解析：web/enter 接口，流地址在 stream_url 里。
 import { CookieJar, getText, request } from '../lib/http.js';
+import { onSessionChange } from '../lib/session.js';
 import { applyAccount } from '../accounts.js';
 
-const jar = new CookieJar();
+let jar = new CookieJar();
+onSessionChange(platform => {
+  if (platform !== 'douyin') return;
+  jar = new CookieJar();
+  sessionReady = null;
+});
 let sessionReady = null;
 let sessionAt = 0;
 // ttwid 会过期，而且首次拿不到页面时不能把失败结果一直缓存着——

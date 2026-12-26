@@ -1,4 +1,6 @@
 // 轻量 HTTP 客户端：带 cookie 保持的 fetch 封装，供各平台解析器共用。
+import { currentSignal } from './session.js';
+
 const UA_WEB =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -93,9 +95,12 @@ export async function request(url, opts = {}) {
   }
 
   // 超时覆盖读取响应体的过程，防止只发响应头的节点拖住整个目录刷新。
+  const session = currentSignal();
+  const timeoutSignal = AbortSignal.timeout(timeout);
   const res = await fetch(url, {
-    method, headers: h, body, redirect, signal: AbortSignal.timeout(timeout),
+    method, headers: h, body, redirect, signal: session ? AbortSignal.any([session, timeoutSignal]) : timeoutSignal,
   });
+  currentSignal();
   if (jar) jar.store(url, res);
   return res;
 }
@@ -109,6 +114,7 @@ export async function getJSON(url, opts = {}) {
     // 上游连接中途断开（undici 的 terminated）在这里收口，别让它冒成未捕获异常
     throw new HttpError(`读取响应失败：${err.message}`, res.status, '');
   }
+  currentSignal();
   if (!res.ok) {
     throw new HttpError(`HTTP ${res.status} ${res.statusText}`, res.status, text.slice(0, 300));
   }
@@ -127,6 +133,7 @@ export async function getText(url, opts = {}) {
   } catch (err) {
     throw new HttpError(`读取响应失败：${err.message}`, res.status, '');
   }
+  currentSignal();
   if (!res.ok) throw new HttpError(`HTTP ${res.status}`, res.status, text.slice(0, 300));
   return text;
 }

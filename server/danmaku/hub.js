@@ -1,3 +1,4 @@
+import { onSessionChange, inSession } from '../lib/session.js';
 // 弹幕会徽中心：按 (platform, roomId) 管理一条连接，多端订阅共享，最后一个订阅离开后延时关闭。
 import { randomUUID } from 'node:crypto';
 import * as bilibili from './bilibili.js';
@@ -28,6 +29,13 @@ const IDLE_CLOSE_MS = 60_000;
 export const BACKLOG_MAX = 60;
 
 const sessions = new Map();
+onSessionChange(platform => {
+  for (const [key, session] of sessions) {
+    if (session.platform !== platform) continue;
+    session.subscribers.clear();
+    teardown(key, session);
+  }
+});
 
 function publicStatus(session) {
   return {
@@ -92,7 +100,7 @@ async function start(session) {
   const connector = CONNECTORS[session.platform];
   emitStatus(session, 'connecting', `正在连接${connector.meta.name}弹幕…`);
   try {
-    const handle = await connector.connect({
+    const handle = await inSession(session.platform, () => connector.connect({
       roomId: session.roomId,
       onMessage: (msg) => emitMessage(session, msg),
       onStatus: (state, message) => emitStatus(session, state, message),
@@ -104,7 +112,7 @@ async function start(session) {
         }
         scheduleRetry(session, err?.message);
       },
-    });
+    }), handle => handle?.close?.());
     // 建连可能跨过空闲回收时刻，此时 teardown 还没有拿到可关闭的句柄。
     if (session.closed) {
       handle?.close?.();
@@ -192,7 +200,7 @@ export function subscribe(platform, roomId, send, lastEventId = '') {
 
   return () => {
     session.subscribers.delete(send);
-    if (!session.subscribers.size) {
+    if (!session.closed && !session.subscribers.size) {
       session.idleTimer = setTimeout(() => teardown(key, session), IDLE_CLOSE_MS);
     }
   };
@@ -239,7 +247,7 @@ export async function sendDanmaku(platform, roomId, payload) {
   }
   const limit = maxLengthOf(platform);
   const content = String(payload?.content ?? '').trim().slice(0, limit);
-  return connector.sendDanmaku({ roomId, ...payload, content });
+  return inSession(platform, () => connector.sendDanmaku({ roomId, ...payload, content }));
 }
 
 /**

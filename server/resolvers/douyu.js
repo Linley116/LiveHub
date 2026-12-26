@@ -1,12 +1,19 @@
 // 斗鱼直播解析：破解其 web-encrypt 签名（getEncryption + MD5 链）后调用 getH5PlayV1。
 import crypto from 'node:crypto';
 import { CookieJar, getJSON, request } from '../lib/http.js';
+import { onSessionChange } from '../lib/session.js';
 import { applyAccount } from '../accounts.js';
 
 const HEADERS = { Referer: 'https://www.douyu.com/' };
 const DEFAULT_DID = '10000000000000000000000000001501';
 
-const jar = new CookieJar();
+let jar = new CookieJar();
+onSessionChange(platform => {
+  if (platform !== 'douyu') return;
+  jar = new CookieJar();
+  sessionReady = null;
+  keyCache = null;
+});
 let sessionReady = null;
 let keyCache = null; // { data, expire }
 

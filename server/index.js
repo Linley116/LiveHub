@@ -6,6 +6,7 @@ import express from 'express';
 
 import { PLATFORMS, parseInput, resolveRoom } from './resolvers/index.js';
 import { checkDesktopAccess, fromDesktopPlayback } from './resolvers/douyin.js';
+import { sessionSignal, onSessionChange, inSession } from './lib/session.js';
 import * as accounts from './accounts.js';
 import { proxyHandler, proxyURL } from './proxy.js';
 import { addRoom, getRoom, listRooms, removeRoom, reorderRooms, roomKey, updateRoom, updateRooms } from './store.js';
@@ -23,6 +24,8 @@ app.use(express.json({ limit: '2mb' }));
 
 // 15 秒内复用解析结果，避免前端重连时把平台接口打爆
 const cache = new Map();
+const accountEdits = new Map();
+onSessionChange(() => cache.clear());
 const CACHE_TTL = 15_000;
 
 // 同一房间同一画质的并发请求只解析一次。登出清缓存后，旧请求不能写回。
@@ -95,10 +98,14 @@ app.post('/api/accounts/:platform', async (req, res) => {
   if (!cookie) return res.status(400).json({ error: '缺少 cookie' });
 
   try {
+    const edit = Symbol();
+    accountEdits.set(platform, edit);
     let nickname = String(req.body?.nickname || '').trim();
     if (!nickname) nickname = await accounts.probeNickname(platform, cookie).catch(() => '');
+    if (accountEdits.get(platform) !== edit || res.destroyed) {
+      return res.status(409).json({ error: '账号操作已过期' });
+    }
     const saved = await accounts.saveAccount(platform, cookie, { nickname });
-    cache.clear(); // 登录后立刻重算，别让 15 秒的旧结果继续压着清晰度
     res.json(saved);
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -110,8 +117,8 @@ app.delete('/api/accounts/:platform', asyncRoute(async (req, res) => {
   if (!accounts.ACCOUNT_PLATFORMS.includes(platform)) {
     return res.status(400).json({ error: '未知平台' });
   }
+  accountEdits.delete(platform);
   const removed = await accounts.removeAccount(platform);
-  cache.clear();
   res.json(removed);
 }));
 
@@ -240,7 +247,11 @@ app.get('/api/danmaku/stream', (req, res) => {
     if (!blocked && !res.writableEnded && !res.destroyed) blocked = !res.write(': ping\n\n');
   }, 20_000);
 
+  const signal = sessionSignal(platform);
+  const end = () => res.end();
+  signal.addEventListener('abort', end, { once: true });
   res.once('close', () => {
+    signal.removeEventListener('abort', end);
     res.off('drain', flush);
     clearInterval(ping);
     unsubscribe();
@@ -558,7 +569,7 @@ async function resolveFreshUrl(platform, roomId, streamName, quality) {
 }
 
 app.get('/api/proxy', (req, res) => proxyHandler(req, res, {
-  resolveFresh: resolveFreshUrl,
+  resolveFresh: (platform, ...args) => inSession(platform, () => resolveFreshUrl(platform, ...args)),
   fetchPicture: desktopPlayback.get(req.socket.server)?.fetchPicture,
 }));
 

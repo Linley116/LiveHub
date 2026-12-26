@@ -3591,6 +3591,15 @@ function closeAccounts() {
   if ($('#accountMask').contains(document.activeElement)) $('#openAccounts').focus({ preventScroll: true });
 }
 
+async function accountChanged(platform) {
+  if (state.currentRoom?.platform === platform && !$('#watchPage').hidden) {
+    stopDanmaku();
+    startDanmaku(state.currentRoom);
+    loadWatchRoom(state.currentRoom, { quality: player.quality, fresh: true });
+  }
+  await loadAccounts();
+}
+
 async function loginPlatform(platform, options = {}) {
   const account = state.accounts.find((item) => item.platform === platform);
 
@@ -3619,7 +3628,7 @@ async function loginPlatform(platform, options = {}) {
       body: JSON.stringify({ cookie }),
     });
     toast('账号已保存');
-    await loadAccounts();
+    await accountChanged(platform);
   } catch (error) {
     toast(error.message);
   }
@@ -3630,7 +3639,7 @@ async function logoutPlatform(platform) {
     if (window.livehub?.logout) await window.livehub.logout(platform);
     else await api(`/api/accounts/${encodeURIComponent(platform)}`, { method: 'DELETE' });
     toast('已退出该平台账号');
-    await loadAccounts();
+    if (!window.livehub?.logout) await accountChanged(platform);
   } catch (error) {
     toast(error.message);
   }
@@ -3809,12 +3818,8 @@ async function init() {
     if (event.key === 'Escape' && !$('#accountMask').hidden) closeAccounts();
   });
   // 桌面端登录成功后主进程会广播，这里刷新状态并重连当前房间解锁更高清楚度
-  window.livehub?.onAccountsChanged?.(async (platform) => {
-    await loadAccounts();
-    if (state.currentRoom && state.currentRoom.platform === platform && !$('#watchPage').hidden) {
-      loadWatchRoom(state.currentRoom, { quality: player.quality });
-    }
-  });
+  window.livehub?.onAccountError?.(() => toast('账号同步失败，请检查本地存储后重试'));
+  window.livehub?.onAccountsChanged?.(accountChanged);
   $('#toggleSound').addEventListener('click', () => {
     const video = $('#watchVideo');
     player.soundUserSet = true;

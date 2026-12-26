@@ -1,6 +1,7 @@
 // 哔哩哔哩直播解析：官方 Web 接口。getInfoByRoom / playurl 有 -352 风控，
 // 需要先用 finger/spi 拿 buvid3 设备指纹，带 cookie 就不需要登录。
 import { CookieJar, getJSON, UAS } from '../lib/http.js';
+import { currentSignal, onSessionChange } from '../lib/session.js';
 import { applyAccount } from '../accounts.js';
 
 const QN_NAME = {
@@ -15,7 +16,12 @@ const QN_NAME = {
 };
 
 const REFERER = 'https://live.bilibili.com/';
-const jar = new CookieJar();
+let jar = new CookieJar();
+onSessionChange(platform => {
+  if (platform !== 'bilibili') return;
+  jar = new CookieJar();
+  sessionReady = null;
+});
 let sessionReady = null;
 
 export const meta = { id: 'bilibili', name: '哔哩哔哩', color: '#fb7299' };
@@ -54,7 +60,6 @@ export async function resolve(roomId, opts = {}) {
   );
   if (info.code !== 0) throw new Error(`房间信息获取失败：${info.message || info.code}`);
   const ri = info.data;
-
   // 主播资料与取流互不依赖，进房时并行请求。
   const master = ri.uid ? getJSON(
     `https://api.live.bilibili.com/live_user/v1/Master/info?uid=${ri.uid}`,
@@ -180,6 +185,7 @@ function rankStreams(list) {
 }
 
 async function probeNode(stream, signal) {
+  const session = currentSignal();
   const res = await fetch(stream.url, {
     headers: {
       'User-Agent': UAS.web,
@@ -188,7 +194,7 @@ async function probeNode(stream, signal) {
       Accept: '*/*',
     },
     redirect: 'follow',
-    signal,
+    signal: session ? AbortSignal.any([signal, session]) : signal,
   });
   if (!res.ok || !res.body) {
     res.body?.cancel().catch(() => {});

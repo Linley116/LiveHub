@@ -152,6 +152,7 @@ async function seedCookies(entry, platform) {
   const { session } = require('electron');
   const ses = session.fromPartition(`persist:${platform}`);
   for (const piece of raw.split(';')) {
+    if (senders.get(platform) !== entry || entry.win.isDestroyed()) return;
     const at = piece.indexOf('=');
     if (at <= 0) continue;
     const name = piece.slice(0, at).trim();
@@ -701,16 +702,16 @@ function restrictedResult(conf, hit) {
   };
 }
 
+function closeSender(platform) {
+  const entry = senders.get(platform);
+  if (!entry) return;
+  senders.delete(platform);
+  clearTimeout(entry.idleTimer);
+  if (!entry.win.isDestroyed()) entry.win.destroy();
+}
+
 function closeAllSenders() {
-  for (const entry of senders.values()) {
-    clearTimeout(entry.idleTimer);
-    try {
-      if (!entry.win.isDestroyed()) entry.win.destroy();
-    } catch {
-      /* ignore */
-    }
-  }
-  senders.clear();
+  for (const platform of senders.keys()) closeSender(platform);
 }
 
 function registerSenderIpc() {
@@ -720,6 +721,7 @@ function registerSenderIpc() {
 module.exports = {
   sendDanmaku,
   closeAllSenders,
+  closeSender,
   registerSenderIpc,
   setServerPort,
   setCookieSource,

@@ -11,6 +11,7 @@
 // 算法与 biliup / yt-dlp 的实现一致，实测可稳定拉流（12 秒 3.4MB 持续推流）。
 import crypto from 'node:crypto';
 import { CookieJar, getJSON, request } from '../lib/http.js';
+import { onSessionChange } from '../lib/session.js';
 import { applyAccount } from '../accounts.js';
 
 const DESKTOP_UA =
@@ -22,7 +23,12 @@ const HEADERS = {
   'User-Agent': DESKTOP_UA,
 };
 
-const jar = new CookieJar();
+let jar = new CookieJar();
+onSessionChange(platform => {
+  if (platform !== 'huya') return;
+  jar = new CookieJar();
+  sessionReady = null;
+});
 let sessionReady = null;
 
 async function ensureSession() {

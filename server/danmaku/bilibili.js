@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import WebSocket from 'ws';
 import { CookieJar, getJSON, request, sleep } from '../lib/http.js';
+import { onSessionChange } from '../lib/session.js';
 import { applyAccount, cookieValue } from '../accounts.js';
 
 export const meta = {
@@ -58,7 +59,13 @@ const MIXIN_KEY_ENC_TAB = [
   20, 34, 44, 52,
 ];
 
-const jar = new CookieJar();
+let jar = new CookieJar();
+onSessionChange(platform => {
+  if (platform !== 'bilibili') return;
+  jar = new CookieJar();
+  sessionReady = null;
+  wbiCache = null;
+});
 let sessionReady = null;
 let wbiCache = null;
 let lastSendAt = 0;
