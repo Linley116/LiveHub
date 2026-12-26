@@ -54,6 +54,29 @@ function mediaMap(input) {
   return result;
 }
 
+// 页面消息可能被伪造。图片只允许 HTTPS 公共图片 CDN，文本限制长度与控制字符。
+function publicProfile(payload) {
+  const fields = {};
+  for (const key of ['anchor', 'title']) {
+    const value = payload[key];
+    if (typeof value === 'string' && value.trim() && value.length <= 256 && !/[\x00-\x1f\x7f]/.test(value)) {
+      fields[key] = value.trim();
+    }
+  }
+  for (const key of ['avatar', 'cover']) {
+    const value = payload[key];
+    if (typeof value !== 'string' || value.length > 8192) continue;
+    try {
+      const url = new URL(value);
+      if (url.protocol !== 'https:' || url.port || url.username || url.password) continue;
+      if (/(^|\.)(douyinpic\.com|douyincdn\.com|byteimg\.com|ibytedtos\.com|douyinstatic\.com)$/.test(url.hostname)) {
+        fields[key] = url.href;
+      }
+    } catch { /* 丢弃无效图片 */ }
+  }
+  return fields;
+}
+
 function receivePlayback(event, payload) {
   const entry = shadowWindows.get(payload?.roomId);
   if (!entry || event.sender !== entry.win.webContents || event.senderFrame !== event.sender.mainFrame ||
@@ -65,7 +88,7 @@ function receivePlayback(event, payload) {
     const flv = mediaMap(payload.flv_pull_url);
     const hls = mediaMap(payload.hls_pull_url_map);
     if (!Object.keys(flv).length && !Object.keys(hls).length) return;
-    entry.playback = { flv_pull_url: flv, hls_pull_url_map: hls };
+    entry.playback = { flv_pull_url: flv, hls_pull_url_map: hls, ...publicProfile(payload) };
     entry.receivedAt = Date.now();
   }
   entry.wake?.();
