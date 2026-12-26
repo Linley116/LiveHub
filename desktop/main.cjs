@@ -65,7 +65,11 @@ const DESKTOP_PORTS = Array.from({ length: 10 }, (_, i) => 8756 + i);
 async function bootServer() {
   const entry = pathToFileURL(path.join(__dirname, '..', 'server', 'index.js')).href;
   const mod = await import(entry);
-  const douyinShadow = { getPlayback: shadow.getPlayback, isBlocked: shadow.isBlocked };
+  const douyinShadow = {
+    getPlayback: shadow.getPlayback,
+    isBlocked: shadow.isBlocked,
+    fetchPicture: (url, options) => session.defaultSession.fetch(url, { ...options, credentials: 'omit' }),
+  };
   let conflictError = null;
   for (const port of DESKTOP_PORTS) {
     try {
@@ -374,7 +378,7 @@ async function logout(platform) {
   return { ok: true };
 }
 
-function registerIpc() {
+function registerIpc(ingestPush) {
   ipcMain.handle('livehub:login', (_event, platform, options) =>
     openLogin(String(platform), options || {}),
   );
@@ -385,7 +389,7 @@ function registerIpc() {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     mainWindow.setBackgroundColor(theme === 'light' ? '#f1f2f5' : '#0f1115');
   });
-  shadow.registerShadowIpc();
+  shadow.registerShadowIpc(ingestPush);
   sender.registerSenderIpc();
 }
 
@@ -513,7 +517,8 @@ app.whenReady().then(async () => {
         return '';
       }
     });
-    registerIpc();
+    const { ingestPush } = await import('../server/danmaku/douyin.js');
+    registerIpc(ingestPush);
     await createWindow(serverPort);
     // 上次登录留下的 cookie 再推一次，保证服务端和 session 一致
     syncAllAccounts().catch(() => {});

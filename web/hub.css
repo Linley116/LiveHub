@@ -349,6 +349,8 @@ html[data-theme="light"] .brand-live { color: #191d19; }
 /* 未开播：封面保持原色，只加一层浅暗化衬底，让「未开播」文字可读 */
 .room-card:not(.is-live):not(.is-pending) .room-cover::after { background: rgba(8,9,12,.38); }
 .cover-placeholder { position: absolute; inset: 0; display: grid; place-items: center; color: var(--text-faint); background: var(--surface-hi); }
+.cover-placeholder[hidden] { display: none; }
+.cover-placeholder img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; filter: blur(10px) brightness(.75); transform: scale(1.18); }
 .cover-placeholder span { width: 46px; height: 46px; display: grid; place-items: center; border-radius: var(--r-md); background: color-mix(in srgb, var(--platform-color) 12%, transparent); color: color-mix(in srgb, var(--platform-color) 72%, var(--text-faint)); font-size: var(--fs-lg); font-weight: 600; }
 /* 平台标识：中性毛玻璃底 + 一粒平台色点，颜色只出现在点上，不再整条上色 */
 .platform-chip { position: absolute; z-index: 2; top: 10px; left: 10px; display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 8px; border: 1px solid rgba(255,255,255,.16); border-radius: var(--r-sm); color: var(--on-video); background: rgba(12,13,17,.58); font-size: var(--fs-xs); font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,.45); backdrop-filter: blur(14px) saturate(1.1); -webkit-backdrop-filter: blur(14px) saturate(1.1); }

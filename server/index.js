@@ -54,7 +54,8 @@ function withProxy(data, platform) {
     key: roomKey(platform, data.roomId),
     author: PLATFORMS[platform]?.name || platform,
     // 封面同样走代理：各平台图片 CDN 会校验 Referer，直连在浏览器里多半 403
-    cover: data.cover ? proxyURL(platform, data.cover) : '',
+    cover: data.cover ? proxyURL(platform, data.cover, { hasBackup: !!data.coverAlt }) : '',
+    coverAlt: data.coverAlt ? proxyURL(platform, data.coverAlt) : '',
     avatar: data.avatar ? proxyURL(platform, data.avatar) : '',
     // r/n 让代理在断流时能自己重新解析一条新签名（CDN 的地址是一次性的）
     streams: (data.streams || []).map((s) => ({
@@ -280,6 +281,7 @@ function roomPatch(room, data) {
     anchor: data.anchor || room.anchor,
     avatar: data.avatar || room.avatar,
     cover: data.cover || room.cover,
+    coverAlt: data.cover ? data.coverAlt : room.coverAlt,
     area: data.area || room.area,
     online: Number(data.online ?? room.online) || 0,
     live: !!data.live,
@@ -343,7 +345,8 @@ app.post('/api/rooms/refresh', asyncRoute(async (req, res) => {
 function decorateRoom(room) {
   return {
     ...room,
-    cover: room.cover ? proxyURL(room.platform, room.cover) : '',
+    cover: room.cover ? proxyURL(room.platform, room.cover, { hasBackup: !!room.coverAlt }) : '',
+    coverAlt: room.coverAlt ? proxyURL(room.platform, room.coverAlt) : '',
     avatar: room.avatar ? proxyURL(room.platform, room.avatar) : '',
   };
 }
@@ -553,7 +556,10 @@ async function resolveFreshUrl(platform, roomId, streamName, quality) {
   return (hit || list[0]).url;
 }
 
-app.get('/api/proxy', (req, res) => proxyHandler(req, res, { resolveFresh: resolveFreshUrl }));
+app.get('/api/proxy', (req, res) => proxyHandler(req, res, {
+  resolveFresh: resolveFreshUrl,
+  fetchPicture: desktopPlayback.get(req.socket.server)?.fetchPicture,
+}));
 
 app.use('/vendor/hls.js', express.static(path.join(ROOT, 'node_modules/hls.js/dist')));
 app.use('/vendor/mpegts.js', express.static(path.join(ROOT, 'node_modules/mpegts.js/dist')));

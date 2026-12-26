@@ -1,3 +1,5 @@
+import { gunzipSync } from 'node:zlib';
+
 // 抖音弹幕：不在服务端建连，改由桌面端「影子窗口」把页面自己拿到的 im/fetch 响应回灌进来。
 //
 // 原因：抖音的弹幕长轮询要 a_bogus 签名，签名是页面 JS 用 msToken + 一堆环境参数现算的，
@@ -6,7 +8,7 @@
 export const meta = {
   id: 'douyin',
   name: '抖音',
-  note: '由桌面端影子窗口抓取页面 im/fetch 响应；发送同样由桌面端在页面里代发（要 a_bogus 签名）。',
+  note: '桌面端读取官方页面首批弹幕和实时推送。',
   send: 'desktop',
 };
 
@@ -28,7 +30,7 @@ function readVarint(buf, pos) {
     result += (byte & 0x7f) * 2 ** shift;
     if ((byte & 0x80) === 0) return [result, cursor];
     shift += 7;
-    if (shift > 56) return null;
+    if (shift > 63) return null;
   }
   return null;
 }
@@ -51,7 +53,7 @@ function walk(buf) {
     if (wire === 0) {
       const value = readVarint(buf, pos);
       if (!value) return { entries, consumed: start };
-      entries.push({ field, wire, value: value[0] });
+      entries.push({ field, wire, value: value[0], raw: buf.subarray(pos, value[1]) });
       pos = value[1];
     } else if (wire === 1) {
       if (pos + 8 > buf.length) return { entries, consumed: start };
@@ -81,11 +83,14 @@ function extractChats(entries) {
   const chats = [];
   for (const entry of entries) {
     if (entry.field !== 1 || entry.wire !== 2) continue;
+    let id = '';
     let method = '';
     let payload = null;
     for (const item of walk(entry.value).entries) {
       if (item.field === 1 && item.wire === 2) method = asText(item.value);
       else if (item.field === 2 && item.wire === 2) payload = item.value;
+      // 消息 ID 可能超过安全整数范围，直接比较原始 varint。
+      else if (item.field === 3 && item.wire === 0 && item.value) id = item.raw.toString('hex');
     }
     if (method !== 'WebcastChatMessage' || !payload) continue;
 
@@ -100,7 +105,7 @@ function extractChats(entries) {
         }
       }
     }
-    if (content) chats.push({ user: user || '匿名', content });
+    if (content) chats.push({ id, user: user || '匿名', content });
   }
   return chats;
 }
@@ -114,6 +119,7 @@ export async function connect({ roomId, onMessage, onStatus }) {
     onMessage,
     onStatus,
     gotData: false,
+    recent: new Set(),
     buffer: Buffer.alloc(0),
   };
   receivers.set(key, receiver);
@@ -123,7 +129,7 @@ export async function connect({ roomId, onMessage, onStatus }) {
     if (receiver.gotData || receivers.get(key) !== receiver) return;
     onStatus?.(
       'error',
-      '抖音弹幕读取需要桌面端，请在 LiveHub 中使用 Electron 桌面版',
+      '暂未收到抖音弹幕，请确认桌面端已打开直播间',
     );
   }, 10_000);
 
@@ -152,14 +158,39 @@ export function ingest(roomId, chunk) {
   const { entries, consumed } = walk(receiver.buffer);
   if (consumed > 0) receiver.buffer = receiver.buffer.subarray(consumed);
 
-  const chats = extractChats(entries);
+  return deliver(receiver, entries);
+}
+
+// 每个推送帧单独解包，坏帧不能污染 HTTP 分片的未完成字段。
+export function ingestPush(roomId, frame) {
+  const receiver = receivers.get(String(roomId));
+  if (!receiver || !frame?.length || frame.length > 512 * 1024) return 0;
+  const payload = walk(frame).entries.find(item => item.field === 8 && item.wire === 2)?.value;
+  if (!payload?.length) return 0;
+  try {
+    const bytes = payload[0] === 31 && payload[1] === 139
+      ? gunzipSync(payload, { maxOutputLength: 2 * 1024 * 1024 }) : payload;
+    return deliver(receiver, walk(bytes).entries);
+  } catch {
+    return 0;
+  }
+}
+
+function deliver(receiver, entries) {
+  const chats = extractChats(entries).filter(({ id }) => {
+    if (!id) return true;
+    if (receiver.recent.has(id)) return false;
+    receiver.recent.add(id);
+    if (receiver.recent.size > 512) receiver.recent.delete(receiver.recent.values().next().value);
+    return true;
+  });
   if (chats.length) {
     if (!receiver.gotData) {
       receiver.gotData = true;
       receiver.onStatus?.('connected', '弹幕已连接');
     }
     for (const chat of chats) {
-      receiver.onMessage?.({ ...chat, timestamp: Date.now() });
+      receiver.onMessage?.({ user: chat.user, content: chat.content, timestamp: Date.now() });
     }
   }
   return chats.length;

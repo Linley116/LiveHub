@@ -66,6 +66,7 @@ function install() {
       title: room.title,
       avatar: image(owner.avatar_thumb) || image(user.avatar_thumb),
       cover: image(room.cover),
+      coverAlt: room.cover?.url_list?.[1],
     });
   };
 
@@ -78,6 +79,28 @@ function install() {
     }
     window.postMessage({ __livehub: 'chunk', b64: btoa(binary) }, '*');
   };
+
+  // 官方页面由初始 HTTP 响应切换到实时推送。旁听现有连接，不建立连接或发送消息。
+  if (window.WebSocket) {
+    window.WebSocket = new Proxy(window.WebSocket, {
+      construct(Target, args, newTarget) {
+        const socket = Reflect.construct(Target, args, newTarget);
+        const url = new URL(socket.url);
+        if (url.protocol === 'wss:' && /(^|\.)douyin\.com$/.test(url.hostname) &&
+            url.pathname.startsWith('/webcast/im/push/')) {
+          const roomId = location.pathname.slice(1);
+          socket.addEventListener('message', async ({ data }) => {
+            if (data instanceof Blob && data.size <= 512 * 1024) {
+              data = await data.arrayBuffer().catch(() => null);
+            }
+            if (!(data instanceof ArrayBuffer) || data.byteLength > 512 * 1024) return;
+            window.postMessage({ __livehub: 'im-push', roomId, data }, location.origin);
+          });
+        }
+        return socket;
+      },
+    });
+  }
 
   // XHR：arraybuffer 类型的 progress 事件里 response 是「累计」数据，按 offset 取增量
   const origOpen = XMLHttpRequest.prototype.open;
@@ -161,14 +184,22 @@ webFrame.executeJavaScript(`(${install.toString()})()`).catch(() => {});
 
 window.addEventListener('message', (event) => {
   const data = event.data;
+  if (event.source !== window || event.origin !== 'https://live.douyin.com') return;
+  if (data?.__livehub === 'im-push') {
+    if (data.roomId === roomId && data.data instanceof ArrayBuffer &&
+        data.data.byteLength <= 512 * 1024 && !pageBlocked()) {
+      ipcRenderer.send('livehub:danmaku-push', { roomId, data: data.data });
+    }
+    return;
+  }
   if (data?.__livehub === 'room-playback') {
-    if (event.source !== window || event.origin !== 'https://live.douyin.com' || data.roomId !== roomId) return;
+    if (data.roomId !== roomId) return;
     const { blocked, flv_pull_url, hls_pull_url_map } = data;
     if (blocked || pageBlocked()) {
       ipcRenderer.send('livehub:shadow-playback', { roomId, blocked: true });
     } else {
       const payload = { roomId, flv_pull_url, hls_pull_url_map };
-      for (const key of ['anchor', 'title', 'avatar', 'cover']) {
+      for (const key of ['anchor', 'title', 'avatar', 'cover', 'coverAlt']) {
         if (typeof data[key] === 'string' && data[key].length <= 8192) payload[key] = data[key];
       }
       ipcRenderer.send('livehub:shadow-playback', payload);

@@ -161,6 +161,7 @@ export async function resolve(roomId, opts = {}) {
     anchor: room.owner?.nickname || user.nickname || '',
     avatar: pickURL(room.owner?.avatar_thumb) || pickURL(user.avatar_thumb) || '',
     cover: pickURL(room.cover) || '',
+    coverAlt: room.cover?.url_list?.[1] || '',
     online: Number(room.stats?.total_user || room.user_count_str || 0),
     live,
     area: room.room_tag?.[0]?.tag_name || '',
@@ -188,8 +189,8 @@ export async function fromDesktopPlayback(shadow, roomId) {
   if (!playback || playback.blocked) return null;
   const streams = extractStreams(playback);
   if (!streams.length) return null;
-  const { anchor, avatar, cover, title } = playback;
-  return withQualities({ platform: 'douyin', roomId, live: true, streams, anchor, avatar, cover, title });
+  const { anchor, avatar, cover, coverAlt, title } = playback;
+  return withQualities({ platform: 'douyin', roomId, live: true, streams, anchor, avatar, cover, coverAlt, title });
 }
 
 function withQualities(result) {

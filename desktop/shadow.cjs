@@ -63,7 +63,7 @@ function publicProfile(payload) {
       fields[key] = value.trim();
     }
   }
-  for (const key of ['avatar', 'cover']) {
+  for (const key of ['avatar', 'cover', 'coverAlt']) {
     const value = payload[key];
     if (typeof value !== 'string' || value.length > 8192) continue;
     try {
@@ -217,12 +217,23 @@ async function flushChunks(entry) {
   }
 }
 
-function registerShadowIpc() {
+function acceptsChat(event, roomId) {
+  const entry = shadowWindows.get(roomId);
+  return validPage(entry) && !entry.blocked && event.sender === entry.win.webContents &&
+    event.senderFrame === event.sender.mainFrame;
+}
+
+function registerShadowIpc(onPush) {
+  ipcMain.on('livehub:danmaku-push', (event, payload) => {
+    if (!acceptsChat(event, payload?.roomId) || !(payload.data instanceof ArrayBuffer) ||
+        payload.data.byteLength > 512 * 1024) return;
+    onPush?.(payload.roomId, Buffer.from(payload.data));
+  });
   ipcMain.on('livehub:shadow-playback', receivePlayback);
   ipcMain.handle('livehub:danmaku-open', (_event, roomId) => openShadow(roomId));
   ipcMain.handle('livehub:danmaku-close', (_event, roomId) => closeShadow(roomId));
-  ipcMain.on('livehub:danmaku-chunk', (_event, payload) => {
-    if (!payload || !payload.roomId || !payload.b64) return;
+  ipcMain.on('livehub:danmaku-chunk', (event, payload) => {
+    if (!acceptsChat(event, payload?.roomId) || !payload.b64) return;
     queueChunk(payload.roomId, payload.b64);
   });
 }
