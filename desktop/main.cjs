@@ -67,6 +67,8 @@ async function bootServer() {
   const mod = await import(entry);
   const douyinShadow = {
     getPlayback: shadow.getPlayback,
+    playbackSession: shadow.playbackSession,
+    playbackState: shadow.playbackState,
     isBlocked: shadow.isBlocked,
     fetchPicture: (url, options) => session.defaultSession.fetch(url, { ...options, credentials: 'omit' }),
   };
@@ -126,27 +128,38 @@ async function serverAccounts() {
   return res.json();
 }
 
-/**
- * 把分区里的 cookie 推给本地服务。
- * 没登录时只用来补设备指纹（ttwid / buvid3 这类），不能覆盖服务端已有的登录态——
- * 否则用户在浏览器模式手动粘的 Cookie 会被桌面端的匿名 cookie 冲掉。
- */
+const accountEpoch = new Map();
+const loggingOut = new Map();
+function releasePlatform(platform) {
+  sender.closeSender(platform);
+  if (platform === 'douyin') shadow.closeAllShadows();
+}
+
+// 匿名设备字段不能覆盖已有的登录态。一次同步只使用一份分区快照。
 async function syncAccount(platform) {
+  if (loggingOut.has(platform)) return null;
+  accountEpoch.get(platform)?.abort();
+  const epoch = new AbortController();
+  accountEpoch.set(platform, epoch);
   if (!serverPort) return null;
   const cookie = await exportCookie(platform);
   if (!cookie) return null;
 
-  if (!(await hasAuthCookie(platform))) {
-    const existing = await serverAccounts().catch(() => []);
+  const names = new Set(cookie.split('; ').map(pair => pair.split('=', 1)[0]));
+  if (!PLATFORM_META[platform].authCookies.some(name => names.has(name))) {
+    const existing = await serverAccounts();
     if (existing.find((item) => item.platform === platform)?.cookieCount) return null;
   }
 
+  if (accountEpoch.get(platform) !== epoch) return null;
   const res = await fetch(`http://127.0.0.1:${serverPort}/api/accounts/${platform}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ cookie }),
+    signal: epoch.signal,
   });
   const data = await res.json();
+  if (accountEpoch.get(platform) !== epoch) return null;
   if (!res.ok) throw new Error(data.error || `同步失败（${res.status}）`);
   mainWindow?.webContents.send('livehub:accounts-changed', platform);
   return data;
@@ -245,6 +258,7 @@ function autoOpenLoginPanel(win, platform) {
 async function openLogin(platform, options = {}) {
   const meta = PLATFORM_META[platform];
   if (!meta) return { ok: false, error: '未知平台' };
+  if (loggingOut.has(platform)) await loggingOut.get(platform);
   const wantReload = Boolean(options.reload);
 
   // 窗口还在（可能上一次卡在空白页，或被 window.open 带到了别的站点）：
@@ -325,13 +339,15 @@ async function openLogin(platform, options = {}) {
     clearTimeout(closeTimer);
     clearTimeout(showFallback);
     stopAutoClick();
-    if (loginWindows.get(platform) === win) loginWindows.delete(platform);
+    if (loginWindows.get(platform) !== win) return;
+    loginWindows.delete(platform);
+    const epoch = accountEpoch.get(platform);
     // 手动关窗补同步，自动关窗复用刚才的同步任务，避免反复重启播放器。
     try {
       const synced = await loginSync?.catch(() => null);
-      if (!synced) await syncAccount(platform);
+      if (!synced && accountEpoch.get(platform) === epoch) await syncAccount(platform);
     } catch {
-      /* 没登录就静默跳过 */
+      if (!loggingOut.has(platform)) mainWindow?.webContents.send('livehub:account-error', platform);
     }
   });
 
@@ -345,9 +361,12 @@ async function openLogin(platform, options = {}) {
       if (!loggedIn || win.isDestroyed() || loginSync) return;
       clearInterval(timer);
       loginSync = syncAccount(platform);
-      await loginSync.catch((err) =>
-        console.error(`[accounts] ${platform} 同步失败:`, err.message),
-      );
+      try {
+        await loginSync;
+      } catch {
+        mainWindow?.webContents.send('livehub:account-error', platform);
+        return;
+      }
       if (win.isDestroyed()) return;
       closeTimer = setTimeout(() => {
         if (!win.isDestroyed()) win.close();
@@ -367,13 +386,26 @@ async function openLogin(platform, options = {}) {
 
 /** 退出登录：清空该平台分区的 cookie，并删掉服务端账号 */
 async function logout(platform) {
-  const meta = PLATFORM_META[platform];
-  if (!meta) return { ok: false, error: '未知平台' };
+  if (!PLATFORMS.includes(platform)) throw Error('未知平台');
+  if (loggingOut.has(platform)) return loggingOut.get(platform);
+  accountEpoch.get(platform)?.abort();
+  accountEpoch.delete(platform);
+  const task = clearPlatform(platform).finally(() => loggingOut.delete(platform));
+  loggingOut.set(platform, task);
+  return task;
+}
+
+async function clearPlatform(platform) {
+  const login = loginWindows.get(platform);
+  loginWindows.delete(platform);
+  if (login && !login.isDestroyed()) login.destroy();
+  releasePlatform(platform);
+  if (!serverPort) throw Error('本地服务未就绪');
+  const res = await fetch(`http://127.0.0.1:${serverPort}/api/accounts/${platform}`, { method: 'DELETE' });
+  if (!res.ok) throw Error('账号退出失败，请检查数据目录并重试');
   const ses = session.fromPartition(`persist:${platform}`);
-  await ses.clearStorageData({ storages: ['cookies', 'localstorage'] });
-  if (serverPort) {
-    await fetch(`http://127.0.0.1:${serverPort}/api/accounts/${platform}`, { method: 'DELETE' });
-  }
+  await ses.clearStorageData();
+  await ses.clearCache();
   mainWindow?.webContents.send('livehub:accounts-changed', platform);
   return { ok: true };
 }
@@ -473,7 +505,7 @@ function prepareDataDir() {
   // 首次启动：把打包时带上的关注列表铺进去（只含房间，不含任何账号 cookie）
   const rooms = path.join(dir, 'rooms.json');
   const seed = path.join(__dirname, '..', 'seed', 'rooms.json');
-  if (!fs.existsSync(rooms) && fs.existsSync(seed)) {
+  if (!fs.existsSync(rooms) && !fs.existsSync(rooms + '.bak') && fs.existsSync(seed)) {
     try {
       fs.copyFileSync(seed, rooms);
     } catch (err) {
@@ -506,6 +538,8 @@ app.whenReady().then(async () => {
     serverPort = await bootServer();
     shadow.setServerPort(serverPort);
     sender.setServerPort(serverPort);
+    const { onSessionChange } = await import('../server/lib/session.js');
+    onSessionChange(releasePlatform);
     // 发送窗口首次打开时用服务端保存的 cookie 补齐分区：
     // 用户若是「浏览器模式粘贴 cookie」登录的，persist 分区里其实没有登录态
     sender.setCookieSource((platform) => {

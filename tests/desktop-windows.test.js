@@ -18,6 +18,7 @@ function fixture() {
       this.webContents = Object.assign(new EventEmitter(), { setWindowOpenHandler() {} });
       windows.push(this);
     }
+    destroy() { this.close(); }
     isDestroyed() { return !!this.closed; }
     close() { this.closed = true; this.emit('closed'); }
     async loadURL() {
@@ -26,17 +27,20 @@ function fixture() {
     }
   }
   const deps = {
-    electron: { app, BrowserWindow: Window },
+    electron: { app, BrowserWindow: Window, session: { fromPartition: partition => ({
+      clearStorageData: async () => releases.push(partition),
+      clearCache: async () => releases.push('cache'),
+    }) } },
     './shadow.cjs': { closeAllShadows: () => releases.push('shadow') },
-    './sender.cjs': { closeAllSenders: () => releases.push('sender') },
+    './sender.cjs': { closeSender: platform => releases.push(platform), closeAllSenders: () => releases.push('sender') },
   };
   const schedule = (fn, ms) => { timers.set(fn, ms); return fn; };
   const cancel = id => timers.delete(id);
   const env = {
-    __dirname: '.', require: name => deps[name] ?? require(name),
+    AbortController, __dirname: '.', require: name => deps[name] ?? require(name),
     setTimeout: schedule, clearTimeout: cancel, setInterval: schedule, clearInterval: cancel,
   };
-  const api = runInNewContext(source + '\n({ createWindow, openLogin, loginWindows })', env);
+  const api = runInNewContext(source + '\n({ createWindow, openLogin, loginWindows, logout, sync: syncAccount, start: () => serverPort = 1 })', env);
   let syncs = 0;
   env.hasAuthCookie = async () => false;
   env.syncAccount = async () => { syncs++; return { ok: true }; };
@@ -132,4 +136,32 @@ test('同步过程中手动关闭，不会留下延迟关窗任务', async () =>
   await checking;
   assert.equal(calls, 1);
   assert.equal(timers.size, 0);
+});
+
+for (const platform of ['bilibili', 'huya', 'douyu', 'douyin']) {
+  test(platform + ' 退出时只清理对应分区，关登录窗和迟到同步不恢复账号', async () => {
+    const { env, start, openLogin, windows, releases, logout, sync, syncs } = fixture();
+    start();
+    await openLogin(platform);
+    const gate = Promise.withResolvers();
+    env.exportCookie = () => gate.promise;
+    const methods = [];
+    env.fetch = async (_, opts) => { methods.push(opts.method); return { ok: true }; };
+    const late = sync(platform);
+    await logout(platform);
+    gate.resolve('sessionid=fixture; yyuid=fixture; SESSDATA=fixture; acf_uid=fixture');
+    assert.equal(await late, null);
+    assert.ok(windows[0].isDestroyed());
+    assert.equal(syncs(), 0);
+    assert.deepEqual(methods, ['DELETE']);
+    assert.deepEqual(releases, [platform, ...(platform === 'douyin' ? ['shadow'] : []), 'persist:' + platform, 'cache']);
+  });
+}
+
+test('服务端删除失败时桌面端不报告成功，不清空分区', async () => {
+  const { env, start, logout, releases } = fixture();
+  start();
+  env.fetch = async () => ({ ok: false });
+  await assert.rejects(logout('huya'), /退出失败/);
+  assert.deepEqual(releases, ['huya']);
 });

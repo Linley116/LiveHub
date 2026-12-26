@@ -93,7 +93,8 @@ const roomName = (room) =>
 const creatorName = (room) => room.anchor || room.importedName || room.customTitle || `${platform(room.platform).short} ${room.roomId}`;
 const missingProfile = (room) => room.platform === 'douyin' && !room.anchor;
 // 目录刷新失败时保留旧资料，但不能把上一次开播当作本次确认。
-const uncertainLive = room => room?.platform === 'douyin' && room.live && !!room.lastError;
+const uncertainLive = room => ['restricted', 'unknown', 'no_stream'].includes(room?.status) ||
+  (!room?.status && room?.platform === 'douyin' && room.live && !!room.lastError);
 const creatorKey = (room) => room.anchor
   ? `name:${room.anchor.trim().toLocaleLowerCase()}`
   : `room:${room.platform}:${room.roomId}`;
@@ -106,6 +107,7 @@ async function api(path, options) {
     error.status = response.status;
     // 带上错误码，前端要据此区分「发言受限」和其他失败
     if (data.code) error.code = data.code;
+    if (data.roomStatus) error.roomStatus = data.roomStatus;
     if (data.retryable === false) error.retryable = false;
     throw error;
   }
@@ -119,7 +121,7 @@ const REFRESH_INTERVAL_MS = 180_000;
 // 只有「会影响卡片显示」的字段变了才重渲染，避免每次轮询都闪一下
 const cardSignature = room => JSON.stringify([
   room.key, room.live, room.importedName, room.title, room.anchor, room.avatar, room.cover, room.coverAlt, room.area,
-  room.customTitle, room.pinned, !!room.lastError, room.pending || room.lastChecked === null,
+  room.customTitle, room.pinned, room.status, !!room.lastError, room.pending || room.lastChecked === null,
 ]);
 
 function refreshDueRooms() {
@@ -170,6 +172,7 @@ function updateRefreshUi() {
 async function refreshRooms({ force = false, silent = true } = {}) {
   if (state.refreshing || !state.rooms.length) return;
   state.refreshing = true;
+  const initial = new Map(state.rooms.map(room => [room.key, room.lastChecked]));
   updateRefreshUi();
   try {
     const result = await api('/api/rooms/refresh', {
@@ -178,7 +181,10 @@ async function refreshRooms({ force = false, silent = true } = {}) {
       body: JSON.stringify({ force }),
     });
     const previous = state.rooms;
-    state.rooms = result.rooms;
+    // 刷新期间用户可能已进房、删除或新增房间，不能用旧批次覆盖这些操作。
+    const refreshed = new Map(result.rooms.map(room => [room.key, room]));
+    state.rooms = previous.map(room => initial.has(room.key) && initial.get(room.key) === room.lastChecked
+      ? refreshed.get(room.key) ?? room : room);
     state.lastRefreshAt = Date.now();
     // 手动刷新也重建加载失败后已被移除的图片，即使房间字段完全没有变化。
     if (force) render();
@@ -654,8 +660,9 @@ function renderCard(room, index = 0) {
   // 状态只在封面上留一个信号：直播中（红点）/ 待更新（黄点）。
   // 未开播不再放胶囊，封面压灰 + 居中「未开播」，整页少一排灰胶囊，干净很多。
   // 状态只用一个小圆点表达，不再每条都挂「直播中」胶囊——四张卡片重复同一个标签很吵
+  const pendingLabel = room.status === 'restricted' ? '访问受限' : room.status === 'no_stream' ? '暂无可用线路' : '信息待更新';
   const stateChip = pending
-    ? '<span class="live-state is-pending" title="信息待更新" aria-label="信息待更新"><i></i></span>'
+    ? `<span class="live-state is-pending" title="${pendingLabel}" aria-label="${pendingLabel}"><i></i></span>`
     : room.live
       ? '<span class="live-state is-live" title="直播中" aria-label="直播中"><i></i></span>'
       : '';
@@ -1863,6 +1870,7 @@ async function loadWatchRoom(room, options = {}) {
       cover: data.cover || room.cover,
       coverAlt: data.cover ? data.coverAlt : room.coverAlt,
       area: data.area || room.area,
+      status: data.live ? 'live' : 'offline',
       live: !!data.live,
       online: data.live ? Number(data.online) || room.online || 0 : 0,
       lastChecked: Date.now(),
@@ -1874,7 +1882,7 @@ async function loadWatchRoom(room, options = {}) {
     if (cachedRoom) Object.assign(cachedRoom, {
       title: room.title, anchor: room.anchor, cover: room.cover, coverAlt: room.coverAlt, area: room.area,
       avatar: room.avatar, pending: false, lastError: room.lastError,
-      live: room.live, online: room.online, lastChecked: room.lastChecked,
+      status: room.status, live: room.live, online: room.online, lastChecked: room.lastChecked,
     });
     if (sidebarChanged) renderSidebar();
     if (!data.live) {
@@ -1954,6 +1962,11 @@ async function loadWatchRoom(room, options = {}) {
     updateText($('#watchLiveState'), '连接失败');
     // 服务端已尝试恢复，或平台要求用户操作。停止重连和未开播轮询，保留手动入口。
     if (error.retryable === false) {
+      const cached = state.rooms.find(item => item.key === room.key);
+      if (cached && error.roomStatus && !['ROOM_CHANGED', 'ROOM_MISMATCH', 'SESSION_CHANGED'].includes(error.code)) {
+        Object.assign(cached, { status: error.roomStatus, lastError: message, lastChecked: Date.now() });
+        renderSidebar();
+      }
       clearFirstFrameSession();
       player.hostOffline = false;
       player.manualRetryRequired = true;
@@ -3591,6 +3604,15 @@ function closeAccounts() {
   if ($('#accountMask').contains(document.activeElement)) $('#openAccounts').focus({ preventScroll: true });
 }
 
+async function accountChanged(platform) {
+  if (state.currentRoom?.platform === platform && !$('#watchPage').hidden) {
+    stopDanmaku();
+    startDanmaku(state.currentRoom);
+    loadWatchRoom(state.currentRoom, { quality: player.quality, fresh: true });
+  }
+  await loadAccounts();
+}
+
 async function loginPlatform(platform, options = {}) {
   const account = state.accounts.find((item) => item.platform === platform);
 
@@ -3619,7 +3641,7 @@ async function loginPlatform(platform, options = {}) {
       body: JSON.stringify({ cookie }),
     });
     toast('账号已保存');
-    await loadAccounts();
+    await accountChanged(platform);
   } catch (error) {
     toast(error.message);
   }
@@ -3630,7 +3652,7 @@ async function logoutPlatform(platform) {
     if (window.livehub?.logout) await window.livehub.logout(platform);
     else await api(`/api/accounts/${encodeURIComponent(platform)}`, { method: 'DELETE' });
     toast('已退出该平台账号');
-    await loadAccounts();
+    if (!window.livehub?.logout) await accountChanged(platform);
   } catch (error) {
     toast(error.message);
   }
@@ -3809,12 +3831,8 @@ async function init() {
     if (event.key === 'Escape' && !$('#accountMask').hidden) closeAccounts();
   });
   // 桌面端登录成功后主进程会广播，这里刷新状态并重连当前房间解锁更高清楚度
-  window.livehub?.onAccountsChanged?.(async (platform) => {
-    await loadAccounts();
-    if (state.currentRoom && state.currentRoom.platform === platform && !$('#watchPage').hidden) {
-      loadWatchRoom(state.currentRoom, { quality: player.quality });
-    }
-  });
+  window.livehub?.onAccountError?.(() => toast('账号同步失败，请检查本地存储后重试'));
+  window.livehub?.onAccountsChanged?.(accountChanged);
   $('#toggleSound').addEventListener('click', () => {
     const video = $('#watchVideo');
     player.soundUserSet = true;

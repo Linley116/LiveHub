@@ -99,6 +99,16 @@ function receivePlayback(event, payload) {
   entry.wake?.();
 }
 
+function playbackSession(roomId) {
+  return shadowWindows.get(roomId)?.generation;
+}
+
+function playbackState(roomId) {
+  const entry = shadowWindows.get(roomId);
+  if (!entry?.playback || entry.blocked || !validPage(entry) || Date.now() - entry.receivedAt > PLAYBACK_TTL) return null;
+  return !entry.playback.offline;
+}
+
 function isBlocked(roomId) {
   return shadowWindows.get(roomId)?.blocked === true;
 }
@@ -153,7 +163,7 @@ function openShadow(roomId) {
   });
   win.webContents.setAudioMuted(true);
 
-  const entry = { win, roomId: key, openedAt: Date.now(), queue: [], timer: null };
+  const entry = { win, generation: Symbol(), roomId: key, openedAt: Date.now(), queue: [], timer: null };
   shadowWindows.set(key, entry);
 
   win.webContents.on('did-fail-load', (_event, code) => {
@@ -161,6 +171,8 @@ function openShadow(roomId) {
   });
   win.webContents.on('did-start-navigation', ({ url, isSameDocument, isMainFrame }) => {
     if (!isMainFrame || isSameDocument) return;
+    if (entry.navigated) entry.generation = Symbol();
+    entry.navigated = true;
     entry.playback = null;
     if (url && /\/(?:captcha|verify|passport)(?:[/?]|$)/i.test(url)) {
       entry.blocked = true;
@@ -180,6 +192,8 @@ function recoverShadow(roomId) {
   const entry = shadowWindows.get(String(roomId));
   if (!entry || entry.blocked || entry.win.isDestroyed()) return false;
   if (entry.recovering || (entry.recoveredAt && Date.now() - entry.recoveredAt < 5000)) return false;
+  entry.generation = Symbol();
+  entry.navigated = false;
   entry.recovering = true;
   entry.recoveredAt = Date.now();
   entry.openedAt = entry.recoveredAt;
@@ -268,6 +282,8 @@ module.exports = {
   setServerPort,
   getShadows,
   getPlayback,
+  playbackSession,
+  playbackState,
   isBlocked,
   openShadow,
   closeShadow,

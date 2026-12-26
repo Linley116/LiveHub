@@ -31,7 +31,9 @@ function install() {
         u.searchParams.get('web_rid') === location.pathname.slice(1);
     } catch { return false; }
   };
-  const capture = (url, status, body) => {
+  // XHR 和 fetch 共享请求序号。旧响应只能报告访问限制，不能改写新房间状态。
+  let latest = 0;
+  const capture = (url, status, body, sequence) => {
     if (!isEnter(url)) return;
     const send = (data) => window.postMessage({
       __livehub: 'room-playback', roomId: location.pathname.slice(1), ...data,
@@ -52,9 +54,10 @@ function install() {
         messages.some(s => typeof s === 'string' && /验证|登录|风控|受限|频繁|限流|captcha|verify|denied|forbidden|rate.?limit/i.test(s))) {
       return send({ blocked: true });
     }
+    if (sequence !== latest) return;
     const room = data?.data?.[0];
     if (!room || Number(result?.status_code ?? result?.code ?? 0) !== 0) return;
-    if (room.web_rid && String(room.web_rid) !== location.pathname.slice(1)) return;
+    if (room.web_rid != null && String(room.web_rid) !== location.pathname.slice(1)) return;
     // 下播页也会预加载推荐流。仅接受本次 enter 的主记录，不取 similar_rooms。
     if (Number(room.status) === 4 && !room.stream_url) return send({ offline: true });
     if (Number(room.status) !== 2 || !room.stream_url) return;
@@ -117,7 +120,8 @@ function install() {
   XMLHttpRequest.prototype.send = function (...args) {
     const url = this.__livehubUrl || '';
     if (isEnter(url)) {
-      this.addEventListener('load', () => capture(this.responseURL, this.status, this.response), { once: true });
+      const sequence = ++latest;
+      this.addEventListener('load', () => capture(this.responseURL, this.status, this.response, sequence), { once: true });
     }
     if (url.includes(MATCH)) {
       let sent = 0;
@@ -156,8 +160,9 @@ function install() {
       const url = typeof input === 'string' ? input : (input && input.url) || '';
       const promise = origFetch.apply(this, args);
       if (isEnter(url)) {
+        const sequence = ++latest;
         promise.then(async res => {
-          if (isEnter(res.url)) capture(res.url, res.status, await res.clone().text());
+          if (isEnter(res.url)) capture(res.url, res.status, await res.clone().text(), sequence);
         }).catch(() => {});
       }
       if (!url.includes(MATCH)) return promise;

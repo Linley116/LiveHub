@@ -2,6 +2,8 @@
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pipeline } from 'node:stream/promises';
+import { randomUUID } from 'node:crypto';
+import { sessionSignal } from './lib/session.js';
 import { trace } from './lib/trace.js';
 
 const UA =
@@ -58,8 +60,16 @@ function encodeTarget(url) {
   return encodeURIComponent(url);
 }
 
+const revisions = new WeakMap();
+function playbackRevision(platform) {
+  const signal = sessionSignal(platform);
+  if (!revisions.has(signal)) revisions.set(signal, randomUUID());
+  return revisions.get(signal);
+}
+
 export function proxyURL(platform, url, extra) {
   let out = `/api/proxy?p=${platform}&u=${encodeTarget(url)}`;
+  if (!extra?.image) out += '&v=' + playbackRevision(platform);
   if (extra?.image) out += '&img=1';
   if (extra?.hasBackup) out += '&backup=1';
   if (extra?.room) out += `&r=${encodeURIComponent(extra.room)}`;
@@ -129,6 +139,9 @@ async function handleProxy(req, res, opts = {}) {
   const roomId = String(req.query.r || '');
   const streamName = String(req.query.n || '');
   const quality = req.query.b === undefined ? '' : String(req.query.b);
+  if (req.query.v && (!Object.hasOwn(REFERER, platform) || req.query.v !== playbackRevision(platform))) {
+    return res.status(410).end();
+  }
   if (!target) return res.status(400).send('missing u');
 
   let url;
@@ -160,7 +173,13 @@ async function handleProxy(req, res, opts = {}) {
 
   // 从请求发起时就监听客户端离开，连首包还没来的切台也要中断。
   const client = new AbortController();
-  res.once('close', () => client.abort());
+  const session = req.query.v ? sessionSignal(platform) : null;
+  const stop = () => { client.abort(); res.destroy(); };
+  session?.addEventListener('abort', stop, { once: true });
+  res.once('close', () => {
+    session?.removeEventListener('abort', stop);
+    client.abort();
+  });
   let upstream;
   try {
     upstream = picture
@@ -613,14 +632,26 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
   let spareUrl = null;
   let spareAt = 0;
   let prefetching = false;
+  let refreshStopped = false;
+  const requestFresh = async () => {
+    try {
+      return await refresh();
+    } catch (err) {
+      if (err.retryable === false) {
+        refreshStopped = true;
+        spareUrl = null;
+      }
+      return null;
+    }
+  };
   let lastPrefetchAt = 0;
 
   const prefetch = () => {
-    if (!refresh || prefetching || Date.now() - lastPrefetchAt < 45000) return;
+    if (refreshStopped || !refresh || prefetching || Date.now() - lastPrefetchAt < 45000) return;
     prefetching = true;
     lastPrefetchAt = Date.now();
     Promise.resolve()
-      .then(refresh)
+      .then(requestFresh)
       .then((u) => {
         if (u) { spareUrl = u; spareAt = Date.now(); log('spare_ready', {}); }
       })
@@ -643,7 +674,7 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
   const refreshUrl = async () => {
     if (!refresh) return null;
     try {
-      const next = await Promise.race([refresh(), sleep(3000).then(() => null)]);
+      const next = await Promise.race([requestFresh(), sleep(3000).then(() => null)]);
       if (next) currentUrl = next;
       return next;
     } catch {
@@ -706,6 +737,7 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
       }
 
       if (!active.alive) {
+        if (refreshStopped) break;
         const life = active.endedAt - active.startedAt;
 
         // 秒断的连接（签名失效 / CDN 并发限制 / 房间刚下播）连续出现就别无限重连
@@ -726,6 +758,7 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
         let conn;
         while (!closed) {
           const target = takeSpare() || (await refreshUrl()) || currentUrl;
+          if (refreshStopped) break;
           conn = await openFresh(target);
           if (conn || closed) break;
           fails += 1;
@@ -751,13 +784,14 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
       const age = Date.now() - active.startedAt;
       // 换线前 25 秒就把新签名备好；没有换线策略的平台也每分钟备一次，防意外断流
       if (!spareUrl && !prefetching && age > 30000 && (rotateAt <= 0 || age > rotateAt - 25000)) prefetch();
-      if (rotateAt <= 0 || rotating || Date.now() < rotateCooldown) continue;
+      if (refreshStopped || rotateAt <= 0 || rotating || Date.now() < rotateCooldown) continue;
       if (age < rotateAt) continue;
 
       rotating = true;
       const t0 = Date.now();
       try {
         const fresh = takeSpare() || (await refreshUrl());
+        if (refreshStopped) continue;
         const conn = await openFresh(fresh || currentUrl);
         if (!conn) {
           rotateCooldown = Date.now() + 5000;

@@ -3,6 +3,7 @@
 import crypto from 'node:crypto';
 import WebSocket from 'ws';
 import { CookieJar, getJSON } from '../lib/http.js';
+import { onSessionChange } from '../lib/session.js';
 import { applyAccount, cookieValue } from '../accounts.js';
 
 export const meta = {
@@ -20,7 +21,11 @@ const HEADERS = { Referer: 'https://www.douyu.com/' };
 // 2026-10 实测：wsproxy.douyu.com 的 6671 / 6673 对所有 loginreq 一律回 401000206，
 // danmuproxy.douyu.com:8501 匿名即可 LOGIN OK 并正常收弹幕。按可用性排序，失败再换下一条。
 const HOSTS = ['wss://danmuproxy.douyu.com:8501/', 'wss://wsproxy.douyu.com:6673/'];
-const jar = new CookieJar();
+let jar = new CookieJar();
+onSessionChange(platform => {
+  if (platform !== 'douyu') return;
+  jar = new CookieJar();
+});
 
 function encodeFrame(text) {
   const body = Buffer.from(`${text}\0`, 'utf8');

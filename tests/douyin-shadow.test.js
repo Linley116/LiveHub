@@ -48,6 +48,7 @@ function page() {
       x.response = JSON.stringify(response);
       x.send();
     },
+    delayed: body => { w.body = body; return w.fetch(endpoint); },
     async fetch(body) {
       w.body = JSON.stringify(body);
       await w.fetch(endpoint);
@@ -230,7 +231,7 @@ test('重复导入会重查，空响应取流与资料分别记状态，补全�
   assert.equal(saved.lastError, '');
   assert.ok(!JSON.stringify(saved).includes('private-marker'));
   assert.ok(!JSON.stringify(saved).includes(flv));
-  profile = { anchor: '新昵称', live: true };
+  profile = { platform: 'douyin', roomId: '42', anchor: '新昵称', live: true };
   const updated = await add();
   assert.equal(updated.pending, false);
   assert.equal(updated.anchor, '新昵称');
@@ -332,4 +333,15 @@ test('抖音慢加载共享有界等待，超时后新请求可再次等待，�
   shadow.closeAllShadows();
   assert.equal(await pending, null);
   assert.equal(timer, null);
+});
+
+test('同一官方页面较早发出的 fetch 晚于 XHR 完成，不得覆盖新状态', async () => {
+  const f = page();
+  const gate = Promise.withResolvers();
+  await f.delayed(gate.promise);
+  f.xhr(endpoint, { data: { data: [{ status: 4 }] } });
+  gate.resolve(JSON.stringify({ data: { data: [{ status: 2, stream_url: stream }] } }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].payload.offline, true);
 });

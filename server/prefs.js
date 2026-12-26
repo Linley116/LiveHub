@@ -3,7 +3,7 @@
 // 为什么不用 localStorage：桌面端每次启动会用随机端口加载页面，
 // 而 localStorage 是按 origin（含端口）隔离的，端口一变就等于换了个站点，
 // 偏好会全部丢失。存到数据目录里才跟端口、Electron 的用户数据位置都无关。
-import fs from 'node:fs/promises';
+import { recoverableJSON } from './lib/json-file.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -16,36 +16,20 @@ const LIMIT = 300; // 只留最近进过的房间，关注再多也不会无限�
 let cache;
 let writeQueue = Promise.resolve();
 
-async function load() {
-  try {
-    const data = JSON.parse(await fs.readFile(FILE, 'utf8'));
-    if (!data || typeof data !== 'object' || Array.isArray(data)) throw Error('偏好文件格式错误');
-    return data;
-  } catch (err) {
-    if (err.code === 'ENOENT') return {};
-    throw err;
-  }
-}
+const disk = recoverableJSON(FILE, data => data && typeof data === 'object' && !Array.isArray(data) &&
+  Object.values(data).every(item => item && typeof item === 'object' && !Array.isArray(item)), {});
 
 function read() {
   // 首次读共享同一个请求。读取失败时保留原文件，允许下次重新加载。
-  return cache ??= load().catch(err => {
+  return cache ??= disk.load().catch(err => {
     cache = undefined;
     throw err;
   });
 }
 
 async function write(all) {
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  const tmp = `${FILE}.${process.pid}.tmp`;
-  try {
-    await fs.writeFile(tmp, JSON.stringify(all, null, 2), 'utf8');
-    await fs.rename(tmp, FILE);
-    cache = all;
-  } catch (err) {
-    await fs.unlink(tmp).catch(() => {});
-    throw err;
-  }
+  await disk.write(all);
+  cache = all;
 }
 
 export async function listPrefs() {
