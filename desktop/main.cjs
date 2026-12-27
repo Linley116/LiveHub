@@ -472,6 +472,7 @@ async function createWindow(port) {
     },
   });
 
+  require('./minimized-playback.cjs').bindMinimizedPlayback(mainWindow);
   mainWindow.once('ready-to-show', () => mainWindow.show());
 
   // 站外链接交给系统浏览器，不在应用里乱开窗

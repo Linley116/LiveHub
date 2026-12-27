@@ -45,7 +45,12 @@ async function run() {
   const server = site.listen(0, '127.0.0.1');
   await new Promise(resolve => server.once('listening', resolve));
   const origin = 'http://127.0.0.1:' + server.address().port;
-  const win = new BrowserWindow({ show: false, webPreferences: { partition: 'session-bench', offscreen: true, backgroundThrottling: false } });
+  // --inactive 使用普通的非活动窗口复核首帧超时，保留系统的后台节流。
+  const inactive = process.argv.includes('--inactive');
+  const win = new BrowserWindow({
+    show: false, focusable: !inactive,
+    webPreferences: { partition: 'session-bench', offscreen: !inactive, backgroundThrottling: inactive },
+  });
   const wc = win.webContents;
   wc.session.webRequest.onBeforeRequest(({ url }, done) => {
     done({ cancel: new URL(url).origin !== origin && !url.startsWith('data:') });
@@ -53,6 +58,7 @@ async function run() {
   const js = code => wc.executeJavaScript(code, true);
   let paints = 0;
   wc.on('paint', () => paints++);
+  if (inactive) win.showInactive();
   await win.loadURL(origin);
   url = await js('(' + clip + ')()');
   const counts = { attempts: 0, success: 0, failure: 0, timeout: 0, cancelled: 0 };
@@ -70,11 +76,20 @@ async function run() {
       if (await js('document.querySelector("video")?.error != null || document.querySelector("#playerMessage").classList.contains("is-error")')) break;
       await wait(20);
     }
-    if (samples.length === before) console.log('diagnosis', paints, await js(`(() => {
-      const v = document.getElementById('watchVideo');
-      return [document.hidden, v.readyState, v.currentTime, v.paused, v.ended, v.error?.code,
-        v.getVideoPlaybackQuality().totalVideoFrames, !!player.firstFrameSession];
-    })()`));
+    if (inactive || samples.length === before) {
+      const snapshot = await js(`(() => {
+        const v = document.getElementById('watchVideo');
+        const q = v.getVideoPlaybackQuality();
+        return {
+          hidden: document.hidden, focused: document.hasFocus(), ready: v.readyState,
+          time: v.currentTime, paused: v.paused, ended: v.ended, error: v.error?.code ?? null,
+          total: q.totalVideoFrames, dropped: q.droppedVideoFrames,
+          decoded: v.webkitDecodedFrameCount ?? null, presented: player.frameStats?.presented ?? null,
+          pending: !!player.firstFrameSession,
+        };
+      })()`);
+      console.log('diagnosis', JSON.stringify({ index: i, recorded: samples.length > before, ...snapshot }));
+    }
     if (samples.length > before) counts.success++;
     else if (Date.now() >= end) counts.timeout++;
     else counts.failure++;
@@ -90,7 +105,7 @@ async function run() {
   }
   console.log('session', JSON.stringify(counts));
   console.log('frames', JSON.stringify(samples.map(({prepMs,resolveMs,waitMs,totalMs}) => [prepMs,resolveMs,waitMs,totalMs])));
-  assert.ok(paints > 0);
+  if (!inactive) assert.ok(paints > 0);
   assert.ok(samples.every(s => s.method === 'rvfc'));
   assert.equal(counts.success, 6);
   assert.equal(samples.length, 6);

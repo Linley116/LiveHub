@@ -87,6 +87,7 @@ async function verify(win, js) {
     }
     return true;
   })()`, 'player clipped during sidebar transition');
+  await check('!document.getElementById("watchPlayer").style.willChange', 'player layer retained');
   await js('stopWatchRoom();true');
   await wait(300);
   wc.debugger.attach('1.3');
@@ -98,12 +99,36 @@ async function verify(win, js) {
   await wait(50);
   await check('hubMotion.reduced && !document.getAnimations().length && !document.getElementById("accountMask").hidden', 'reduced motion');
   await js('document.getElementById("closeAccounts").click();document.getElementById("railToggle").click()');
+  // 模拟流的尺寸变化。用真实布局验证宽度受限、高度受限和竖屏三种情形。
+  const fitsPlayer = `(() => {
+    const stage = document.getElementById('watchPlayer');
+    const video = document.getElementById('watchVideo');
+    const column = stage.parentElement;
+    try {
+      for (const [w,h] of [[1920,1080], [1080,1920], [960,544], [0,0]]) {
+        Object.defineProperties(video, {
+          videoWidth: { configurable: true, value: w },
+          videoHeight: { configurable: true, value: h },
+        });
+        video.dispatchEvent(new Event('resize'));
+        const ratio = w && h ? w / h : 16 / 9;
+        const expected = innerWidth > 900 ? Math.min(column.clientWidth, column.clientHeight * ratio) : column.clientWidth;
+        if (Math.abs(stage.offsetWidth - expected) > 1 ||
+            Math.abs(stage.offsetHeight - stage.offsetWidth / ratio) > 1.5) return false;
+      }
+      return true;
+    } finally {
+      delete video.videoWidth;
+      delete video.videoHeight;
+      video.dispatchEvent(new Event('resize'));
+    }
+  })()`;
   const fits = `document.documentElement.scrollWidth <= innerWidth &&
     ['.catalog','.watch-page','.watch-player','.player-bar','.catalog-tools','.footer-row'].every(s=>{
       const node=document.querySelector(s);
       return node && node.scrollWidth <= node.clientWidth + 1;
     })`;
-  for (const width of [320, 390, 720, 721, 820, 1024, 1280, 1550]) {
+  for (const width of [320, 390, 720, 721, 820, 900, 901, 1024, 1280, 1550]) {
     win.setContentSize(width, 790);
     await wait(100);
     for (const theme of ['dark', 'light']) {
@@ -112,6 +137,7 @@ async function verify(win, js) {
       await js('enterWatchRoom(state.rooms[0]);true');
       await wait(90);
       await check(fits+' && document.getElementById("watchPlayer").offsetHeight > 0', 'watch overflow '+width);
+      await check(fitsPlayer, 'player geometry '+width+' '+theme);
       await js('stopWatchRoom();true');
     }
   }
@@ -126,7 +152,7 @@ async function verify(win, js) {
       new Set(nodes.map(node => node.style.top)).size === nodes.length;
   })()`, 'static comments');
   wc.debugger.detach();
-  console.log('motion checks passed: last cover, reversal, reduced motion, static comments, 8 widths × 2 themes × 2 pages');
+  console.log('motion checks passed: last cover, reversal, reduced motion, static comments, 10 widths × 2 themes × 2 pages, 4 video sizes');
 }
 
 async function run() {

@@ -14,6 +14,7 @@ function scene() {
   const animations = [];
   class Element {
     left = 0;
+    style = {};
     getBoundingClientRect() {
       return { left: this.left, width: 80, top: 10, bottom: 90 };
     }
@@ -73,4 +74,29 @@ test('侧栏切换时从播放器原有的中心和大小开始过渡', () => {
   finish();
   assert.equal(animations[0].from.translate, '120px 5px');
   assert.equal(animations[0].from.scale, [800 / 960, 450 / 540].join(' '));
+});
+
+test('播放器合成提示仅保留到动画结束，反向、隐藏和取消都可回收', () => {
+  const { motion, node, animations, listeners } = scene();
+  node.id = 'watchPlayer';
+  node.getBoundingClientRect = () => ({ left: node.left, top: 20, width: 800, height: 450, bottom: 470 });
+  const move = left => {
+    const finish = motion.capture([node]);
+    node.left = left;
+    finish();
+  };
+  move(100);
+  assert.equal(node.style.willChange, 'transform');
+  move(0);
+  animations[0].oncancel();
+  assert.equal(node.style.willChange, 'transform');
+  animations[1].onfinish();
+  assert.equal(node.style.willChange, '');
+  move(100);
+  listeners.visibilitychange();
+  assert.ok(animations[2].cancelled);
+  assert.equal(node.style.willChange, '');
+  move(0);
+  animations[3].oncancel();
+  assert.equal(node.style.willChange, '');
 });

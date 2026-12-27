@@ -89,6 +89,7 @@ function installFakeHls(env) {
 }
 
 function createFixture({
+  livehub,
   online = true,
   hasRvfc = true,
   hasPlaybackQuality = true,
@@ -171,6 +172,7 @@ function createFixture({
   });
 
   const win = Object.assign(new EventTarget(), {
+    livehub,
     matchMedia: () => ({ matches: false, addEventListener() {} }),
   });
   const nav = { onLine: online };
@@ -1103,4 +1105,67 @@ test('隐藏时已排定的画面停滞重试等待前台，期间手动暂停�
   await f.advanceBy(30_000);
   assert.equal(f.player.userPaused, true);
   assert.equal(f.resolveCalls().length, 1);
+});
+
+test('最小化解除节流后页面即使报告可见也不会重启探针和弹幕', async () => {
+  let minimize;
+  const f = createFixture({
+    livehub: { onMinimized(fn) { minimize = fn; } },
+    onFetch: async url => jsonResponse(url.startsWith('/api/resolve')
+      ? { live: true, streams: [{ type: 'flv', url: '/mock.flv' }] } : {}),
+  });
+  installFakeFlv(f.env);
+  await f.enterWatchRoom(makeRoom());
+  await f.flush();
+  f.emitFrame();
+  f.player.overlay = true;
+  minimize(true);
+  setHidden(f, true);
+  setHidden(f, false);
+  assert.equal(f.frames.size, 0);
+  assert.equal(f.env.pushDanmaku({ content: 'hidden' }), null);
+  minimize(false);
+  minimize(false);
+  assert.equal(f.frames.size, 1);
+  assert.equal(f.resolveCalls().length, 1);
+});
+
+test('静音 FLV 恢复只追回可证实的积压，保留原缓冲且不跨会话跳播', async () => {
+  for (const [scenario, expected] of [
+    ['lag', 20], ['small-growth', 14], ['normal-clock', 20],
+    ['paused', 14], ['other-session', 14], ['sound', 14],
+    ['seeking', 14], ['gap', 14], ['thin', 18], ['limited-growth', 16],
+  ]) {
+    let minimize;
+    const f = createFixture({
+      livehub: { onMinimized(fn) { minimize = fn; } },
+      onFetch: async url => jsonResponse(url.startsWith('/api/resolve')
+        ? { live: true, streams: [{ type: 'flv', url: '/mock.flv' }] } : {}),
+    });
+    installFakeFlv(f.env);
+    await f.enterWatchRoom(makeRoom());
+    await f.flush();
+    f.emitFrame();
+    const video = f.video;
+    let edge = scenario === 'thin' ? 11 : 15;
+    Object.assign(video, {
+      currentTime: 10, paused: false, readyState: 4, muted: scenario !== 'sound', volume: 1,
+      buffered: { length: 1, start: () => 0, end: () => edge },
+    });
+    if (scenario === 'lag') { video.paused = true; f.player.phase = 'playing'; }
+    minimize(true);
+    await f.advanceBy(10_000);
+    video.currentTime = scenario === 'normal-clock' ? 20 : 14;
+    edge = ({ 'small-growth': 20, 'limited-growth': 21, thin: 21, 'normal-clock': 31 })[scenario] ?? 26;
+    if (scenario === 'paused') f.player.userPaused = video.paused = true;
+    if (scenario === 'seeking') video.seeking = true;
+    if (scenario === 'other-session') f.player.playSeq++;
+    if (scenario === 'gap') video.buffered.start = () => 18;
+    minimize(false);
+    minimize(false);
+    assert.equal(video.currentTime, expected, scenario);
+    assert.equal(video.playbackRate, 1);
+    assert.equal(f.resolveCalls().length, 1);
+    f.stopWatchRoom();
+  }
 });
