@@ -3079,6 +3079,45 @@ function flvLoaderFor(engineSignal, onProcessingError) {
   };
 }
 
+// 虎牙桌面端静音起播先等可播，再对齐窗口刷新。遮挡或未收到
+// canplay 时仍按有界等待启动，避免在后台依赖 rAF。
+function alignHuyaStart(video, signal, ready) {
+  if (!IS_DESKTOP || state.currentRoom?.platform !== 'huya' || !video.muted ||
+      isDocumentHidden() || typeof cancelAnimationFrame !== 'function') return ready;
+
+  const autoplay = video.autoplay;
+  let frame, timer, done = false;
+  video.autoplay = false;
+  function cleanup() {
+    done = true;
+    if (frame != null) cancelAnimationFrame(frame);
+    clearTimeout(timer);
+    video.removeEventListener('canplay', schedule);
+  }
+  function start() {
+    if (done || signal.aborted) return;
+    cleanup();
+    ready();
+  }
+  function schedule() {
+    if (done || frame != null) return;
+    if (isDocumentHidden() || !video.muted || !video.paused) return start();
+    clearTimeout(timer);
+    timer = setTimeout(start, 50);
+    frame = requestAnimationFrame(start);
+  }
+  signal.addEventListener('abort', () => {
+    cleanup();
+    video.autoplay = autoplay;
+  }, { once: true });
+  video.addEventListener('canplay', schedule, { once: true });
+  return () => {
+    if (done || timer != null) return;
+    if (video.readyState >= 3) schedule();
+    else timer = setTimeout(start, 500);
+  };
+}
+
 function attachStream(stream, video, signal) {
   const ready = () => {
     if (signal.aborted || player.userPaused || player.needsReconnect) return;
@@ -3179,7 +3218,7 @@ function attachStream(stream, video, signal) {
       liveBufferLatencyChasing: false,
     });
     player.flv = flv;
-    flv.on(mpegts.Events.MEDIA_INFO, ready);
+    flv.on(mpegts.Events.MEDIA_INFO, alignHuyaStart(video, signal, ready));
     flv.on(mpegts.Events.ERROR, (errorType, errorDetail) => {
       if (signal.aborted || player.userPaused) return;
       const networkType = mpegts.ErrorTypes?.NETWORK_ERROR || 'NetworkError';

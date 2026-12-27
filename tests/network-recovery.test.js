@@ -990,3 +990,75 @@ test('暂停、后台、手动切换、跨段缓冲、HLS 和离线不触发恢�
     assert.equal(f.video.currentTime, 27);
   }
 });
+
+test('虎牙桌面静音起播等可播后对齐一次刷新，超时或切台不重复播放', async () => {
+  for (const mode of ['frame', 'timeout', 'abort', 'no-canplay']) {
+    const f = createFixture({ isDesktop: true });
+    const { video, state, env } = f;
+    state.currentRoom = { platform: 'huya' };
+    const ctrl = new AbortController();
+    let callback, starts = 0;
+    env.requestAnimationFrame = fn => { callback = fn; return 1; };
+    env.cancelAnimationFrame = () => {};
+    Object.assign(video, { autoplay: true, paused: true, readyState: 0 });
+    const info = env.alignHuyaStart(video, ctrl.signal, () => starts++);
+    assert.equal(video.autoplay, false);
+    info();
+    if (mode !== 'no-canplay') {
+      video.readyState = 3;
+      video.dispatchEvent(new Event('canplay'));
+      info();
+    }
+    assert.equal(starts, 0);
+    if (mode === 'abort') ctrl.abort();
+    if (mode === 'frame') {
+      callback();
+      assert.equal(starts, 1);
+    } else {
+      await f.advanceBy(mode === 'no-canplay' ? 500 : 50);
+      assert.equal(starts, mode === 'abort' ? 0 : 1);
+    }
+    callback?.();
+    video.dispatchEvent(new Event('canplay'));
+    await f.advanceBy(1000);
+    assert.equal(starts, mode === 'abort' ? 0 : 1);
+    ctrl.abort();
+    assert.equal(video.autoplay, true);
+  }
+});
+
+test('非桌面、其他平台、有声或后台起播沿用原路径', () => {
+  for (const mode of ['web', 'other', 'sound', 'hidden']) {
+    const f = createFixture({ isDesktop: mode !== 'web' });
+    f.state.currentRoom = { platform: mode === 'other' ? 'douyu' : 'huya' };
+    f.video.muted = mode !== 'sound';
+    f.env.document.hidden = mode === 'hidden';
+    f.env.cancelAnimationFrame = () => {};
+    const ready = () => {};
+    assert.equal(f.env.alignHuyaStart(f.video, new AbortController().signal, ready), ready);
+  }
+});
+
+test('虎牙等首个刷新期间用户暂停或离开，不被迟到的媒体事件拉起', async () => {
+  for (const leave of [false, true]) {
+    const f = createFixture({ isDesktop: true });
+    const engines = installFakeFlv(f.env);
+    let callback;
+    f.env.requestAnimationFrame = fn => { callback = fn; return 1; };
+    f.env.cancelAnimationFrame = () => {};
+    f.state.currentRoom = { key: 'huya:1', platform: 'huya' };
+    f.video.autoplay = true;
+    await f.playStream({ type: 'flv', url: '/sample.flv' });
+    engines[0].emit('media_info');
+    assert.equal(f.video.autoplay, false);
+    assert.equal(f.video.playCalls, 0);
+    if (leave) f.stopWatchRoom();
+    else f.player.userPaused = true;
+    callback();
+    engines[0].emit('media_info');
+    await f.advanceBy(550);
+    assert.equal(f.video.playCalls, 0);
+    if (!leave) f.stopWatchRoom();
+    assert.equal(f.video.autoplay, true);
+  }
+});
