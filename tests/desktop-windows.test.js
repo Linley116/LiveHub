@@ -15,7 +15,7 @@ function fixture() {
   class Window extends EventEmitter {
     constructor() {
       super();
-      this.webContents = Object.assign(new EventEmitter(), { setWindowOpenHandler() {} });
+      this.webContents = Object.assign(new EventEmitter(), { ipc: new EventEmitter(), setWindowOpenHandler() {} });
       windows.push(this);
     }
     destroy() { this.close(); }
@@ -31,6 +31,7 @@ function fixture() {
       clearStorageData: async () => releases.push(partition),
       clearCache: async () => releases.push('cache'),
     }) } },
+    './minimized-playback.cjs': require('../desktop/minimized-playback.cjs'),
     './shadow.cjs': { closeAllShadows: () => releases.push('shadow') },
     './sender.cjs': { closeSender: platform => releases.push(platform), closeAllSenders: () => releases.push('sender') },
   };
@@ -164,4 +165,70 @@ test('服务端删除失败时桌面端不报告成功，不清空分区', async
   env.fetch = async () => ({ ok: false });
   await assert.rejects(logout('huya'), /退出失败/);
   assert.deepEqual(releases, ['huya']);
+});
+
+test('只有最小化主窗口的静音播放解除节流，暂停、恢复、重载、崩溃均归还', async () => {
+  const f = fixture();
+  await f.createWindow(0);
+  const win = f.windows[0];
+  const wc = win.webContents;
+  const changes = [], notices = [];
+  Object.assign(wc, {
+    mainFrame: {}, isDestroyed: () => false,
+    send: (channel, value) => notices.push([channel, value]),
+    setBackgroundThrottling: value => changes.push(value),
+  });
+  const report = (active, senderFrame = wc.mainFrame) =>
+    wc.ipc.emit('livehub:silent-playback', { senderFrame }, active);
+  win.emit('minimize');
+  report(true, {});
+  assert.deepEqual(changes, []);
+  report(true);
+  report(true);
+  report(false);
+  report(true);
+  win.emit('restore');
+  assert.deepEqual(changes, [false, true, false, true]);
+  assert.deepEqual(notices, [['livehub:minimized', true], ['livehub:minimized', false]]);
+  changes.length = 0;
+  win.emit('minimize');
+  wc.emit('did-navigate');
+  wc.emit('did-finish-load');
+  assert.deepEqual(notices.at(-1), ['livehub:minimized', true]);
+  report(true);
+  wc.emit('render-process-gone');
+  assert.deepEqual(changes, [false, true, false, true]);
+});
+
+test('预加载仅传递主视频静音播放的状态变化，零音量、结束和错误也处理', () => {
+  const events = new EventEmitter();
+  const reports = [];
+  const ipcRenderer = { send: (...args) => reports.push(args) };
+  const contextBridge = { exposeInMainWorld() {} };
+  runInNewContext(readFileSync(new URL('../desktop/preload.cjs', import.meta.url), 'utf8'), {
+    require: () => ({ ipcRenderer, contextBridge }), process,
+    document: { addEventListener: (type, fn, capture) => {
+      assert.equal(capture, true);
+      events.on(type, fn);
+    } },
+  });
+  const target = { id: 'other', muted: true, volume: 1, paused: false };
+  function emit(type, patch) {
+    Object.assign(target, patch);
+    events.emit(type, { target });
+  }
+  emit('play', {});
+  emit('volumechange', { id: 'watchVideo', paused: true });
+  assert.deepEqual(reports, []);
+  emit('play', { paused: false });
+  emit('volumechange', { volume: 0, muted: false });
+  emit('volumechange', { volume: 0.5 });
+  emit('volumechange', { volume: 0 });
+  emit('pause', { paused: true });
+  emit('play', { paused: false });
+  emit('ended', { ended: true });
+  emit('play', { ended: false });
+  emit('error', { error: {} });
+  assert.deepEqual(reports, [true, false, true, false, true, false, true, false]
+    .map(value => ['livehub:silent-playback', value]));
 });

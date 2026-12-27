@@ -2189,7 +2189,48 @@ function handleNetworkOnline() {
   reconnectLiveStream(reason, { force: true });
 }
 
+let desktopMinimized = false;
+
+// 部分系统在最小化过渡中仍会短暂停住静音视频。只追回这次新增的延迟，
+// 同时要求媒体时钟落后、同一连续缓冲区变厚，避免将正常预载当成积压。
+function trackMinimizedPlayback(minimized) {
+  const st = player.stallState;
+  if (!st) return;
+  const start = st.minimizedSample;
+  st.minimizedSample = null;
+  const v = st.video;
+  // Chromium 隐藏静音视频时也可能设置 paused。用户暂停看播放意图和会话序号。
+  if (!player.flv || st.signal?.aborted || player.userPaused || player.autoplayBlocked ||
+      player.needsReconnect || player.resolving || (v.paused && player.phase !== 'playing') ||
+      v.ended || v.seeking || v.readyState < 3 || v.playbackRate !== 1 ||
+      (!v.muted && v.volume > 0) || !v.buffered.length) return;
+  const last = v.buffered.length - 1;
+  const time = v.currentTime;
+  if (v.buffered.start(last) > time) return;
+  const depth = v.buffered.end(last) - time;
+  const now = monotonicNow();
+  if (minimized) {
+    if (depth > 0) st.minimizedSample = { time, depth, now, seq: player.playSeq };
+    return;
+  }
+  if (!start || start.seq !== player.playSeq || time < start.time) return;
+  const lost = (now - start.now) / 1000 - (time - start.time);
+  const excess = depth - Math.max(3, start.depth);
+  const advance = Math.min(lost, excess);
+  if (advance >= 1.5) {
+    v.currentTime = time + advance;
+    player.lastTime = v.currentTime;
+  }
+}
+
 function bindPlaybackRecovery() {
+  window.livehub?.onMinimized?.(minimized => {
+    if (desktopMinimized === minimized) return;
+    desktopMinimized = minimized;
+    trackMinimizedPlayback(minimized);
+    handlePlaybackVisibility();
+    if (minimized) flushAllRoomPrefs();
+  });
   window.addEventListener('offline', handleNetworkOffline);
   window.addEventListener('online', handleNetworkOnline);
   if (typeof document?.addEventListener === 'function') {
@@ -2301,7 +2342,7 @@ const STALL_RECOVERY_MAX_GAP_MS = 1_500; // 容许低帧率及采样抖动，超
 const STALL_RECOVERY_ADVANCE_S = 1.0;  // 持续恢复需播放时间稳定推进
 
 function isDocumentHidden() {
-  return typeof document !== 'undefined' && (document.hidden || document.visibilityState === 'hidden');
+  return desktopMinimized || (typeof document !== 'undefined' && (document.hidden || document.visibilityState === 'hidden'));
 }
 
 function readRenderedVideoFrames(video) {

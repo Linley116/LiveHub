@@ -1,7 +1,26 @@
 // 桌面端桥：只暴露登录/退出/同步账号这几件事，不开任何 Node 能力。
 const { contextBridge, ipcRenderer } = require('electron');
 
+// 只上报主播放器的静音播放状态，不向页面开放调度控制权限。
+let silentPlayback = false;
+function syncSilentPlayback({ target: video }) {
+  if (video.id !== 'watchVideo') return;
+  const active = !video.paused && !video.ended && !video.error &&
+    (video.muted || video.volume === 0);
+  if (active === silentPlayback) return;
+  silentPlayback = active;
+  ipcRenderer.send('livehub:silent-playback', active);
+}
+for (const event of ['play', 'pause', 'volumechange', 'ended', 'emptied', 'error']) {
+  document.addEventListener(event, syncSilentPlayback, true);
+}
+
 contextBridge.exposeInMainWorld('livehub', {
+  onMinimized(handler) {
+    const listener = (_, value) => handler(value === true);
+    ipcRenderer.on('livehub:minimized', listener);
+    return () => ipcRenderer.removeListener('livehub:minimized', listener);
+  },
   isDesktop: true,
   electron: process.versions.electron,
   chrome: process.versions.chrome,
