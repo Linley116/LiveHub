@@ -134,7 +134,9 @@ export async function getText(url, opts = {}) {
     throw new HttpError(`读取响应失败：${err.message}`, res.status, '');
   }
   currentSignal();
-  if (!res.ok) throw new HttpError(`HTTP ${res.status}`, res.status, text.slice(0, 300));
+  if (!res.ok || (opts.expectedStatus != null && res.status !== opts.expectedStatus)) {
+    throw new HttpError(`HTTP ${res.status}`, res.status, text.slice(0, 300));
+  }
   return text;
 }
 

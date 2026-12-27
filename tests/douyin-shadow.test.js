@@ -1,3 +1,4 @@
+import douyinMedia from '../server/lib/douyin-media.cjs';
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
@@ -36,7 +37,7 @@ function page() {
   };
   runInNewContext(source('shadow-preload.cjs'), {
     window: w, document, process: { argv: ['--livehub-room=42'] },
-    require: name => name === 'electron' ? electron : {},
+    require: name => name === 'electron' ? electron : name.endsWith('douyin-media.cjs') ? douyinMedia : {},
   });
   return {
     sent,
@@ -344,4 +345,209 @@ test('同一官方页面较早发出的 fetch 晚于 XHR 完成，不得覆盖�
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.sent.length, 1);
   assert.equal(f.sent[0].payload.offline, true);
+});
+
+test('桌面 SDK 与直接接口共用解析规则，未知档位仍受主进程 CDN 校验', async () => {
+  const f = page();
+  const { shadow, emit } = desktop();
+  try {
+    const stream_data = JSON.stringify({ data: {
+      future: { main: { flv, hls, secret: 'private-marker' } },
+      other: { main: { flv: 'https://example.invalid/live' } },
+    } });
+    f.xhr(endpoint, { data: { data: [{ status: 2, stream_url: { live_core_sdk_data: { pull_data: { stream_data } } } }] } });
+    assert.equal(f.sent.length, 1);
+    assert.ok(!JSON.stringify(f.sent).includes('private-marker'));
+    emit(f.sent[0].payload);
+    const { fromDesktopPlayback } = await import('../server/resolvers/douyin.js');
+    const data = await fromDesktopPlayback(shadow, '42');
+    assert.deepEqual(data.streams.map(s => [s.quality, s.type]), [['future', 'flv'], ['future', 'hls']]);
+    f.xhr(endpoint, { data: { data: [{ status: 2, stream_url: { hls_pull_url: hls } }] } });
+    emit(f.sent[1].payload);
+    assert.deepEqual((await fromDesktopPlayback(shadow, '42')).streams.map(s => s.type), ['hls']);
+  } finally { shadow.closeAllShadows(); }
+});
+
+test('抖音到期和强制重试都不能复用旧地址，冷却期、受限和退出不重复打开', async () => {
+  const { shadow, entry, emit } = desktop();
+  let loads = 0;
+  entry.win.loadURL = async () => { loads++; };
+  emit(stream);
+  shadow.preparePlayback('42', false);
+  assert.equal(loads, 0);
+  entry.receivedAt -= 31_000;
+  shadow.preparePlayback('42', false);
+  assert.equal(loads, 1);
+  assert.equal(entry.playback, null);
+  await new Promise(resolve => setImmediate(resolve));
+  emit(stream);
+  shadow.preparePlayback('42', true);
+  assert.equal(entry.playback, null);
+  assert.equal(loads, 1);
+  entry.recoveredAt = 0;
+  emit(stream);
+  shadow.preparePlayback('42', true);
+  assert.equal(loads, 2);
+  assert.equal(entry.playback, null);
+  emit({ blocked: true });
+  shadow.preparePlayback('42', true);
+  shadow.closeAllShadows();
+  shadow.preparePlayback('42', true);
+  assert.equal(loads, 2);
+});
+
+test('桌面手动重连只采纳重载后的同房间地址，页面代次在解析前确定', async t => {
+  const { startServer } = await import('../server/index.js');
+  const { PLATFORMS } = await import('../server/resolvers/index.js');
+  const { shadow, entry, emit } = desktop();
+  const { server, port } = await startServer({ port: 0, douyinShadow: shadow });
+  t.after(() => { shadow.closeAllShadows(); server.close(); });
+  t.mock.method(PLATFORMS.douyin, 'resolve', async () => {
+    throw Object.assign(new Error('模拟空正文'), { code: 'DOUYIN_EMPTY_RESPONSE', retryable: false });
+  });
+  emit(stream);
+  const updated = flv.replace('mock', 'renewed');
+  let loads = 0;
+  entry.win.loadURL = async () => {
+    loads++;
+    setImmediate(() => emit({ flv_pull_url: { HD1: updated } }));
+  };
+  const result = await (await fetch('http://127.0.0.1:' + port + '/api/resolve?platform=douyin&room=42&fresh=1')).json();
+  assert.equal(loads, 1);
+  assert.equal(result.streams.length, 1);
+  assert.equal(new URL(result.streams[0].url, origin).searchParams.get('u'), updated);
+});
+
+test('桌面快速取流只接受当前页面新鲜在播状态，拒绝旧缓存、跨房和下播', () => {
+  const { shadow, entry, emit } = desktop();
+  emit(stream);
+  assert.equal(shadow.recentLive('42').flv_pull_url.HD1, flv);
+  assert.equal(shadow.recentLive('43'), null);
+  entry.receivedAt -= 11_000;
+  assert.equal(shadow.playbackState('42'), true);
+  assert.equal(shadow.recentLive('42'), null);
+  emit(stream);
+  entry.win.url = origin + '/43';
+  assert.equal(shadow.recentLive('42'), null);
+  entry.win.url = origin + '/42';
+  emit({ offline: true });
+  assert.equal(shadow.recentLive('42'), null);
+  emit(stream);
+  assert.ok(shadow.recentLive('42'));
+  emit({ blocked: true });
+  assert.equal(shadow.recentLive('42'), null);
+  shadow.closeAllShadows();
+});
+
+test('退避监听只因可用直播、受限或会话失效唤醒，清理后不会再通知', () => {
+  for (const reason of ['live', 'restricted', 'close', 'reload']) {
+    const { shadow, entry, emit } = desktop();
+    let count = 0;
+    const off = shadow.watchLive('42', () => { count++; });
+    emit({ offline: true });
+    emit({ roomId: '43', ...stream });
+    assert.equal(count, 0);
+    if (reason === 'live') emit(stream);
+    if (reason === 'restricted') emit({ blocked: true });
+    if (reason === 'close') shadow.closeShadow('42');
+    if (reason === 'reload') shadow.recoverShadow('42');
+    assert.equal(count, 1);
+    off();
+    assert.equal(entry.listeners.size, 0);
+    shadow.closeAllShadows();
+    assert.equal(count, 1);
+  }
+});
+
+test('桌面页面不把数组或布尔值当成在播状态或成功码，也不读取推荐流', () => {
+  const f = page();
+  const room = { status: 2, stream_url: stream };
+  f.xhr(endpoint, { data: { data: [{ ...room, web_rid: ['42'] }] } });
+  f.xhr(endpoint, { data: { data: { 0: room } } });
+  f.xhr(endpoint, { status_code: false, data: { data: [room] } });
+  f.xhr(endpoint, { data: { data: [{ ...room, status: [2] }] } });
+  f.xhr(endpoint, { data: { data: [{ status: 4 }], similar_rooms: [room] } });
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].payload.offline, true);
+  assert.equal(f.sent[0].payload.flv_pull_url, undefined);
+});
+
+for (const [action, code] of [
+  ['开播', null], ['关闭', 'ROOM_CHANGED'], ['重载', 'ROOM_CHANGED'],
+  ['限制', 'DOUYIN_ACCESS_DENIED'], ['退出账号', 'SESSION_CHANGED'],
+]) {
+  test('首次空白后等待页面期间' + action + '，本轮最多一次进房请求且释放监听', { timeout: 3000 }, async t => {
+    const { resolveCached } = await import('../server/room-service.js');
+    const { invalidateSession } = await import('../server/lib/session.js');
+    const { shadow, entry, emit } = desktop();
+    t.after(() => shadow.closeAllShadows());
+    const started = Promise.withResolvers();
+    const watch = shadow.watchLive;
+    shadow.watchLive = (...args) => {
+      const off = watch(...args);
+      started.resolve();
+      return off;
+    };
+    let requests = 0;
+    t.mock.method(globalThis, 'fetch', async url => {
+      if (new URL(url).pathname.includes('/webcast/')) requests++;
+      return new Response('');
+    });
+    const pending = resolveCached('douyin', '42', {}, false, shadow, {});
+    await started.promise;
+    if (action === '关闭') shadow.closeShadow('42');
+    if (action === '重载') shadow.recoverShadow('42');
+    if (action === '限制') emit({ blocked: true });
+    if (action === '退出账号') invalidateSession('douyin');
+    emit(stream);
+    if (code) await assert.rejects(pending, { code });
+    else {
+      const data = await pending;
+      assert.equal(data.roomId, '42');
+      assert.equal(data.streams[0].url, flv);
+    }
+    assert.equal(requests, 1);
+    assert.equal(entry.listeners.size, 0);
+  });
+}
+
+test('页面预算从开窗计算，超时、页面已有状态和时钟回拨不延长退避', () => {
+  let now = 10000;
+  const { shadow, entry, emit } = desktop(null, { Date: { now: () => now } });
+  assert.equal(shadow.liveWaitMs('42'), 2400);
+  now += 400;
+  assert.equal(shadow.liveWaitMs('42'), 2000);
+  now += 2000;
+  assert.equal(shadow.liveWaitMs('42'), 0);
+  now = entry.openedAt - 1;
+  assert.equal(shadow.liveWaitMs('42'), 0);
+  now = entry.openedAt + 1;
+  emit({ offline: true });
+  assert.equal(shadow.liveWaitMs('42'), 0);
+  shadow.closeAllShadows();
+  assert.equal(shadow.liveWaitMs('42'), 0);
+});
+
+test('接口空白后页面没有出流，只等一次剩余窗口，随后重试仍能确认下播', async t => {
+  const { resolveCached } = await import('../server/room-service.js');
+  const { shadow, entry } = desktop();
+  t.after(() => shadow.closeAllShadows());
+  let enters = 0;
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (new URL(url).pathname.includes('/webcast/') && ++enters === 2) {
+      return Response.json({ data: { data: [{ web_rid: '42', status: 4 }] } });
+    }
+    return new Response('');
+  });
+  const waits = [];
+  t.mock.method(globalThis, 'setTimeout', (fn, delay) => {
+    waits.push(delay);
+    queueMicrotask(fn);
+  });
+  shadow.liveWaitMs = () => 2100;
+  const result = await resolveCached('douyin', '42', {}, false, shadow, {});
+  assert.equal(result.live, false);
+  assert.deepEqual(waits, [2100]);
+  assert.equal(enters, 2);
+  assert.equal(entry.listeners.size, 0);
 });

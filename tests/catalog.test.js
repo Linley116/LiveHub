@@ -92,7 +92,7 @@ test('本地 API 合并重复刷新与解析，区分画质、强制重连，卡
     await delay(25);
     if (opts.metadataOnly) catalog++;
     else playback++;
-    return { platform: 'huya', roomId, title: '开播', live: true, streams: opts.metadataOnly ? [] : [{ url: 'https://example.invalid/demo.flv' }] };
+    return { platform: 'huya', roomId, title: '开播', live: true, streams: opts.metadataOnly ? [] : [{ type: 'flv', url: 'https://example.invalid/demo.flv' }] };
   });
   const api = async (route, body) => {
     const res = await nativeFetch('http://127.0.0.1:' + port + '/api/' + route, body && {

@@ -1,4 +1,5 @@
 // 抖音直播解析：web/enter 接口，流地址在 stream_url 里。
+import { extractStreams } from './douyin-streams.js';
 import { assertRoom } from '../lib/room-identity.js';
 import { CookieJar, getText, request } from '../lib/http.js';
 import { onSessionChange } from '../lib/session.js';
@@ -32,17 +33,6 @@ const ENTER_PARAMS = {
   browser_platform: 'MacIntel',
   browser_name: 'Chrome',
   browser_version: '131.0.0.0',
-};
-
-const QUALITY_LABEL = {
-  ORIGIN: '原画',
-  FULL_HD1: '原画',
-  HD1: '高清',
-  SD1: '标清',
-  SD2: '标清 2',
-  LD1: '流畅',
-  LD2: '流畅 2',
-  ORIGION: '原画',
 };
 
 // 这些失败已在解析器内处理完毕，不再让播放器按普通 502 重试。
@@ -108,13 +98,14 @@ function invalidResponse() {
 async function fetchEnter(rid) {
   const qs = new URLSearchParams({ ...ENTER_PARAMS, web_rid: rid });
   const text = await getText(`https://live.douyin.com/webcast/room/web/enter/?${qs}`, {
-    jar,
+    jar, redirect: 'manual', expectedStatus: 200,
     headers: {
       Referer: `https://live.douyin.com/${rid}`,
       Accept: 'application/json, text/plain, */*',
     },
   }).catch((error) => {
     checkAccess(error.status, error.detail);
+    if (error.status > 200 && error.status < 400) invalidResponse();
     throw error;
   });
   if (!text.trim()) return { empty: true };
@@ -128,16 +119,36 @@ async function fetchEnter(rid) {
   if (!res || typeof res !== 'object' || Array.isArray(res)) invalidResponse();
   // 只看错误字段，直播标题、主播昵称等正常内容也可能含有“验证”等词。
   const data = res.data;
-  checkAccess(Number(res.status_code ?? res.code), [
+  const status = res.status_code ?? res.code ?? 0;
+  checkAccess(typeof status === 'string' || typeof status === 'number' ? Number(status) : NaN, [
     res.status_msg, res.message, res.msg, res.prompts, res.error,
     data?.message, data?.msg, data?.prompts, data?.status_msg,
   ].filter(value => typeof value === 'string').join(' '));
-  if (Number(res.status_code ?? res.code ?? 0) !== 0) invalidResponse();
+  if (status !== 0 && status !== '0') invalidResponse();
   if (data?.data != null && !Array.isArray(data.data)) invalidResponse();
   const room = data?.data?.[0];
-  if (room?.web_rid != null) assertRoom('douyin', rid, room.web_rid);
-  if (room && !['2', '4'].includes(String(room.status))) invalidResponse();
+  if (room?.web_rid != null) {
+    if (!['string', 'number'].includes(typeof room.web_rid)) invalidResponse();
+    assertRoom('douyin', rid, room.web_rid);
+  }
+  if (room && ![2, 4, '2', '4'].includes(room.status)) invalidResponse();
   return { room, user: data?.user || {} };
+}
+
+// 空白和缺字段共用一次重试预算。页面就绪、窗口失效或计时结束均清理监听。
+async function waitForRetry(page) {
+  let unsubscribe;
+  let timer;
+  try {
+    await new Promise(resolve => {
+      const backoff = 700 + Math.random() * 600;
+      timer = setTimeout(resolve, Math.max(backoff, page?.waitMs ?? 0));
+      unsubscribe = page?.watch(resolve);
+    });
+  } finally {
+    clearTimeout(timer);
+    unsubscribe?.();
+  }
 }
 
 export async function resolve(roomId, opts = {}) {
@@ -149,11 +160,23 @@ export async function resolve(roomId, opts = {}) {
   let res = await fetchEnter(rid);
   const firstEmpty = res.empty;
   if (!res.room) {
-    // 空白和缺字段共用一次重试预算，避免交替出现时重复请求。
-    await new Promise((r) => setTimeout(r, 700 + Math.random() * 600));
-    opts.checkAccess?.();
+    // 只在首次明确空正文时采纳同房间页面。缺字段、下播和访问限制不能走捷径。
+    const page = firstEmpty && !opts.metadataOnly ? opts.desktopLive : null;
+    const readLive = () => {
+      opts.checkAccess?.();
+      const playback = page?.read();
+      if (playback && !playback.offline && !playback.blocked) return desktopResult(rid, playback);
+    };
+    if (page) {
+      const live = readLive();
+      if (live) return live;
+    }
+    await waitForRetry(page);
+    const ready = readLive();
+    if (ready) return ready;
     await ensureSession(rid, { force: true });
-    opts.checkAccess?.();
+    const late = readLive();
+    if (late) return late;
     applyAccount('douyin', jar);
     res = await fetchEnter(rid);
   }
@@ -195,6 +218,10 @@ export async function fromDesktopPlayback(shadow, roomId) {
   checkDesktopAccess(shadow, roomId);
   const playback = await shadow.getPlayback(roomId);
   checkDesktopAccess(shadow, roomId);
+  return desktopResult(roomId, playback);
+}
+
+function desktopResult(roomId, playback) {
   if (!playback || playback.blocked) return null;
   if (playback.offline === true) return { platform: 'douyin', roomId, live: false, streams: [], online: 0 };
   const streams = extractStreams(playback);
@@ -227,54 +254,4 @@ function pickURL(obj) {
   if (Array.isArray(list) && list.length) return list[0];
   if (obj.url) return obj.url;
   return '';
-}
-
-/** 抖音流地址有两种下发格式：结构化 stream_url 和 JSON 字符串 pull_data.stream_data */
-function extractStreams(streamUrl) {
-  const out = [];
-  if (!streamUrl) return out;
-
-  const hls = streamUrl.hls_pull_url_map || {};
-  for (const [key, url] of Object.entries(hls)) {
-    if (!url) continue;
-    out.push({ name: `${QUALITY_LABEL[key] || key} · HLS`, type: 'hls', url, quality: key });
-  }
-
-  const flv = streamUrl.flv_pull_url || {};
-  for (const [key, url] of Object.entries(flv)) {
-    if (!url) continue;
-    out.push({ name: `${QUALITY_LABEL[key] || key} · FLV`, type: 'flv', url, quality: key });
-  }
-
-  if (streamUrl.hls_pull_url) {
-    out.push({ name: '原画 · HLS', type: 'hls', url: streamUrl.hls_pull_url });
-  }
-
-  if (!out.length) {
-    const raw =
-      streamUrl.pull_data?.stream_data ||
-      streamUrl.live_core_sdk_data?.pull_data?.stream_data;
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw);
-        for (const item of parsed.data || []) {
-          const main = item.main || {};
-          if (main.hls) out.push({ name: '原画 · HLS', type: 'hls', url: main.hls });
-          if (main.flv) out.push({ name: '原画 · FLV', type: 'flv', url: main.flv });
-        }
-      } catch {
-        /* 忽略解析失败，交给上层报错 */
-      }
-    }
-  }
-
-  const order = { ORIGIN: 0, ORIGION: 0, FULL_HD1: 0, HD1: 1, SD1: 2, SD2: 3, LD1: 4, LD2: 5 };
-  // 同档位内优先 FLV：抖音的 HLS 分片是 4 秒一段，播放器只能贴着分片边界走，
-  // 实测时间轴每 4 秒才推进一次、帧率掉到 23fps（丢帧却是 0），画面明显一顿一顿。
-  // 换成 FLV 后时间轴每 0.5 秒平滑推进、稳定 60fps、延迟反而更低。
-  return out.sort(
-    (a, b) =>
-      (order[a.quality] ?? 9) - (order[b.quality] ?? 9) ||
-      (a.type === 'flv' ? -1 : 1),
-  );
 }

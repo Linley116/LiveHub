@@ -30,7 +30,9 @@ jobs:
           node-version: ${{ matrix.node }}
       - name: 检查 JavaScript 语法
         run: git ls-files -z -- '*.js' '*.cjs' '*.mjs' | xargs -0 -n1 node --check
-      - name: 安装测试所需的运行时依赖
-        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+      - name: 安装测试和类型检查依赖
+        run: npm ci --include=dev --ignore-scripts --no-audit --no-fund
+      - name: 检查模块类型
+        run: npm run typecheck
       - name: 运行离线回归测试
         run: npm test

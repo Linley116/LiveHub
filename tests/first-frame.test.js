@@ -1,11 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { source } from './web-source.js';
 import { getEventListeners } from 'node:events';
 import { runInNewContext } from 'node:vm';
 import { FIRST_FRAME_FIELDS, sanitizeFirstFrame } from '../server/diagnostics.js';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8').replace(/\ninit\(\);\s*$/, '');
 
 const ALLOWED_KEYS = [...FIRST_FRAME_FIELDS].sort();
 
@@ -1042,4 +1041,25 @@ test('逐帧探针按视频提交增量计数，兼容合并回调和换源归�
   assert.equal(f.player.frameStats.over100, 1);
   sample(1300, 1);
   assert.equal(f.player.frameStats.frames, 6);
+});
+
+test('读取偏好期间断网又恢复，不跳过弹幕与探针初始化或重复进房', async () => {
+  const f = createFixture({
+    onFetch: async () => jsonResponse({ live: true, streams: [{ type: 'flv', url: '/test.flv' }] }),
+  });
+  installFakeFlv(f.env);
+  const { promise, resolve } = Promise.withResolvers();
+  const fetch = f.env.fetch;
+  f.env.fetch = (url, options) => url === '/api/prefs' ? promise : fetch(url, options);
+  const entering = f.enterWatchRoom({ platform: 'huya', roomId: '5', key: 'huya:5' });
+  await f.flush();
+  f.env.handleNetworkOffline();
+  f.env.handleNetworkOnline();
+  resolve(jsonResponse({}));
+  await entering;
+  await f.flush();
+  assert.ok(f.danmaku.source);
+  assert.ok(f.player.frameStats);
+  assert.equal(f.resolveCalls.length, 1);
+  f.stopWatchRoom();
 });

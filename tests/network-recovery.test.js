@@ -1,9 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { source } from './web-source.js';
 import { runInNewContext } from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8').replace(/\ninit\(\);\s*$/, '');
 
 function makeNode() {
   const target = new EventTarget();
@@ -790,12 +789,65 @@ test('抖音恢复联网时只通知当前房间一次，不取消用户暂停�
   assert.deepEqual(recovered, ['1']);
   assert.equal(f.player.userPaused, true);
   assert.equal(f.resolveCalls().length, 0);
-  f.player.manualRetryRequired = true;
+  f.player.phase = 'manual';
   f.env.handleNetworkOffline();
   f.env.handleNetworkOnline();
   f.env.stopDanmaku();
-  f.player.manualRetryRequired = false;
+  f.player.phase = 'network';
   f.env.handleNetworkOffline();
   f.env.handleNetworkOnline();
   assert.deepEqual(recovered, ['1']);
+});
+
+test('旧重试回调迟到不能清空下一轮计时器，离开后没有遗留任务', async () => {
+  const f = createFixture();
+  const room = f.state.currentRoom = { platform: 'huya', key: 'huya:1', roomId: '1' };
+  await f.loadWatchRoom(room);
+  const old = f.timers.get(f.player.retryTimer).fn;
+  await f.loadWatchRoom(room, { fresh: true });
+  const current = f.player.retryTimer;
+  assert.ok(current);
+  old();
+  assert.equal(f.player.retryTimer, current);
+  f.stopWatchRoom();
+  assert.equal(f.timers.has(current), false);
+});
+
+test('开播检查强制更新，旧倒计时不能抢占同房间的新倒计时', async () => {
+  const f = createFixture({ onFetch: async () => jsonResponse({ live: false }) });
+  const room = f.state.currentRoom = { platform: 'douyin', key: 'douyin:1', roomId: '1' };
+  await f.loadWatchRoom(room);
+  await f.advanceBy(29_000);
+  const old = [...f.timers.values()].find(t => t.interval && t.ms === 1000).fn;
+  await f.loadWatchRoom(room, { fresh: true });
+  old();
+  await f.flush();
+  assert.equal(f.resolveCalls().length, 2);
+  await f.advanceBy(30_000);
+  assert.equal(f.resolveCalls().length, 3);
+  assert.match(f.resolveCalls()[2].url, /fresh=1/);
+  f.stopWatchRoom();
+});
+
+test('切台后旧房间不能重新发起解析，暂停时切换本地线路不启动引擎', async () => {
+  const f = createFixture();
+  const flv = installFakeFlv(f.env);
+  f.state.currentRoom = { platform: 'huya', key: 'huya:1', roomId: '1' };
+  await f.loadWatchRoom({ platform: 'huya', key: 'huya:2', roomId: '2' });
+  assert.equal(f.resolveCalls().length, 0);
+  f.player.userPaused = true;
+  await f.playStream({ type: 'flv', url: '/test' });
+  assert.equal(flv.length, 0);
+  assert.equal(f.player.needsReconnect, true);
+});
+
+test('手动处理状态阻止引擎的迟到重连和旧线路播放', async () => {
+  const f = createFixture({ onFetch: async () => jsonResponse({ error: '停止', retryable: false }, 502) });
+  const room = f.state.currentRoom = { platform: 'douyin', key: 'douyin:1', roomId: '1' };
+  const flv = installFakeFlv(f.env);
+  await f.loadWatchRoom(room);
+  await f.reconnectLiveStream('迟到');
+  await f.playStream({ type: 'flv', url: '/test' });
+  assert.equal(f.resolveCalls().length, 1);
+  assert.equal(flv.length, 0);
 });

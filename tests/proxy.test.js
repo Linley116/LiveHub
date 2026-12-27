@@ -129,7 +129,7 @@ async function reconnect(t, lifetimes, leave = false, resolveFresh) {
   const req = { headers: {}, query: { p: 'huya', r: room, u: 'https://test.huya.com/live.flv' } };
   const task = proxyHandler(req, res, { resolveFresh }).finally(() => { finished = true; });
   // 按步推进，给每次计时器触发后的流读取和 Promise 留出执行机会。
-  for (let i = 0; !finished && i < 200; i++) {
+  for (let i = 0; !finished && i < 350; i++) {
     await new Promise(resolve => setImmediate(resolve));
     t.mock.timers.tick(100);
   }
@@ -273,4 +273,17 @@ test('目录图片只短暂私有缓存，遵守上游期限，查询签名、�
 test('FLV 重新解析明确受限后停止，不再尝试旧地址', async t => {
   const restricted = async () => { throw Object.assign(Error('访问受限'), { retryable: false }); };
   assert.deepEqual(await reconnect(t, [3050], false, restricted), { attempts: 1, failures: [] });
+});
+
+test('FLV 重签超时后共享同一个在途请求，不并发堆积平台解析', async t => {
+  let calls = 0, active = 0, peak = 0;
+  const refresh = () => {
+    calls++;
+    peak = Math.max(peak, ++active);
+    return new Promise(resolve => setTimeout(() => { active--; resolve(null); }, 8000));
+  };
+  const result = await reconnect(t, [3050], false, refresh);
+  assert.equal(result.attempts, 7);
+  assert.equal(peak, 1);
+  assert.ok(calls <= 3);
 });

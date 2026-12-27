@@ -1,9 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { source } from './web-source.js';
 import { runInNewContext } from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8').replace(/\ninit\(\);\s*$/, '');
 
 test('导入后显示完整目录，平台切换、资料补全及重复导入不锁定主播', async () => {
   const nodes = new Map();

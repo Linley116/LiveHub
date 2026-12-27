@@ -1,10 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { source } from './web-source.js';
 import { runInNewContext } from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8').replace(/\ninit\(\);\s*$/, '');
 
 function makeNode() {
   const target = new EventTarget();
@@ -920,7 +919,7 @@ test('13.3 旧房间与已退出房间的延迟 NotAllowedError 不会影响新�
   assert.ok(newRoomRequests > 1, `新房间取流 ${newRoomRequests} 次`);
 
   // 当前房间真实的手动播放 NotAllowedError 仍生效
-  f.player.needsReconnect = false;
+  f.player.phase = 'playing';
   f.video.paused = false;
   f.getNode('#togglePlay').dispatchEvent(new Event('click'));
   f.video.play = () => Promise.reject(Object.assign(new Error('real block'), { name: 'NotAllowedError' }));

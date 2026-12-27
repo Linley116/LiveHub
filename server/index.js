@@ -5,11 +5,12 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 
 import { PLATFORMS, parseInput, resolveRoom } from './resolvers/index.js';
-import { checkDesktopAccess, fromDesktopPlayback } from './resolvers/douyin.js';
-import { sessionSignal, onSessionChange, inSession } from './lib/session.js';
+import { decorateRoom, withProxy } from './room-view.js';
+import { observe, forgetRoom, refreshCatalog, roomPatch, failurePatch, resolveCached, resolveFreshUrl } from './room-service.js';
+import { sessionSignal, inSession } from './lib/session.js';
 import * as accounts from './accounts.js';
-import { proxyHandler, proxyURL } from './proxy.js';
-import { addRoom, getRoom, listRooms, removeRoom, reorderRooms, roomKey, updateRoom, updateRooms } from './store.js';
+import { proxyHandler } from './proxy.js';
+import { addRoom, getRoom, listRooms, removeRoom, reorderRooms, updateRoom, updateRooms } from './store.js';
 import { listPrefs, patchPrefs } from './prefs.js';
 import { exportDiagnostics, sanitizeFirstFrame } from './diagnostics.js';
 import { BACKLOG_MAX, DANMAKU_MAX_LENGTH, findEcho, getDanmakuStatus, ingestDanmaku, sendDanmaku, subscribe } from './danmaku/index.js';
@@ -22,59 +23,8 @@ const app = express();
 // 影子窗口回灌的是 protobuf 二进制（base64 后更大），上限放宽到 2MB
 app.use(express.json({ limit: '2mb' }));
 
-// 15 秒内复用解析结果，避免前端重连时把平台接口打爆
-const cache = new Map();
-const accountEdits = new Map();
-onSessionChange(platform => {
-  for (const [key, entry] of cache) if (entry.platform === platform) cache.delete(key);
-});
-const CACHE_TTL = 15_000;
-
-// 每次新观察都取代同房间的旧任务。只保留尚未结束的任务，不按完成时间排序。
-const observations = new Map();
-function observe(platform, roomId) {
-  const key = roomKey(platform, roomId);
-  const signal = sessionSignal(platform);
-  const current = () => observations.get(key) === current && !signal.aborted;
-  observations.set(key, current);
-  for (const [id, hit] of cache) {
-    if (hit.room === key) cache.delete(id);
-  }
-  return {
-    current,
-    finish() { if (observations.get(key) === current) observations.delete(key); },
-  };
-}
-
-function failurePatch(err) {
-  const status = ['ACCESS_DENIED', 'DOUYIN_ACCESS_DENIED', 'DOUYIN_VERIFICATION', 'DOUYIN_RATE_LIMIT'].includes(err.code)
-    ? 'restricted' : ['NO_STREAM', 'DOUYIN_NO_STREAM'].includes(err.code) ? 'no_stream' : 'unknown';
-  return { status, lastChecked: Date.now(), lastError: '平台资料暂时不可用' };
-}
-
-function expired() {
-  throw Object.assign(Error('房间会话或状态已改变，请重新进入'), { code: 'ROOM_CHANGED', retryable: false });
-}
-
 // Express 4 不会自动把异步路由的 rejected Promise 交给错误中间件。
 const asyncRoute = (handler) => (req, res, next) => handler(req, res).catch(next);
-
-function withProxy(data, platform) {
-  return {
-    ...data,
-    key: roomKey(platform, data.roomId),
-    author: PLATFORMS[platform]?.name || platform,
-    // 封面同样走代理：各平台图片 CDN 会校验 Referer，直连在浏览器里多半 403
-    cover: data.cover ? proxyURL(platform, data.cover, { image: true, hasBackup: !!data.coverAlt }) : '',
-    coverAlt: data.coverAlt ? proxyURL(platform, data.coverAlt, { image: true }) : '',
-    avatar: data.avatar ? proxyURL(platform, data.avatar, { image: true }) : '',
-    // r/n 让代理在断流时能自己重新解析一条新签名（CDN 的地址是一次性的）
-    streams: (data.streams || []).map((s) => ({
-      ...s,
-      url: proxyURL(platform, s.url, { room: data.roomId, name: s.name, q: s.rate ?? s.qn ?? s.bitRate ?? '' }),
-    })),
-  };
-}
 
 app.get('/api/platforms', (_req, res) => {
   res.json(
@@ -86,6 +36,7 @@ app.get('/api/platforms', (_req, res) => {
  * 账号：桌面端登录窗口把整份 cookie 推给这里，解析器和弹幕连接器共用。
  * cookie 只存在本机 data/accounts.json，接口不回传完整内容。
  */
+const accountEdits = new Map();
 app.get('/api/accounts', (_req, res) => {
   res.json(
     accounts.listAccounts().map((item) => ({
@@ -285,75 +236,6 @@ app.put('/api/prefs', asyncRoute(async (req, res) => {
   res.json({ prefs: await patchPrefs(key, patch) });
 }));
 
-/**
- * 批量刷新目录里的开播状态。
- * 逐个 resolve 会让平台接口立刻限流，所以限制并发 + 最小间隔；
- * 单个房间失败时保留上一次的状态，只记下原因，避免整张目录变灰。
- */
-const REFRESH_CONCURRENCY = 3;
-const REFRESH_MIN_INTERVAL = 45_000;
-
-// 导入、刷新和播放共用同一套合并规则。取流成功不代表已拿到主播资料。
-function roomPatch(room, data) {
-  const missingAnchor = room.platform === 'douyin' && !data.anchor && !room.anchor;
-  return {
-    title: data.title || room.title,
-    anchor: data.anchor || room.anchor,
-    avatar: data.avatar || room.avatar,
-    cover: data.cover || room.cover,
-    coverAlt: data.cover ? data.coverAlt : room.coverAlt,
-    area: data.area || room.area,
-    online: Number(data.online ?? room.online) || 0,
-    status: data.live ? 'live' : 'offline',
-    live: data.live,
-    lastChecked: Date.now(),
-    lastError: missingAnchor ? room.lastError || '主播资料待更新' : '',
-  };
-}
-
-async function refreshCatalog(force) {
-  const rooms = await listRooms();
-  const now = Date.now();
-  const targets = rooms.filter(
-    (room) => !observations.has(room.key) && (force || (room.status !== 'restricted' &&
-      (!room.lastChecked || now - room.lastChecked > REFRESH_MIN_INTERVAL))),
-  );
-
-  const patches = new Map();
-  const jobs = new Map();
-  const snapshots = new Map(targets.map(room => [room.key, room]));
-  let cursor = 0;
-  const worker = async () => {
-    while (cursor < targets.length) {
-      const room = targets[cursor++];
-      if (observations.has(room.key)) continue;
-      jobs.set(room.key, observe(room.platform, room.roomId));
-      try {
-        const data = await resolveRoom(room.platform, room.roomId, { metadataOnly: true });
-        patches.set(room.key, roomPatch(room, data));
-      } catch (err) {
-        if (err.code !== 'ROOM_MISMATCH') patches.set(room.key, failurePatch(err));
-      }
-    }
-  };
-
-  await Promise.all(
-    Array.from({ length: Math.min(REFRESH_CONCURRENCY, targets.length) }, () => worker()),
-  );
-
-  try {
-    if (patches.size) await updateRooms(patches, snapshots, new Map([...jobs].map(([k, job]) => [k, job.current])));
-  } finally {
-    for (const job of jobs.values()) job.finish();
-  }
-  const updated = await listRooms();
-  return {
-    rooms: updated.sort((a, b) => (a.order ?? 0) - (b.order ?? 0)).map(decorateRoom),
-    refreshed: jobs.size,
-    failed: [...patches.values()].filter(patch => patch.lastError).length,
-  };
-}
-
 // 多窗口同时打开时共享刷新。强制刷新排在正在执行的增量刷新后，保持总并发上限。
 let refreshTask;
 let forcedRefresh;
@@ -367,17 +249,9 @@ app.post('/api/rooms/refresh', asyncRoute(async (req, res) => {
   if (!forcedRefresh && !refreshTask) {
     refreshTask = refreshCatalog(false).finally(() => { refreshTask = null; });
   }
-  res.json(await (forcedRefresh || refreshTask));
+  const result = await (forcedRefresh || refreshTask);
+  res.json({ ...result, rooms: result.rooms.map(decorateRoom) });
 }));
-
-function decorateRoom(room) {
-  return {
-    ...room,
-    cover: room.cover ? proxyURL(room.platform, room.cover, { image: true, hasBackup: !!room.coverAlt }) : '',
-    coverAlt: room.coverAlt ? proxyURL(room.platform, room.coverAlt, { image: true }) : '',
-    avatar: room.avatar ? proxyURL(room.platform, room.avatar, { image: true }) : '',
-  };
-}
 
 app.post('/api/rooms', async (req, res) => {
   try {
@@ -415,8 +289,7 @@ app.post('/api/rooms', async (req, res) => {
 });
 
 app.delete('/api/rooms/:key', asyncRoute(async (req, res) => {
-  observations.delete(req.params.key);
-  for (const [key, hit] of cache) if (hit.room === req.params.key) cache.delete(key);
+  forgetRoom(req.params.key);
   const ok = await removeRoom(req.params.key);
   res.json({ ok });
 }));
@@ -520,74 +393,6 @@ app.post('/api/diagnostics', async (req, res) => {
 // 只在桌面服务上提供，房间目录刷新和代理重签不启动窗口或等待页面。
 const desktopPlayback = new WeakMap();
 
-// 缓存命中只复用结果，不把上次观察重新写成今天的新状态。抖音只共享同页在途请求。
-async function resolveCached(platform, roomId, opts, fresh, shadow, client) {
-  const { qn, rate, ratio, quality } = opts;
-  const key = JSON.stringify([platform, roomId, qn, rate, ratio, quality]);
-  const generation = shadow?.playbackSession?.(roomId);
-  const signal = sessionSignal(platform);
-  const checkAccess = () => {
-    signal.throwIfAborted();
-    checkDesktopAccess(shadow, roomId);
-    if (generation !== shadow?.playbackSession?.(roomId)) expired();
-  };
-  const hit = cache.get(key);
-  if (!fresh && hit && hit.shadow === shadow && hit.generation === generation &&
-      (hit.pending || Date.now() - hit.at < CACHE_TTL)) {
-    checkAccess();
-    if (hit.pending) hit.clients.add(client);
-    return hit.pending || hit.data;
-  }
-
-  const room = roomKey(platform, roomId);
-  const job = observe(platform, roomId);
-  const entry = { platform, generation, room, shadow, clients: new Set([client]) };
-  if (cache.size >= 128) cache.delete(cache.keys().next().value);
-  cache.set(key, entry);
-  entry.pending = (async () => {
-    const before = await getRoom(room).catch(() => null);
-    const current = () => job.current() && generation === shadow?.playbackSession?.(roomId) &&
-      [...entry.clients].some(response => !response.destroyed);
-    const save = async patch => {
-      if (!before || !current()) return;
-      await updateRooms(new Map([[room, patch]]), new Map([[room, before]]), new Map([[room, current]]))
-        .catch(() => console.warn('[store] 直播间资料更新失败'));
-    };
-    try {
-      checkAccess();
-      if (!current()) expired();
-      const data = await resolveRoom(platform, roomId, { ...opts, checkAccess }).catch(async err => {
-        checkAccess();
-        if (!current()) expired();
-        if (!shadow || err.code !== 'DOUYIN_EMPTY_RESPONSE') throw err;
-        const result = await fromDesktopPlayback(shadow, roomId);
-        if (!result) throw err;
-        return result;
-      });
-      checkAccess();
-      if (!current()) expired();
-      const pageLive = shadow?.playbackState?.(roomId);
-      if (pageLive != null && pageLive !== data.live) {
-        throw Object.assign(Error('开播状态不一致，请稍后手动重试'), { code: 'STATUS_CONFLICT', retryable: false });
-      }
-      if (before) await save(roomPatch(before, data));
-      checkAccess();
-      if (!current()) expired();
-      if (platform !== 'douyin' && cache.get(key) === entry) {
-        cache.set(key, { platform, room, data, at: Date.now() });
-      }
-      return data;
-    } catch (err) {
-      if (err.code !== 'ROOM_MISMATCH') await save(failurePatch(err));
-      throw err;
-    }
-  })().finally(() => {
-    job.finish();
-    if (cache.get(key) === entry) cache.delete(key);
-  });
-  return entry.pending;
-}
-
 app.get('/api/resolve', async (req, res) => {
   const platform = String(req.query.platform || '');
   const roomId = String(req.query.room || '');
@@ -618,28 +423,6 @@ app.get('/api/resolve', async (req, res) => {
     res.status(502).json({ error: err.message });
   }
 });
-
-/**
- * 给流代理用：断流/换线时重新解析出一条新签名地址。
- * 不走 resolveCached —— 要的就是绕过缓存拿新签名；画质也要跟当前那条一致，
- * 否则换线后会悄悄掉档（虎牙 ratio=0 是原画，B站看 qn，斗鱼看 rate）。
- */
-async function resolveFreshUrl(platform, roomId, streamName, quality) {
-  if (!PLATFORMS[platform]) return null;
-  const key = { huya: 'ratio', bilibili: 'qn', douyu: 'rate' }[platform];
-  const opts = {};
-  if (key && quality !== '' && quality !== undefined && Number.isFinite(Number(quality))) {
-    opts[key] = Number(quality);
-  }
-  const data = await resolveRoom(platform, roomId, opts);
-  const list = data.streams || [];
-  if (!list.length) return null;
-  let hit = streamName ? list.find((s) => s.name === streamName) : null;
-  if (streamName && !hit && data.loadAlternates) {
-    hit = (await data.loadAlternates()).find(s => s.name === streamName);
-  }
-  return (hit || list[0]).url;
-}
 
 app.get('/api/proxy', (req, res) => proxyHandler(req, res, {
   resolveFresh: (platform, ...args) => inSession(platform, () => resolveFreshUrl(platform, ...args)),

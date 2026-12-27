@@ -1,5 +1,6 @@
 // 斗鱼直播解析：破解其 web-encrypt 签名（getEncryption + MD5 链）后调用 getH5PlayV1。
 import crypto from 'node:crypto';
+import { records } from './contract.js';
 import { assertRoom } from '../lib/room-identity.js';
 import { CookieJar, getJSON, request } from '../lib/http.js';
 import { onSessionChange } from '../lib/session.js';
@@ -112,13 +113,13 @@ export async function resolve(roomId, opts = {}) {
     avatar: room.owner_avatar || '',
     cover: room.room_pic || '',
     online: Number(room.online || 0),
-    live: Number(room.show_status) === 1,
+    live: room.show_status === 1 || room.show_status === '1',
     area: room.cate_name || '',
     streams: [],
   };
   if (!room.room_id) throw new Error('房间不存在');
   assertRoom('douyu', roomId, result.roomId, result.alias);
-  if (!['1', '2', '0'].includes(String(room.show_status))) {
+  if (![0, 1, 2, '0', '1', '2'].includes(room.show_status)) {
     throw Object.assign(Error('斗鱼开播状态未知'), { code: 'UNKNOWN_STATUS', retryable: false });
   }
   if (opts.metadataOnly || !result.live) return result;
@@ -138,7 +139,10 @@ export async function resolve(roomId, opts = {}) {
   }
 
   // 斗鱼的 rate 数字越小越清晰：0 = 原画，4 = 蓝光；未登录只能拿到 4
-  const qualities = (data.multirates || [])
+  if (!data?.rtmp_url || !data.rtmp_live) {
+    throw Object.assign(Error('斗鱼暂无可用线路'), { code: 'NO_STREAM', retryable: false });
+  }
+  const qualities = records(data.multirates)
     .map((r) => ({ id: String(r.rate), name: r.name, rate: Number(r.rate) }))
     .sort((a, b) => a.rate - b.rate);
 
@@ -152,7 +156,7 @@ export async function resolve(roomId, opts = {}) {
   });
 
   // 默认起播只等主线路。同一份解析结果的后续请求共享一次备用加载。
-  const cdns = (data.cdnsWithName || []).slice(1, 4);
+  const cdns = records(data.cdnsWithName).slice(1, 4);
   if (cdns.length) {
     let pending;
     result.loadAlternates = () => pending ??= loadAlternates(result.roomId, data.rate, base, cdns);
