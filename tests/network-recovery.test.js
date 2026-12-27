@@ -851,3 +851,214 @@ test('手动处理状态阻止引擎的迟到重连和旧线路播放', async ()
   assert.equal(f.resolveCalls().length, 1);
   assert.equal(flv.length, 0);
 });
+
+test('暂停期间不累计低缓冲时长，恢复后仍允许持续低缓冲降档', async () => {
+  const f = createFixture();
+  f.state.currentRoom = { platform: 'huya' };
+  f.video.buffered = { length: 1, start: () => 0, end: () => 0.6 };
+  let changes = 0;
+  f.env.degradeQuality = () => { changes++; };
+  f.env.tunePlaybackRate();
+  await f.advanceBy(2000);
+  f.video.pause();
+  f.env.tunePlaybackRate();
+  await f.advanceBy(10000);
+  await f.video.play();
+  f.env.tunePlaybackRate();
+  assert.equal(changes, 0);
+  await f.advanceBy(8001);
+  f.env.tunePlaybackRate();
+  assert.equal(changes, 1);
+});
+
+test('低缓冲只计算播放位置所在区间，切换引擎后重新计时', () => {
+  const f = createFixture();
+  f.state.currentRoom = { platform: 'huya' };
+  f.video.buffered = { length: 2, start: i => [0, 5][i], end: i => [0.6, 10][i] };
+  f.env.tunePlaybackRate();
+  assert.ok(f.player.lowBufferSince > 0);
+  f.env.clearPlayerEngine();
+  assert.equal(f.player.lowBufferSince, 0);
+});
+
+test('点击暂停、离线和缓冲区断点立即结束当前低缓冲计时', () => {
+  const f = createFixture();
+  f.state.currentRoom = { platform: 'huya' };
+  f.video.buffered = { length: 1, start: () => 0, end: () => 0.5 };
+  f.env.tunePlaybackRate();
+  f.getNode('#togglePlay').dispatchEvent(new Event('click'));
+  assert.equal(f.player.lowBufferSince, 0);
+  f.player.userPaused = false;
+  f.video.paused = false;
+  f.env.tunePlaybackRate();
+  assert.ok(f.player.lowBufferSince);
+  f.video.currentTime = 0.6;
+  f.env.tunePlaybackRate();
+  assert.equal(f.player.lowBufferSince, 0);
+  f.video.currentTime = 0;
+  f.env.tunePlaybackRate();
+  f.win.dispatchEvent(new Event('offline'));
+  assert.equal(f.player.lowBufferSince, 0);
+});
+
+function lagFixture(base = 5) {
+  const f = createFixture();
+  const { env, video, state, player } = f;
+  state.currentRoom = { key: 'test', platform: 'douyu' };
+  player.flv = {};
+  env.armStallMonitor(video, new AbortController().signal);
+  env.reportEvent = () => {};
+  Object.assign(video, {
+    currentTime: 10, playbackRate: 1,
+    buffered: { length: 1, start: () => 0, end: () => video.currentTime + f.depth },
+  });
+  f.depth = base;
+  for (let i = 0; i < 5; i++) env.tunePlaybackRate();
+  f.wait = async ms => {
+    env.onPlaybackStarved();
+    await f.advanceBy(ms);
+    env.onPlaybackRecovered();
+  };
+  f.play = async seconds => {
+    for (let i = 0; i < seconds; i++) {
+      await f.advanceBy(1000);
+      video.currentTime++;
+      env.tunePlaybackRate();
+    }
+  };
+  return f;
+}
+
+test('真实等数据后只追新增延迟，保留原缓冲，seek 不导致重追或降档', async () => {
+  const f = lagFixture();
+  await f.wait(4000);
+  f.depth = 8;
+  await f.play(14);
+  assert.equal(f.video.currentTime, 24);
+  await f.play(1);
+  assert.equal(f.video.currentTime, 28);
+  f.env.onPlaybackStarved();
+  assert.equal(f.player.starveMarks.length, 1);
+  f.env.onPlaybackRecovered();
+  await f.play(16);
+  assert.equal(f.video.currentTime, 44);
+});
+
+test('短卡后即使缓冲暴涨也只追实际损失，二次等待重置稳定期', async () => {
+  const f = lagFixture(2);
+  await f.wait(2000);
+  f.depth = 12;
+  await f.play(12);
+  await f.wait(1000);
+  await f.play(14);
+  assert.equal(f.video.currentTime, 36);
+  await f.play(1);
+  assert.equal(f.video.currentTime, 40);
+});
+
+test('弱网继续消耗缓冲时不追，恢复后保留至少四秒', async () => {
+  const f = lagFixture(2);
+  await f.wait(6000);
+  f.depth = 8;
+  await f.play(14);
+  f.depth = 6;
+  await f.play(1);
+  assert.equal(f.video.currentTime, 25);
+  await f.play(3);
+  assert.equal(f.video.currentTime, 30);
+});
+
+test('暂停、后台、手动切换、跨段缓冲、HLS 和离线不触发恢复跳转', async () => {
+  for (const change of [
+    f => { f.player.userPaused = true; },
+    f => { f.env.document.hidden = true; f.env.handlePlaybackVisibility(); f.env.document.hidden = false; },
+    f => { f.video.seeking = true; },
+    f => { f.video.playbackRate = 1.5; },
+    f => { f.player.playSeq++; },
+    f => { f.player.stallState.triggered = true; },
+    f => { f.player.retryTimer = 1; },
+    f => { f.env.checkPlaybackStall(f.video, 90000); },
+    f => { f.video.buffered = { length: 2, start: i => i ? 99 : 0, end: i => i ? 120 : 48 }; },
+    f => { f.player.hls = {}; },
+    f => { f.nav.onLine = false; },
+  ]) {
+    const f = lagFixture();
+    await f.wait(4000);
+    f.depth = 10;
+    change(f);
+    await f.play(17);
+    assert.equal(f.video.currentTime, 27);
+  }
+});
+
+test('虎牙桌面静音起播等可播后对齐一次刷新，超时或切台不重复播放', async () => {
+  for (const mode of ['frame', 'timeout', 'abort', 'no-canplay']) {
+    const f = createFixture({ isDesktop: true });
+    const { video, state, env } = f;
+    state.currentRoom = { platform: 'huya' };
+    const ctrl = new AbortController();
+    let callback, starts = 0;
+    env.requestAnimationFrame = fn => { callback = fn; return 1; };
+    env.cancelAnimationFrame = () => {};
+    Object.assign(video, { autoplay: true, paused: true, readyState: 0 });
+    const info = env.alignHuyaStart(video, ctrl.signal, () => starts++);
+    assert.equal(video.autoplay, false);
+    info();
+    if (mode !== 'no-canplay') {
+      video.readyState = 3;
+      video.dispatchEvent(new Event('canplay'));
+      info();
+    }
+    assert.equal(starts, 0);
+    if (mode === 'abort') ctrl.abort();
+    if (mode === 'frame') {
+      callback();
+      assert.equal(starts, 1);
+    } else {
+      await f.advanceBy(mode === 'no-canplay' ? 500 : 50);
+      assert.equal(starts, mode === 'abort' ? 0 : 1);
+    }
+    callback?.();
+    video.dispatchEvent(new Event('canplay'));
+    await f.advanceBy(1000);
+    assert.equal(starts, mode === 'abort' ? 0 : 1);
+    ctrl.abort();
+    assert.equal(video.autoplay, true);
+  }
+});
+
+test('非桌面、其他平台、有声或后台起播沿用原路径', () => {
+  for (const mode of ['web', 'other', 'sound', 'hidden']) {
+    const f = createFixture({ isDesktop: mode !== 'web' });
+    f.state.currentRoom = { platform: mode === 'other' ? 'douyu' : 'huya' };
+    f.video.muted = mode !== 'sound';
+    f.env.document.hidden = mode === 'hidden';
+    f.env.cancelAnimationFrame = () => {};
+    const ready = () => {};
+    assert.equal(f.env.alignHuyaStart(f.video, new AbortController().signal, ready), ready);
+  }
+});
+
+test('虎牙等首个刷新期间用户暂停或离开，不被迟到的媒体事件拉起', async () => {
+  for (const leave of [false, true]) {
+    const f = createFixture({ isDesktop: true });
+    const engines = installFakeFlv(f.env);
+    let callback;
+    f.env.requestAnimationFrame = fn => { callback = fn; return 1; };
+    f.env.cancelAnimationFrame = () => {};
+    f.state.currentRoom = { key: 'huya:1', platform: 'huya' };
+    f.video.autoplay = true;
+    await f.playStream({ type: 'flv', url: '/sample.flv' });
+    engines[0].emit('media_info');
+    assert.equal(f.video.autoplay, false);
+    assert.equal(f.video.playCalls, 0);
+    if (leave) f.stopWatchRoom();
+    else f.player.userPaused = true;
+    callback();
+    engines[0].emit('media_info');
+    await f.advanceBy(550);
+    assert.equal(f.video.playCalls, 0);
+    if (!leave) f.stopWatchRoom();
+    assert.equal(f.video.autoplay, true);
+  }
+});

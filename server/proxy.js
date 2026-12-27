@@ -173,10 +173,18 @@ async function handleProxy(req, res, opts = {}) {
 
   // 从请求发起时就监听客户端离开，连首包还没来的切台也要中断。
   const client = new AbortController();
+  // 目录图片不随观看会话切换。普通图片从发起到传完共用 12 秒，
+  // 与无签名抖音图片的预算一致。抖音专用请求沿用其签名和备用地址策略。
+  const timedImage = req.query.img === '1' && !roomId && !picture;
+  const imageTimer = timedImage ? setTimeout(() => {
+    client.abort(new DOMException('图片请求超时', 'TimeoutError'));
+  }, 12000) : null;
+  imageTimer?.unref();
   const session = req.query.v ? sessionSignal(platform) : null;
   const stop = () => { client.abort(); res.destroy(); };
   session?.addEventListener('abort', stop, { once: true });
   res.once('close', () => {
+    if (imageTimer) clearTimeout(imageTimer);
     session?.removeEventListener('abort', stop);
     client.abort();
   });
@@ -186,6 +194,10 @@ async function handleProxy(req, res, opts = {}) {
       ? await requestPicture(url, headers, client.signal, req.query.backup === '1', opts.fetchPicture)
       : await fetch(url.href, { headers, redirect: 'follow', signal: client.signal });
   } catch (err) {
+    if (res.destroyed || res.writableEnded) return;
+    if (timedImage && client.signal.reason?.name === 'TimeoutError') {
+      return res.status(504).send('image timeout');
+    }
     const reason = err.cause?.message || err.message || '未知网络错误';
     const code = err.cause?.code ? ` (${err.cause.code})` : '';
     return res.status(502).send(`upstream error: ${reason}${code}`);
@@ -253,7 +265,7 @@ async function handleProxy(req, res, opts = {}) {
 
   if (!upstream.body) return res.end();
   try {
-    await pipeline(Readable.fromWeb(upstream.body), res);
+    await pipeline(Readable.fromWeb(upstream.body), res, timedImage ? { signal: client.signal } : {});
   } catch {
     res.destroy();
   }

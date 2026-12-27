@@ -169,7 +169,19 @@ app.get('/api/danmaku/stream', (req, res) => {
   let status = null;
   const pending = [];
 
-  // write(false) 已接收当前消息。等待 drain 时只保留最新状态和最近一屏弹幕。
+  // 同一轮上游回调可能连续解出多条弹幕。只合并 HTTP 写入，保留每条 SSE 边界和续传游标。
+  let batch = '';
+  let count = 0;
+  let scheduled = false;
+  const writeBatch = () => {
+    if (count && !res.writableEnded && !res.destroyed) blocked = !res.write(batch);
+    batch = '';
+    count = 0;
+  };
+  const finishTurn = () => {
+    scheduled = false;
+    writeBatch();
+  };
   const send = (kind, payload) => {
     if (res.writableEnded || res.destroyed) return;
     if (blocked) {
@@ -181,9 +193,17 @@ app.get('/api/danmaku/stream', (req, res) => {
       return;
     }
     const cursor = payload.eventId ? `id: ${payload.eventId}\n` : '';
-    blocked = !res.write(`event: ${kind}\n${cursor}data: ${JSON.stringify(payload)}\n\n`);
+    batch += `event: ${kind}\n${cursor}data: ${JSON.stringify(payload)}\n\n`;
+    count++;
+    if (kind === 'status' || count >= BACKLOG_MAX || batch.length >= 16384) {
+      writeBatch();
+    } else if (!scheduled) {
+      scheduled = true;
+      queueMicrotask(finishTurn);
+    }
   };
   const flush = () => {
+    // write(false) 已接受整批，drain 后只发送尚未写出的部分。
     blocked = false;
     if (status) {
       send('status', status);

@@ -891,6 +891,7 @@ function scheduleOfflineRetry(room) {
 }
 
 function clearPlayerEngine(leaving = false) {
+  player.lowBufferSince = 0;
   const video = $('#watchVideo');
   // 拆流时 removeAttribute('src') + load() 必然触发一次 error 事件，
   // 这不是播放故障。不挡住它，error 回调会立刻触发重连，
@@ -898,8 +899,7 @@ function clearPlayerEngine(leaving = false) {
   player.engineEvents?.abort();
   player.engineEvents = null;
   clearTimeout(player.clearTimer);
-  clearTimeout(player.recoverTimer);
-  player.clearTimer = player.recoverTimer = null;
+  player.clearTimer = null;
   clearRetryTimer();
   clearTimeout(idleTimer);
   player.clearing = !leaving;
@@ -2148,6 +2148,7 @@ function scheduleReconnectRetry(reason, { delay, minDelay = 0, fromStall = false
 }
 
 function handleNetworkOffline() {
+  player.lowBufferSince = 0;
   player.networkOffline = true;
   // 进房初始化结束后会再次检查网络。在此之前不能让 online 抢走进房请求。
   if (player.phase === 'preparing') return;
@@ -2248,6 +2249,7 @@ function bindPlaybackRecovery() {
     player.userPaused = !video.paused;
     player.autoplayBlocked = false;
     if (player.userPaused) {
+      player.lowBufferSince = 0;
       player.playSeq++;
       clearFirstFrameSession();
       clearRetryTimer();
@@ -2298,19 +2300,27 @@ function startBufferController() {
   bufferTimer = setInterval(tunePlaybackRate, 1000);
 }
 function stopBufferController() {
+  player.lowBufferSince = 0;
   clearInterval(bufferTimer);
   bufferTimer = null;
 }
 
 function tunePlaybackRate() {
   const video = $('#watchVideo');
-  if (!video || !state.currentRoom || video.paused) return;
-  const ranges = video.buffered;
-  if (!ranges || !ranges.length) return;
-  const depth = ranges.end(ranges.length - 1) - video.currentTime;
-  if (!Number.isFinite(depth) || depth <= 0) return;
+  // 只有同一次播放中连续观测到的低缓冲才触发降档，不能跨暂停或缓冲断点累加。
+  let depth = 0;
+  if (video && state.currentRoom && !video.paused && !video.seeking && !player.userPaused && !isBrowserOffline()) {
+    const ranges = video.buffered;
+    const time = video.currentTime;
+    for (let i = (ranges?.length || 0) - 1; i >= 0; i--) {
+      if (ranges.start(i) > time) continue;
+      depth = ranges.end(i) - time;
+      break;
+    }
+  }
 
-  if (depth < BUF_STALL) {
+  trackRecoveredLag(video, depth);
+  if (depth > 0 && depth < BUF_STALL) {
     player.lowBufferSince = player.lowBufferSince || Date.now();
     if (Date.now() - player.lowBufferSince > BUF_STALL_MS) {
       player.lowBufferSince = 0;
@@ -2411,6 +2421,7 @@ function resetStallWindow(now = monotonicNow()) {
 function handlePlaybackVisibility() {
   const st = player.stallState;
   if (isDocumentHidden()) {
+    resetRecoveredLag();
     if (st) st.wasHidden = true;
     if (probeActive) {
       pauseVisualProbes();
@@ -2474,6 +2485,7 @@ function checkPlaybackStall(video, now = monotonicNow()) {
   const wallGap = wallNow - st.lastWallAt;
   if (tickGap < 0 || tickGap > STALL_SLEEP_GAP_MS || Math.abs(wallGap - tickGap) > STALL_SLEEP_GAP_MS) {
     if (isDocumentHidden()) st.wasHidden = true;
+    resetRecoveredLag();
     resetStallWindow(now);
     return;
   }
@@ -2583,8 +2595,9 @@ function resumeVisualProbes() {
  */
 function startFrameProbe() {
   const video = $('#watchVideo');
-  const st = { since: Date.now(), frames: 0, over100: 0, over200: 0, maxGap: 0, last: 0 };
+  const st = { since: Date.now(), frames: 0, merged: 0, over100: 0, over200: 0, maxGap: 0, last: 0 };
   player.frameStats = st;
+  measureFrameWindow(st, playbackQualitySnapshot(video), st.since, false);
   if (!video?.requestVideoFrameCallback) return;
   const onFrame = (now, metadata) => {
     if (player.frameStats !== st) return;
@@ -2594,6 +2607,7 @@ function startFrameProbe() {
       // 兼容没有元数据的环境及重建视频源后的计数归零。
       const delta = presented - st.presented;
       st.frames += Number.isSafeInteger(delta) && delta > 0 ? delta : 1;
+      if (Number.isSafeInteger(delta) && delta > 1) st.merged += delta - 1;
       if (gap > 100) st.over100 += 1;
       if (gap > 200) st.over200 += 1;
       if (gap > st.maxGap) st.maxGap = Math.round(gap);
@@ -2632,13 +2646,37 @@ function stopStallProbe() {
   player.stallState = null;
 }
 
+function playbackQualitySnapshot(video) {
+  try { return video?.getVideoPlaybackQuality?.() || {}; }
+  catch { return {}; }
+}
+
+// 启动时取一次基线，其后复用半秒采样和上报快照。首个样本、计数器回退或不可用时
+// 重新建立基线，避免把跨源、后台或更早时段的累计掉帧算进本段。
+function measureFrameWindow(st, quality, now, report) {
+  const total = quality?.totalVideoFrames;
+  const dropped = quality?.droppedVideoFrames;
+  if (!Number.isSafeInteger(total) || !Number.isSafeInteger(dropped) || dropped < 0 || dropped > total) {
+    st.qualityBase = null;
+    return null;
+  }
+  const base = st.qualityBase;
+  const valid = base && total >= st.lastTotal && dropped >= st.lastDropped &&
+    total - st.lastTotal >= dropped - st.lastDropped;
+  st.lastTotal = total;
+  st.lastDropped = dropped;
+  if (report || !valid) st.qualityBase = { total, dropped, now };
+  if (!report || !valid || now <= base.now) return null;
+  return { ms: now - base.now, total: total - base.total, dropped: dropped - base.dropped };
+}
+
 function samplePlayback() {
   const video = $('#watchVideo');
   if (!video || !state.currentRoom) return;
   const ranges = video.buffered;
   const edge = ranges && ranges.length ? ranges.end(ranges.length - 1) : 0;
   const depth = edge - video.currentTime;
-  const quality = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : {};
+  const quality = playbackQualitySnapshot(video);
   const row = {
     t: +video.currentTime.toFixed(2),
     depth: +depth.toFixed(2),
@@ -2654,6 +2692,7 @@ function samplePlayback() {
   if (depth > 3) player.diagBufferLow = 99;                   // 恢复了就重置
 
   const now = Date.now();
+  if (player.frameStats) measureFrameWindow(player.frameStats, quality, now, false);
   // 播放头不动 = 画面停住（暂停不算）
   if (!video.paused && prev && Math.abs(row.t - prev.t) < 0.2) {
     if (!player.diagFrozenSince) player.diagFrozenSince = now;
@@ -2686,7 +2725,7 @@ function reportEvent(kind, extra = {}) {
 
   const ranges = video.buffered;
   const depth = ranges && ranges.length ? ranges.end(ranges.length - 1) - video.currentTime : 0;
-  const quality = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : {};
+  const quality = playbackQualitySnapshot(video);
   // 帧统计：报告后重置，得到「这一分钟里掉帧几次」的增量
   const st = player.frameStats;
   let frameStats = null;
@@ -2695,12 +2734,14 @@ function reportEvent(kind, extra = {}) {
     frameStats = {
       secs: +secs.toFixed(0),
       frames: st.frames,
+      mergedCallbacks: st.merged,
+      qualityWindow: measureFrameWindow(st, quality, now, true),
       fps: secs > 0 ? +(st.frames / secs).toFixed(1) : 0,
       hitch100: st.over100,
       hitch200: st.over200,
       maxGap: st.maxGap,
     };
-    st.since = now; st.frames = 0; st.over100 = 0; st.over200 = 0; st.maxGap = 0;
+    st.since = now; st.frames = 0; st.merged = 0; st.over100 = 0; st.over200 = 0; st.maxGap = 0;
   }
 
   const payload = {
@@ -2739,11 +2780,23 @@ const STARVE_LIMIT = 3;
 function onPlaybackStarved() {
   const video = $('#watchVideo');
   if (!state.currentRoom || !video) return;
+  // 跳转自身也会触发 waiting，不计入弱网降档，也不开启下一轮追帧。
+  if (video.seeking || (player.stallState?.ignoreWaitUntil || 0) > monotonicNow()) return;
   reportEvent('waiting');
   // 刚起播/切档时的 waiting 属正常，播放头还没走起来就不算
   if (video.currentTime < 5) return;
   if (player.clearing || player.needsReconnect || player.resolving || player.degrading) return;
 
+  const st = player.stallState;
+  if (st && canTrackLag(st, video) && st.depths?.length >= 3) {
+    // 冻结断流前的缓冲基准，避免恢复后的积压反过来抬高基准。
+    st.lag ??= {
+      now: monotonicNow(), time: video.currentTime, seq: player.playSeq,
+      reserve: Math.max(4, ...st.depths),
+    };
+    st.lag.playingAt = null;
+    st.lag.steady = null;
+  }
   const now = Date.now();
   player.starveMarks = (player.starveMarks || []).filter((t) => now - t < STARVE_WINDOW);
   player.starveMarks.push(now);
@@ -2752,36 +2805,66 @@ function onPlaybackStarved() {
   degradeQuality();
 }
 
-/**
- * 卡顿恢复后追回直播边缘：一次 freeze 会让播放点落后「平时的缓冲厚度」很多，
- * 之后延迟就一直偏大。恢复播放 5 秒（让缓冲重新长出来）后检查一次，
- * 若明显厚于平时的厚度，就一次性 seek 回平时的深度——是一次跳转，不是倍速。
- * 只对 FLV 生效：HLS 引擎有 liveMaxLatency 自己管，且 buffer 天然领先十几秒。
- */
+function canTrackLag(st, video) {
+  return video && video === st.video && player.flv && !player.hls && !st.signal?.aborted &&
+    !st.triggered && !player.retryTimer && !player.hostOffline &&
+    state.currentRoom?.key === st.roomKey && !player.clearing && !player.needsReconnect &&
+    !player.resolving && !player.degrading && !player.userPaused && !player.autoplayBlocked &&
+    !isDocumentHidden() && !isBrowserOffline() && !video.paused && !video.ended &&
+    !video.seeking && video.playbackRate === 1;
+}
+
+function resetRecoveredLag() {
+  const st = player.stallState;
+  if (!st) return;
+  st.lag = null;
+  st.depths = null;
+}
+
 function onPlaybackRecovered() {
-  const video = $('#watchVideo');
-  if (!state.currentRoom || !video || video.seeking) return;
-  if (player.clearing || player.needsReconnect || player.resolving || player.hls) return;
-  // 起播初期缓冲还在按 stash 目标积累，没有「平时厚度」可言
-  if (!player.diagRing || player.diagRing.length < 24) return;
-  const roomKey = state.currentRoom.key;
-  clearTimeout(player.recoverTimer);
-  player.recoverTimer = setTimeout(() => {
-    const v = $('#watchVideo');
-    if (!state.currentRoom || state.currentRoom.key !== roomKey || !v || v.seeking || v.paused) return;
-    if (player.clearing || player.needsReconnect || player.resolving || player.hls) return;
-    const edge = liveEdgeOf(v);
-    if (!edge) return;
-    const depth = edge - v.currentTime;
-    const rows = player.diagRing.map((r) => r.depth).filter((d) => d > 0.3).sort((a, b) => a - b);
-    const base = rows.length ? rows[Math.floor(rows.length / 2)] : 0;
-    // 明显厚于平时（多出 5s 以上）才算真的落后了
-    if (depth < Math.max(10, base + 5)) return;
-    const target = Math.max(0, edge - Math.max(2, base));
-    console.info('[player] 卡顿恢复后追回直播边缘：落后', depth.toFixed(1), 's，平时', base.toFixed(1), 's');
-    v.currentTime = target;
-    player.lastTime = target;
-  }, 5000);
+  const st = player.stallState;
+  if (st?.lag && st.lag.playingAt == null) st.lag.playingAt = monotonicNow();
+}
+
+// 复用每秒一次的缓冲采样。只追回本次等待新增的延迟，保留原有抗抖余量。
+function trackRecoveredLag(video, depth) {
+  const st = player.stallState;
+  if (!st || !player.flv) return;
+  if (!canTrackLag(st, video)) return resetRecoveredLag();
+  const lag = st.lag;
+  if (!lag) {
+    if (depth > 0 && Number.isFinite(depth) && video.readyState >= 3) {
+      const depths = st.depths ??= [];
+      depths.push(depth);
+      if (depths.length > 15) depths.shift();
+    }
+    return;
+  }
+  const now = monotonicNow();
+  if (lag.seq !== player.playSeq || now - lag.now > 60000) return resetRecoveredLag();
+  if (lag.playingAt == null) return;
+  // 若又在消耗缓冲或中间有断点，先保播放。短期内再次 waiting 会重新计时。
+  const time = video.currentTime;
+  if (video.readyState < 3 || depth < lag.reserve + 1.5 || !Number.isFinite(depth) ||
+      !video.buffered.length || video.buffered.start(video.buffered.length - 1) > time) {
+    lag.steady = null;
+    return;
+  }
+  const prev = lag.steady;
+  if (!prev || now - prev.now > 2000 || depth < prev.depth - 0.75 ||
+      Math.abs((now - prev.now) / 1000 - (time - prev.time)) > 0.5) {
+    lag.steady = { since: now, now, time, depth };
+    return;
+  }
+  Object.assign(prev, { now, time, depth });
+  if (now - lag.playingAt < 15000 || now - prev.since < 3000) return;
+  const lost = (now - lag.now) / 1000 - (time - lag.time);
+  const advance = Math.min(lost, depth - lag.reserve);
+  resetRecoveredLag();
+  if (advance < 1.5 || time <= lag.time) return;
+  st.ignoreWaitUntil = now + 1000;
+  video.currentTime = time + advance;
+  player.lastTime = video.currentTime;
 }
 
 /** 降到下一档清晰度；已经在最低档就什么都不做 */
@@ -2996,6 +3079,45 @@ function flvLoaderFor(engineSignal, onProcessingError) {
   };
 }
 
+// 虎牙桌面端静音起播先等可播，再对齐窗口刷新。遮挡或未收到
+// canplay 时仍按有界等待启动，避免在后台依赖 rAF。
+function alignHuyaStart(video, signal, ready) {
+  if (!IS_DESKTOP || state.currentRoom?.platform !== 'huya' || !video.muted ||
+      isDocumentHidden() || typeof cancelAnimationFrame !== 'function') return ready;
+
+  const autoplay = video.autoplay;
+  let frame, timer, done = false;
+  video.autoplay = false;
+  function cleanup() {
+    done = true;
+    if (frame != null) cancelAnimationFrame(frame);
+    clearTimeout(timer);
+    video.removeEventListener('canplay', schedule);
+  }
+  function start() {
+    if (done || signal.aborted) return;
+    cleanup();
+    ready();
+  }
+  function schedule() {
+    if (done || frame != null) return;
+    if (isDocumentHidden() || !video.muted || !video.paused) return start();
+    clearTimeout(timer);
+    timer = setTimeout(start, 50);
+    frame = requestAnimationFrame(start);
+  }
+  signal.addEventListener('abort', () => {
+    cleanup();
+    video.autoplay = autoplay;
+  }, { once: true });
+  video.addEventListener('canplay', schedule, { once: true });
+  return () => {
+    if (done || timer != null) return;
+    if (video.readyState >= 3) schedule();
+    else timer = setTimeout(start, 500);
+  };
+}
+
 function attachStream(stream, video, signal) {
   const ready = () => {
     if (signal.aborted || player.userPaused || player.needsReconnect) return;
@@ -3096,7 +3218,7 @@ function attachStream(stream, video, signal) {
       liveBufferLatencyChasing: false,
     });
     player.flv = flv;
-    flv.on(mpegts.Events.MEDIA_INFO, ready);
+    flv.on(mpegts.Events.MEDIA_INFO, alignHuyaStart(video, signal, ready));
     flv.on(mpegts.Events.ERROR, (errorType, errorDetail) => {
       if (signal.aborted || player.userPaused) return;
       const networkType = mpegts.ErrorTypes?.NETWORK_ERROR || 'NetworkError';
@@ -3709,6 +3831,9 @@ async function init() {
   }
   // 网络供不上 → 播放器等数据（waiting）。偶尔一次不必管，
   // 短时间内反复出现说明这档码率超出当前网络能力，自动降一档保流畅
+  for (const event of ['pause', 'seeking', 'ratechange']) {
+    $('#watchVideo').addEventListener(event, resetRecoveredLag);
+  }
   $('#watchVideo').addEventListener('waiting', onPlaybackStarved);
   // 恢复播放（playing）后检查有没有落后直播边缘太多，落后就追回来
   $('#watchVideo').addEventListener('playing', onPlaybackRecovered);
