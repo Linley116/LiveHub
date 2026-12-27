@@ -78,15 +78,16 @@ test('停读的 SSE 客户端只保留有限条消息和最新状态，不阻塞
     upstream.onStatus('connected', 'new-status');
     assert.equal(fast, 1000);
     assert.equal(writes.length, 1);
-    // 首轮恢复只能再写一条，第二次 drain 接着从未写出的消息开始。
+    // 首轮恢复只能写出最新状态，第二次 drain 从未写出的消息开始。
     response.emit('drain');
     assert.equal(writes.length, 2);
     blocked = false;
     response.emit('drain');
-    assert.equal(writes.length, 62);
+    assert.equal(writes.length, 3);
     assert.match(writes[1], /new-status/);
-    assert.match(writes[2], /"content":"940"/);
-    assert.match(writes.at(-1), /"content":"999"/);
+    const contents = text => [...text.matchAll(/"content":"(\d+)"/g)].map(m => Number(m[1]));
+    assert.deepEqual(contents(writes[0]), Array.from({ length: 60 }, (_, i) => i));
+    assert.deepEqual(contents(writes[2]), Array.from({ length: 60 }, (_, i) => 940 + i));
   } finally {
     const done = once(response, 'close');
     client.destroy();
@@ -140,4 +141,57 @@ test('抖音断线仅续传漏掉的弹幕，重新进房或切台不重播，�
   await new Promise(resolve => setImmediate(resolve));
   t.mock.timers.tick(60000);
   assert.equal(getDanmakuStatus('douyin').activeRooms, 0);
+});
+
+test('同轮弹幕合并写入，续传游标与状态有序，单条消息无需等待定时器', async t => {
+  let feed;
+  const original = CONNECTORS.douyin;
+  CONNECTORS.douyin = { meta: {}, connect(o) { feed = o; return { close() {} }; } };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.after(() => { CONNECTORS.douyin = original; });
+  const { server, port } = await startServer({ port: 0 });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  let response;
+  server.on('request', (_, res) => { response = res; });
+  const req = http.get({ host: '127.0.0.1', port, path: '/api/danmaku/stream?platform=douyin&room=batch', agent: false });
+  const [client] = await once(req, 'response');
+  const done = once(response, 'close');
+  const writes = [];
+  t.mock.method(response, 'write', chunk => { writes.push(chunk); return true; });
+  try {
+    feed.onMessage({ content: 'a' });
+    feed.onMessage({ content: 'b' });
+    feed.onStatus('connected', 'ready');
+    feed.onMessage({ content: 'c' });
+    await Promise.resolve();
+    assert.equal(writes.length, 2);
+    const events = writes.join('').trim().split('\n\n');
+    assert.deepEqual(events.map(e => e.split('\n')[0]), ['event: message', 'event: message', 'event: status', 'event: message']);
+    for (const [i, e] of [events[0], events[1], events[3]].entries()) {
+      const [, id, data] = e.split('\n');
+      const payload = JSON.parse(data.slice(6));
+      assert.equal(id, 'id: ' + payload.eventId);
+      assert.ok(id.endsWith('.' + (i + 1)));
+      assert.equal(payload.content, 'abc'[i]);
+    }
+
+    // 超长消息及时写出，同一轮的后续短消息仍要在微任务中发送。
+    writes.length = 0;
+    feed.onMessage({ content: 'x'.repeat(17000) });
+    assert.equal(writes.length, 1);
+    feed.onMessage({ content: 'after-large' });
+    await Promise.resolve();
+    assert.equal(writes.length, 2);
+    assert.match(writes[1], /after-large/);
+
+    // 会话在微任务执行前被关闭，不能再写入旧消息。
+    feed.onMessage({ content: 'discard' });
+    response.end();
+    await Promise.resolve();
+    assert.equal(writes.length, 2);
+  } finally {
+    client.destroy();
+    await done;
+    t.mock.timers.tick(60000);
+  }
 });
