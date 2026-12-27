@@ -900,3 +900,93 @@ test('点击暂停、离线和缓冲区断点立即结束当前低缓冲计时',
   f.win.dispatchEvent(new Event('offline'));
   assert.equal(f.player.lowBufferSince, 0);
 });
+
+function lagFixture(base = 5) {
+  const f = createFixture();
+  const { env, video, state, player } = f;
+  state.currentRoom = { key: 'test', platform: 'douyu' };
+  player.flv = {};
+  env.armStallMonitor(video, new AbortController().signal);
+  env.reportEvent = () => {};
+  Object.assign(video, {
+    currentTime: 10, playbackRate: 1,
+    buffered: { length: 1, start: () => 0, end: () => video.currentTime + f.depth },
+  });
+  f.depth = base;
+  for (let i = 0; i < 5; i++) env.tunePlaybackRate();
+  f.wait = async ms => {
+    env.onPlaybackStarved();
+    await f.advanceBy(ms);
+    env.onPlaybackRecovered();
+  };
+  f.play = async seconds => {
+    for (let i = 0; i < seconds; i++) {
+      await f.advanceBy(1000);
+      video.currentTime++;
+      env.tunePlaybackRate();
+    }
+  };
+  return f;
+}
+
+test('真实等数据后只追新增延迟，保留原缓冲，seek 不导致重追或降档', async () => {
+  const f = lagFixture();
+  await f.wait(4000);
+  f.depth = 8;
+  await f.play(14);
+  assert.equal(f.video.currentTime, 24);
+  await f.play(1);
+  assert.equal(f.video.currentTime, 28);
+  f.env.onPlaybackStarved();
+  assert.equal(f.player.starveMarks.length, 1);
+  f.env.onPlaybackRecovered();
+  await f.play(16);
+  assert.equal(f.video.currentTime, 44);
+});
+
+test('短卡后即使缓冲暴涨也只追实际损失，二次等待重置稳定期', async () => {
+  const f = lagFixture(2);
+  await f.wait(2000);
+  f.depth = 12;
+  await f.play(12);
+  await f.wait(1000);
+  await f.play(14);
+  assert.equal(f.video.currentTime, 36);
+  await f.play(1);
+  assert.equal(f.video.currentTime, 40);
+});
+
+test('弱网继续消耗缓冲时不追，恢复后保留至少四秒', async () => {
+  const f = lagFixture(2);
+  await f.wait(6000);
+  f.depth = 8;
+  await f.play(14);
+  f.depth = 6;
+  await f.play(1);
+  assert.equal(f.video.currentTime, 25);
+  await f.play(3);
+  assert.equal(f.video.currentTime, 30);
+});
+
+test('暂停、后台、手动切换、跨段缓冲、HLS 和离线不触发恢复跳转', async () => {
+  for (const change of [
+    f => { f.player.userPaused = true; },
+    f => { f.env.document.hidden = true; f.env.handlePlaybackVisibility(); f.env.document.hidden = false; },
+    f => { f.video.seeking = true; },
+    f => { f.video.playbackRate = 1.5; },
+    f => { f.player.playSeq++; },
+    f => { f.player.stallState.triggered = true; },
+    f => { f.player.retryTimer = 1; },
+    f => { f.env.checkPlaybackStall(f.video, 90000); },
+    f => { f.video.buffered = { length: 2, start: i => i ? 99 : 0, end: i => i ? 120 : 48 }; },
+    f => { f.player.hls = {}; },
+    f => { f.nav.onLine = false; },
+  ]) {
+    const f = lagFixture();
+    await f.wait(4000);
+    f.depth = 10;
+    change(f);
+    await f.play(17);
+    assert.equal(f.video.currentTime, 27);
+  }
+});
