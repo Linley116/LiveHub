@@ -66,6 +66,7 @@ for (const [name, enter, code, expected] of [
   ['空白后要求验证', n => n === 1 ? new Response('') : Response.json({ message: '请完成验证' }), 'DOUYIN_VERIFICATION', retried],
   ['HTML', () => new Response('<html>private-marker</html>'), 'DOUYIN_INVALID_RESPONSE', single],
   ['截断 JSON', () => new Response('{"private-marker":'), 'DOUYIN_INVALID_RESPONSE', single],
+  ['数组伪装房间', () => reply({ status: 4, web_rid: ['sample'] }), 'DOUYIN_INVALID_RESPONSE', single],
   ['数组伪装下播', () => reply({ status: [4] }), 'DOUYIN_INVALID_RESPONSE', single],
   ['布尔值伪装成功', () => Response.json({ status_code: false, data: { data: [{ status: 4 }] } }), 'DOUYIN_INVALID_RESPONSE', single],
   ['缺少开播状态', () => reply({}), 'DOUYIN_INVALID_RESPONSE', single],
@@ -175,3 +176,81 @@ test('抖音异常流字段不能生成伪线路或触发新请求', async t => 
   await assert.rejects(open(), { code: 'DOUYIN_NO_STREAM', retryable: false });
   assert.deepEqual(calls, single);
 });
+
+const pageStream = { flv_pull_url: { HD1: 'https://sample.douyincdn.com/mock.flv' } };
+
+test('首次空白且页面已开播，直接使用同房间档位，不重建会话', async t => {
+  const { calls, open } = await mockDouyin(t, () => new Response(' '));
+  const data = await open({ desktopLive: { read: () => pageStream, watch: assert.fail } });
+  assert.equal(data.streams[0].url, pageStream.flv_pull_url.HD1);
+  assert.equal(data.qualityMode, 'local');
+  assert.deepEqual(calls, single);
+});
+
+test('退避期间收到在播结果时取消监听且不再请求，读取时重新检查权限', async t => {
+  const { calls, open } = await mockDouyin(t, () => new Response(''));
+  let ready = false, detached = false;
+  const data = await open({ desktopLive: {
+    read: () => ready ? pageStream : null,
+    watch(wake) {
+      ready = true;
+      wake();
+      return () => { detached = true; };
+    },
+  }, checkAccess: () => { if (ready) assert.ok(detached); } });
+  assert.equal(data.live, true);
+  assert.equal(detached, true);
+  assert.deepEqual(calls, [...single, 'delay']);
+});
+
+test('重建会话返回验证时，即使页面刚刚出流也必须停止', async t => {
+  let ready = false;
+  const { calls, open } = await mockDouyin(t, () => new Response(''), n => {
+    if (n === 2) ready = true;
+    return new Response('', { status: ready ? 429 : 200 });
+  });
+  await assert.rejects(open({ desktopLive: { read: () => ready ? pageStream : null, watch() {} } }),
+    { code: 'DOUYIN_RATE_LIMIT', retryable: false });
+  assert.deepEqual(calls, [...single, 'delay', 'page']);
+});
+
+test('官方页面在会话重建期间就绪，重建完成并确认权限后才采纳', async t => {
+  let ready = false;
+  const { calls, open } = await mockDouyin(t, () => new Response(''), n => {
+    if (n === 2) ready = true;
+    return new Response('');
+  });
+  const result = await open({ desktopLive: { read: () => ready ? pageStream : null, watch() {} } });
+  assert.equal(result.live, true);
+  assert.deepEqual(calls, [...single, 'delay', 'page']);
+});
+
+test('首轮空白但页面为下播，保留正常重试预算并解除监听', async t => {
+  const { calls, open } = await mockDouyin(t, n => n === 1 ? new Response('') : reply({ status: 4 }));
+  let detached = false;
+  const result = await open({ desktopLive: {
+    read: () => ({ offline: true }), watch: () => () => { detached = true; },
+  } });
+  assert.equal(result.live, false);
+  assert.equal(detached, true);
+  assert.deepEqual(calls, retried);
+});
+
+for (const [name, enter, error, expected, metadataOnly] of [
+  ['下播', () => reply({ status: 4 }), null, single],
+  ['接口有流', live, null, single],
+  ['缺失房间', () => Response.json({ data: {} }), 'DOUYIN_ROOM_MISSING', retried],
+  ['验证', () => Response.json({ message: '请完成验证' }), 'DOUYIN_VERIFICATION', single],
+  ['目录查询', () => new Response(''), 'DOUYIN_EMPTY_RESPONSE', retried, true],
+  ['跳转到验证页', () => new Response('', { status: 302 }), 'DOUYIN_INVALID_RESPONSE', single],
+  ['非 200 空响应', () => new Response(null, { status: 204 }), 'DOUYIN_INVALID_RESPONSE', single],
+  ['正文异常', () => new Response('<html>'), 'DOUYIN_INVALID_RESPONSE', single],
+]) {
+  test('页面更早就绪也不能抢占' + name, async t => {
+    const { calls, open } = await mockDouyin(t, enter);
+    const task = open({ metadataOnly, desktopLive: { read: assert.fail, watch: assert.fail } });
+    if (error) await assert.rejects(task, { code: error });
+    else assert.equal((await task).live, name === '接口有流');
+    assert.deepEqual(calls, expected);
+  });
+}

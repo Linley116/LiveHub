@@ -57,12 +57,13 @@ function install(parseMedia) {
       return send({ blocked: true });
     }
     if (sequence !== latest) return;
-    const room = data?.data?.[0];
-    if (!room || Number(result?.status_code ?? result?.code ?? 0) !== 0) return;
-    if (room.web_rid != null && String(room.web_rid) !== location.pathname.slice(1)) return;
+    const room = Array.isArray(data?.data) && data.data[0];
+    if (!room || ![0, '0'].includes(result?.status_code ?? result?.code ?? 0)) return;
+    if (room.web_rid != null && (!['number', 'string'].includes(typeof room.web_rid) ||
+        String(room.web_rid) !== location.pathname.slice(1))) return;
     // 下播页也会预加载推荐流。仅接受本次 enter 的主记录，不取 similar_rooms。
-    if (Number(room.status) === 4 && !room.stream_url) return send({ offline: true });
-    if (Number(room.status) !== 2 || !room.stream_url) return;
+    if ([4, '4'].includes(room.status) && !room.stream_url) return send({ offline: true });
+    if (![2, '2'].includes(room.status) || !room.stream_url) return;
     const media = parseMedia(room.stream_url);
     // 只传公开展示字段，禁止透传用户对象、响应正文和请求信息。
     const owner = room.owner || {};

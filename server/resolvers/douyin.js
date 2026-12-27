@@ -98,13 +98,14 @@ function invalidResponse() {
 async function fetchEnter(rid) {
   const qs = new URLSearchParams({ ...ENTER_PARAMS, web_rid: rid });
   const text = await getText(`https://live.douyin.com/webcast/room/web/enter/?${qs}`, {
-    jar,
+    jar, redirect: 'manual', expectedStatus: 200,
     headers: {
       Referer: `https://live.douyin.com/${rid}`,
       Accept: 'application/json, text/plain, */*',
     },
   }).catch((error) => {
     checkAccess(error.status, error.detail);
+    if (error.status > 200 && error.status < 400) invalidResponse();
     throw error;
   });
   if (!text.trim()) return { empty: true };
@@ -126,9 +127,28 @@ async function fetchEnter(rid) {
   if (status !== 0 && status !== '0') invalidResponse();
   if (data?.data != null && !Array.isArray(data.data)) invalidResponse();
   const room = data?.data?.[0];
-  if (room?.web_rid != null) assertRoom('douyin', rid, room.web_rid);
+  if (room?.web_rid != null) {
+    if (!['string', 'number'].includes(typeof room.web_rid)) invalidResponse();
+    assertRoom('douyin', rid, room.web_rid);
+  }
   if (room && ![2, 4, '2', '4'].includes(room.status)) invalidResponse();
   return { room, user: data?.user || {} };
+}
+
+// 空白和缺字段共用一次重试预算。页面就绪、窗口失效或计时结束均清理监听。
+async function waitForRetry(page) {
+  let unsubscribe;
+  let timer;
+  try {
+    await new Promise(resolve => {
+      const backoff = 700 + Math.random() * 600;
+      timer = setTimeout(resolve, Math.max(backoff, page?.waitMs ?? 0));
+      unsubscribe = page?.watch(resolve);
+    });
+  } finally {
+    clearTimeout(timer);
+    unsubscribe?.();
+  }
 }
 
 export async function resolve(roomId, opts = {}) {
@@ -140,11 +160,23 @@ export async function resolve(roomId, opts = {}) {
   let res = await fetchEnter(rid);
   const firstEmpty = res.empty;
   if (!res.room) {
-    // 空白和缺字段共用一次重试预算，避免交替出现时重复请求。
-    await new Promise((r) => setTimeout(r, 700 + Math.random() * 600));
-    opts.checkAccess?.();
+    // 只在首次明确空正文时采纳同房间页面。缺字段、下播和访问限制不能走捷径。
+    const page = firstEmpty && !opts.metadataOnly ? opts.desktopLive : null;
+    const readLive = () => {
+      opts.checkAccess?.();
+      const playback = page?.read();
+      if (playback && !playback.offline && !playback.blocked) return desktopResult(rid, playback);
+    };
+    if (page) {
+      const live = readLive();
+      if (live) return live;
+    }
+    await waitForRetry(page);
+    const ready = readLive();
+    if (ready) return ready;
     await ensureSession(rid, { force: true });
-    opts.checkAccess?.();
+    const late = readLive();
+    if (late) return late;
     applyAccount('douyin', jar);
     res = await fetchEnter(rid);
   }
@@ -186,6 +218,10 @@ export async function fromDesktopPlayback(shadow, roomId) {
   checkDesktopAccess(shadow, roomId);
   const playback = await shadow.getPlayback(roomId);
   checkDesktopAccess(shadow, roomId);
+  return desktopResult(roomId, playback);
+}
+
+function desktopResult(roomId, playback) {
   if (!playback || playback.blocked) return null;
   if (playback.offline === true) return { platform: 'douyin', roomId, live: false, streams: [], online: 0 };
   const streams = extractStreams(playback);

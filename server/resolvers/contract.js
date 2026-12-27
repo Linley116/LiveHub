@@ -4,6 +4,7 @@ import { assertRoom } from '../lib/room-identity.js';
 /**
  * @typedef {'bilibili'|'huya'|'douyu'|'douyin'} Platform
  * @typedef {{metadataOnly?: boolean, checkAccess?: () => void, qn?: string|number,
+ *   desktopLive?: {waitMs: number, read: () => unknown, watch: (wake: () => void) => (() => void)|undefined},
  *   ratio?: string|number, rate?: string|number, quality?: string}} ResolveOptions
  * @typedef {{id: Platform, name: string, color: string,
  *   resolve: (id: string, options: ResolveOptions) => Promise<unknown>}} PlatformAdapter

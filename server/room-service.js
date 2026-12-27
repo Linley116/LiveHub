@@ -147,7 +147,15 @@ export async function resolveCached(platform, roomId, opts, fresh, shadow, clien
     try {
       checkAccess();
       if (!current()) expired();
-      const data = await resolveRoom(platform, roomId, { ...opts, checkAccess }).catch(async err => {
+      const desktopLive = platform === 'douyin' && generation && shadow?.recentLive ? {
+        get waitMs() { return shadow.liveWaitMs(roomId); },
+        read: () => {
+          if (!current()) expired();
+          return shadow.recentLive(roomId);
+        },
+        watch: wake => shadow.watchLive(roomId, wake),
+      } : undefined;
+      const data = await resolveRoom(platform, roomId, { ...opts, checkAccess, desktopLive }).catch(async err => {
         checkAccess();
         if (!current()) expired();
         if (!shadow || err.code !== 'DOUYIN_EMPTY_RESPONSE') throw err;

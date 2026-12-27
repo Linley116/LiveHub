@@ -4,7 +4,7 @@
 // 跟登录态无关。与其把这套签名移植到服务端（易碎，改一次崩一次），
 // 不如开一个隐藏窗口加载官方直播间页，让页面自己算、自己收，我们从旁把响应体复制一份。
 //
-// 房间信息接口持续为空时，允许复用该窗口刚收到的同房间播放信息。
+// 房间信息接口为空时，允许复用该窗口刚收到的同房间播放信息。
 const path = require('node:path');
 const { ipcMain, BrowserWindow } = require('electron');
 
@@ -30,6 +30,9 @@ function getShadows() {
 const PLAYBACK_TTL = 30_000;
 // 从官方页开始加载计算，避免服务端快速返回空正文时过早放弃；不另发请求。
 const PAGE_LOAD_BUDGET = 10_000;
+// 第 42 项实测页面结果 P95 约 2.3 秒，超过窗口则按原流程再请求一次。
+const LIVE_WAIT_MS = 2400;
+const RECENT_LIVE_TTL = 10_000;
 
 function validPage(entry) {
   if (!entry || entry.win.isDestroyed()) return false;
@@ -101,6 +104,42 @@ function receivePlayback(event, payload) {
     entry.receivedAt = Date.now();
   }
   entry.wake?.();
+  notifyPlayback(entry);
+}
+
+function notifyPlayback(entry) {
+  for (const wake of entry.listeners || []) wake();
+}
+
+// 从开始加载计时，与原退避重叠。已有状态、旧页面和时钟回拨都不延长等待。
+function liveWaitMs(roomId) {
+  const entry = shadowWindows.get(roomId);
+  if (!entry || entry.playback || entry.blocked) return 0;
+  const elapsed = Date.now() - entry.openedAt;
+  return elapsed >= 0 ? Math.max(0, LIVE_WAIT_MS - elapsed) : 0;
+}
+
+// 旧的 30 秒缓存仍按原流程处理。
+function recentLive(roomId) {
+  const entry = shadowWindows.get(roomId);
+  if (playbackState(roomId) !== true) return null;
+  const age = Date.now() - entry.receivedAt;
+  return age >= 0 && age < RECENT_LIVE_TTL ? entry.playback : null;
+}
+
+function watchLive(roomId, wake) {
+  const entry = shadowWindows.get(roomId);
+  if (!entry) return;
+  const generation = entry.generation;
+  const listener = () => {
+    if (entry.blocked || entry.generation !== generation || shadowWindows.get(roomId) !== entry || recentLive(roomId)) {
+      entry.listeners.delete(listener);
+      wake();
+    }
+  };
+  entry.listeners ??= new Set();
+  entry.listeners.add(listener);
+  return () => entry.listeners.delete(listener);
 }
 
 function playbackSession(roomId) {
@@ -153,6 +192,7 @@ function release(entry) {
   entry.wake?.();
   entry.playback = null;
   if (shadowWindows.get(entry.roomId) === entry) shadowWindows.delete(entry.roomId);
+  notifyPlayback(entry);
 }
 
 function openShadow(roomId) {
@@ -196,6 +236,7 @@ function openShadow(roomId) {
       entry.blocked = true;
       entry.wake?.();
     }
+    notifyPlayback(entry);
   });
   win.on('closed', () => release(entry));
 
@@ -219,6 +260,7 @@ function recoverShadow(roomId) {
   entry.timer = null;
   entry.queue.length = 0;
   entry.wake?.();
+  notifyPlayback(entry);
   entry.pending = null;
   entry.playback = null;
   entry.win.loadURL(`https://live.douyin.com/${entry.roomId}`)
@@ -300,6 +342,9 @@ module.exports = {
   setServerPort,
   getShadows,
   getPlayback,
+  liveWaitMs,
+  recentLive,
+  watchLive,
   preparePlayback,
   playbackSession,
   playbackState,

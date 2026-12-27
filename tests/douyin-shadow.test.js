@@ -417,3 +417,137 @@ test('桌面手动重连只采纳重载后的同房间地址，页面代次在�
   assert.equal(result.streams.length, 1);
   assert.equal(new URL(result.streams[0].url, origin).searchParams.get('u'), updated);
 });
+
+test('桌面快速取流只接受当前页面新鲜在播状态，拒绝旧缓存、跨房和下播', () => {
+  const { shadow, entry, emit } = desktop();
+  emit(stream);
+  assert.equal(shadow.recentLive('42').flv_pull_url.HD1, flv);
+  assert.equal(shadow.recentLive('43'), null);
+  entry.receivedAt -= 11_000;
+  assert.equal(shadow.playbackState('42'), true);
+  assert.equal(shadow.recentLive('42'), null);
+  emit(stream);
+  entry.win.url = origin + '/43';
+  assert.equal(shadow.recentLive('42'), null);
+  entry.win.url = origin + '/42';
+  emit({ offline: true });
+  assert.equal(shadow.recentLive('42'), null);
+  emit(stream);
+  assert.ok(shadow.recentLive('42'));
+  emit({ blocked: true });
+  assert.equal(shadow.recentLive('42'), null);
+  shadow.closeAllShadows();
+});
+
+test('退避监听只因可用直播、受限或会话失效唤醒，清理后不会再通知', () => {
+  for (const reason of ['live', 'restricted', 'close', 'reload']) {
+    const { shadow, entry, emit } = desktop();
+    let count = 0;
+    const off = shadow.watchLive('42', () => { count++; });
+    emit({ offline: true });
+    emit({ roomId: '43', ...stream });
+    assert.equal(count, 0);
+    if (reason === 'live') emit(stream);
+    if (reason === 'restricted') emit({ blocked: true });
+    if (reason === 'close') shadow.closeShadow('42');
+    if (reason === 'reload') shadow.recoverShadow('42');
+    assert.equal(count, 1);
+    off();
+    assert.equal(entry.listeners.size, 0);
+    shadow.closeAllShadows();
+    assert.equal(count, 1);
+  }
+});
+
+test('桌面页面不把数组或布尔值当成在播状态或成功码，也不读取推荐流', () => {
+  const f = page();
+  const room = { status: 2, stream_url: stream };
+  f.xhr(endpoint, { data: { data: [{ ...room, web_rid: ['42'] }] } });
+  f.xhr(endpoint, { data: { data: { 0: room } } });
+  f.xhr(endpoint, { status_code: false, data: { data: [room] } });
+  f.xhr(endpoint, { data: { data: [{ ...room, status: [2] }] } });
+  f.xhr(endpoint, { data: { data: [{ status: 4 }], similar_rooms: [room] } });
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].payload.offline, true);
+  assert.equal(f.sent[0].payload.flv_pull_url, undefined);
+});
+
+for (const [action, code] of [
+  ['开播', null], ['关闭', 'ROOM_CHANGED'], ['重载', 'ROOM_CHANGED'],
+  ['限制', 'DOUYIN_ACCESS_DENIED'], ['退出账号', 'SESSION_CHANGED'],
+]) {
+  test('首次空白后等待页面期间' + action + '，本轮最多一次进房请求且释放监听', { timeout: 3000 }, async t => {
+    const { resolveCached } = await import('../server/room-service.js');
+    const { invalidateSession } = await import('../server/lib/session.js');
+    const { shadow, entry, emit } = desktop();
+    t.after(() => shadow.closeAllShadows());
+    const started = Promise.withResolvers();
+    const watch = shadow.watchLive;
+    shadow.watchLive = (...args) => {
+      const off = watch(...args);
+      started.resolve();
+      return off;
+    };
+    let requests = 0;
+    t.mock.method(globalThis, 'fetch', async url => {
+      if (new URL(url).pathname.includes('/webcast/')) requests++;
+      return new Response('');
+    });
+    const pending = resolveCached('douyin', '42', {}, false, shadow, {});
+    await started.promise;
+    if (action === '关闭') shadow.closeShadow('42');
+    if (action === '重载') shadow.recoverShadow('42');
+    if (action === '限制') emit({ blocked: true });
+    if (action === '退出账号') invalidateSession('douyin');
+    emit(stream);
+    if (code) await assert.rejects(pending, { code });
+    else {
+      const data = await pending;
+      assert.equal(data.roomId, '42');
+      assert.equal(data.streams[0].url, flv);
+    }
+    assert.equal(requests, 1);
+    assert.equal(entry.listeners.size, 0);
+  });
+}
+
+test('页面预算从开窗计算，超时、页面已有状态和时钟回拨不延长退避', () => {
+  let now = 10000;
+  const { shadow, entry, emit } = desktop(null, { Date: { now: () => now } });
+  assert.equal(shadow.liveWaitMs('42'), 2400);
+  now += 400;
+  assert.equal(shadow.liveWaitMs('42'), 2000);
+  now += 2000;
+  assert.equal(shadow.liveWaitMs('42'), 0);
+  now = entry.openedAt - 1;
+  assert.equal(shadow.liveWaitMs('42'), 0);
+  now = entry.openedAt + 1;
+  emit({ offline: true });
+  assert.equal(shadow.liveWaitMs('42'), 0);
+  shadow.closeAllShadows();
+  assert.equal(shadow.liveWaitMs('42'), 0);
+});
+
+test('接口空白后页面没有出流，只等一次剩余窗口，随后重试仍能确认下播', async t => {
+  const { resolveCached } = await import('../server/room-service.js');
+  const { shadow, entry } = desktop();
+  t.after(() => shadow.closeAllShadows());
+  let enters = 0;
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (new URL(url).pathname.includes('/webcast/') && ++enters === 2) {
+      return Response.json({ data: { data: [{ web_rid: '42', status: 4 }] } });
+    }
+    return new Response('');
+  });
+  const waits = [];
+  t.mock.method(globalThis, 'setTimeout', (fn, delay) => {
+    waits.push(delay);
+    queueMicrotask(fn);
+  });
+  shadow.liveWaitMs = () => 2100;
+  const result = await resolveCached('douyin', '42', {}, false, shadow, {});
+  assert.equal(result.live, false);
+  assert.deepEqual(waits, [2100]);
+  assert.equal(enters, 2);
+  assert.equal(entry.listeners.size, 0);
+});
