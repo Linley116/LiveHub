@@ -357,8 +357,7 @@ export class FlvTagSplitter {
   }
 
   decode(buf) {
-    const ts = (buf[7] * 0x1000000) + buf.readUIntBE(4, 3);
-    return { type: buf[0], ts, buf };
+    return { type: buf[0], ts: tagTime(buf), buf };
   }
 }
 
@@ -440,6 +439,81 @@ export class FlvTimeline {
   }
 }
 
+// 虎牙部分 960×544 AVC 流自报 24 fps，实测却是约 30 fps，常见长短帧交替。
+// 只认 FLV onMetaData 中的 AMF0 数值字段。缺少尺寸时保持原样。
+function amfNumber(name, value) {
+  const field = Buffer.alloc(2 + name.length + 1 + 8);
+  field.writeUInt16BE(name.length);
+  field.write(name, 2);
+  field.writeDoubleBE(value, 3 + name.length);
+  return field;
+}
+const HUYA_WIDTH = amfNumber('width', 960);
+const HUYA_HEIGHT = amfNumber('height', 544);
+const FRAME_MS = 1000 / 30;
+
+function tagTime(b) {
+  return b[7] * 0x1000000 + b.readUIntBE(4, 3);
+}
+
+export class HuyaFrameClock {
+  static fromMetadata(buf) {
+    if (buf[0] !== 18 || !buf.includes('onMetaData') || !buf.includes(HUYA_WIDTH) || !buf.includes(HUYA_HEIGHT)) return null;
+    return new HuyaFrameClock();
+  }
+
+  last = -1;
+  lastVideo = -1;
+  anchor = null;
+  count = 0;
+  active = false;
+  jitter = 0;
+  clock = 0;
+
+  // 复用代理已有的抖动队列，仅查看下一条的边界，不等待新数据。
+  write(buf, next) {
+    const raw = tagTime(buf);
+    const previous = this.last;
+    this.last = raw;
+    if (buf[0] !== 9) return buf;
+    const previousVideo = this.lastVideo;
+    this.lastVideo = raw;
+    if (buf.length <= 20 || (buf[11] !== 0x17 && buf[11] !== 0x27) ||
+        buf[12] !== 1 || buf.readUIntBE(13, 3) !== 0) {
+      this.anchor = null;
+      this.active = false;
+      return buf;
+    }
+
+    // 跳点或编码配置变化后重新观察。每秒按真实跨度复核帧率和抖动。
+    const error = raw - (this.clock + FRAME_MS);
+    if (this.anchor === null || Math.abs(error) > 24) {
+      this.clock = this.anchor = raw;
+      this.count = this.jitter = 0;
+      this.active = false;
+      return buf;
+    }
+    // 预测值占 88%，本帧实测值占 12%。只平滑局部抖动，不固定整段帧率。
+    this.clock = raw - error * 0.88;
+    if (Math.abs(error) >= 6) this.jitter++;
+    if (++this.count === 30) {
+      this.active = Math.abs(raw - this.anchor - 1000) <= 22 && this.jitter >= 3;
+      this.anchor = raw;
+      this.count = this.jitter = 0;
+    }
+    if (!this.active) return buf;
+
+    // 不跨相邻包、不碰音频，校正相对原始时间始终有界，避免累计漂移。
+    const lower = Math.max(previousVideo + 1, previous, raw - 10);
+    const boundary = next ? tagTime(next) - (next[0] === 9 ? 1 : 0) : raw;
+    const upper = Math.min(boundary, raw + 10);
+    if (lower > raw || upper < raw) return buf;
+    const ts = Math.min(upper, Math.max(lower, Math.round(this.clock)));
+    this.last = this.lastVideo = ts;
+    return ts === raw ? buf : retag(buf, ts);
+  }
+}
+
 async function streamFlv({ url, platform, headers, res, upstream, refresh, signal, room = '', line = '' }) {
   for (const h of ['content-type', 'content-range', 'accept-ranges', 'last-modified', 'etag']) {
     const v = upstream.headers.get(h);
@@ -487,7 +561,8 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
       queuedBytes -= item.chunk.length;
       try {
         // write(false) 表示这一块已接收，下一块必须等 drain。
-        if (!res.write(item.chunk)) {
+        const chunk = item.clock ? item.clock.write(item.chunk, queue[0]?.chunk) : item.chunk;
+        if (!res.write(chunk)) {
           blocked = true;
           res.once('drain', onDrain);
         }
@@ -501,8 +576,8 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
   }
   const pumpTimer = setInterval(pump, 25);
 
-  const enqueue = (chunk) => {
-    queue.push({ chunk, at: Date.now() });
+  const enqueue = (chunk, clock) => {
+    queue.push({ chunk, clock, at: Date.now() });
     queuedBytes += chunk.length;
   };
 
@@ -574,13 +649,18 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
           if (!tags.length) continue;
           conn.tags += tags.length;
           conn.lastTs = tags[tags.length - 1].ts;
+          // 备用连接在切换前就会收到唯一的元数据包，必须先识别尺寸。
+          if (platform === 'huya') {
+            const metadata = tags.find(tag => tag.type === 18);
+            if (metadata) conn.clock = HuyaFrameClock.fromMetadata(metadata.buf);
+          }
           if (conn !== active) continue;   // 还没换上的连接只把 socket 排空，一个字节都不发
           lastTagAt = Date.now();
           everTagged = true;
           silentFails = 0;
           for (const tag of tags) {
             const buf = timeline.accept(conn.seg, tag);
-            if (buf) enqueue(buf);
+            if (buf) enqueue(buf, conn.clock);
           }
           // 直接暂停上游读取，去掉原先每 8ms 轮询的第二条队列。
           if (blocked || queuedBytes >= FLV_MAX_QUEUE) {

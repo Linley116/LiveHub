@@ -11,7 +11,7 @@ const dir = await fs.mkdtemp(path.join(tmpdir(), 'livehub-proxy-'));
 process.env.LIVEHUB_DATA_DIR = dir;
 process.env.LIVEHUB_FLV_JITTER_MS = '0';
 after(() => fs.rm(dir, { recursive: true }));
-const { FlvTagSplitter, FlvTimeline, proxyHandler } = await import('../server/proxy.js');
+const { FlvTagSplitter, FlvTimeline, HuyaFrameClock, proxyHandler } = await import('../server/proxy.js');
 const header = Buffer.from('464c5601050000000900000000', 'hex');
 
 function tag(type, size, ts) {
@@ -54,6 +54,165 @@ function packet(type, ts, bytes) {
 function timestamp(buf) {
   return buf[7] * 0x1000000 + buf.readUIntBE(4, 3);
 }
+
+function huyaMetadata(height = 544) {
+  function field(name, n) {
+    const bytes = Buffer.alloc(8);
+    bytes.writeDoubleBE(n);
+    return Buffer.concat([Buffer.from([0, name.length]), Buffer.from(name), Buffer.from([0]), bytes]);
+  }
+  return packet(18, 0, Buffer.concat([
+    Buffer.from('\x02\x00\x0aonMetaData\x08\x00\x00\x00\x03', 'latin1'),
+    field('width', 960), field('height', height), field('framerate', 24), Buffer.from([0, 0, 9]),
+  ])).buf;
+}
+
+const avc = (ts, cts = 0) => packet(9, ts, [0x27, 1, 0, 0, cts, 1, 2, 3]).buf;
+
+test('虎牙 544p 实测 30 fps 长短帧校正不改音频、负载及相邻顺序，误差不累积', () => {
+  const clock = HuyaFrameClock.fromMetadata(huyaMetadata());
+  const origin = 0xffffff - 2000;
+  const packets = [];
+  for (let i = 0; i < 600; i++) {
+    packets.push(avc(origin + Math.round(i * 1000 / 30) + (i % 2 ? 7 : -7)));
+    packets.push(packet(8, origin + Math.round(i * 1000 / 30) + 15, [0xaf, 1, 0xff]).buf);
+  }
+  let changed = 0, last = -1, previous = 0;
+  for (const [i, b] of packets.entries()) {
+    const before = Buffer.from(b);
+    const result = clock.write(b, packets[i + 1]);
+    assert.deepEqual(b, before);
+    assert.ok(timestamp(result) >= last);
+    last = timestamp(result);
+    if (b[0] === 8 || i < 60) assert.equal(result, b);
+    if (b[0] === 8) continue;
+    if (result !== b) changed++;
+    assert.deepEqual(result.subarray(8), b.subarray(8));
+    assert.ok(Math.abs(last - timestamp(b)) <= 10);
+    if (i > 80) assert.ok(last - previous >= 30 && last - previous <= 37);
+    previous = last;
+  }
+  assert.ok(changed > 500);
+});
+
+test('尺寸不符、非目标帧率、稳定 30 fps、非零合成偏移及非 AVC 均原样通过', () => {
+  assert.equal(HuyaFrameClock.fromMetadata(huyaMetadata(540)), null);
+  assert.equal(HuyaFrameClock.fromMetadata(Buffer.from('onMetaData')), null);
+  for (const fps of [24, 25, 30, 50, 60]) {
+    const clock = HuyaFrameClock.fromMetadata(huyaMetadata());
+    for (let i = 0; i < 180; i++) {
+      const buf = avc(Math.round(i * 1000 / fps));
+      assert.equal(clock.write(buf, avc(timestamp(buf) + 50)), buf);
+    }
+  }
+  const clock = HuyaFrameClock.fromMetadata(huyaMetadata());
+  for (let i = 0; i < 100; i++) {
+    const t = Math.round(i * 1000 / 30) + (i % 2 ? 8 : 0);
+    for (const b of [avc(t, 4), packet(9, t, [0x2c, 1, 0, 0, 0, 1]).buf]) {
+      assert.equal(clock.write(b, avc(t + 20)), b);
+    }
+  }
+});
+
+test('校正受相邻音频时间限制，跳点、重发配置和重建连接后重新观察', () => {
+  const clock = HuyaFrameClock.fromMetadata(huyaMetadata());
+  for (let i = 0; i < 40; i++) {
+    const b = avc(Math.round(i * 1000 / 30) + (i % 2 ? 8 : -8) + 1000);
+    clock.write(b, avc(timestamp(b) + 16));
+  }
+  const audio = ts => packet(8, ts, [0xaf, 1, 1]).buf;
+  assert.equal(timestamp(clock.write(avc(2325), audio(2327))), 2327);
+  clock.write(audio(2372));
+  assert.equal(timestamp(clock.write(avc(2375), audio(2395))), 2372);
+  for (const b of [avc(6000), avc(6042), packet(9, 6042, [0x17, 0, 0, 0, 0, 1]).buf, avc(6061)]) {
+    assert.equal(clock.write(b), b);
+  }
+  assert.equal(clock.active, false);
+  assert.equal(HuyaFrameClock.fromMetadata(huyaMetadata()).active, false);
+});
+
+test('544p 代理仅校正虎牙目标流，连续视频包严格递增，切换平台不影响源数据', async t => {
+  const frames = Array.from({ length: 90 }, (_, i) => avc(
+    1000 + Math.round(i * 1000 / 30) + (i % 2 ? 8 : -8)
+  ));
+  const input = [header, huyaMetadata(), ...frames];
+  t.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(Buffer.concat(input)); },
+  })));
+  for (const [platform, host] of [['huya', 'test.huya.com'], ['douyu', 'test.douyucdn.cn']]) {
+    const writes = [];
+    const res = Object.assign(new EventEmitter(), {
+      get() {}, set() {}, status() {}, end() {},
+      write(chunk) {
+        writes.push(chunk);
+        if (writes.length === input.length) this.emit('complete');
+        return true;
+      },
+    });
+    const req = { headers: {}, query: { p: platform, u: 'https://' + host + '/test.flv' } };
+    const task = proxyHandler(req, res);
+    try {
+      await once(res, 'complete', { signal: AbortSignal.timeout(2000) });
+      if (platform === 'douyu') {
+        assert.deepEqual(writes, input);
+      } else {
+        assert.deepEqual(writes.slice(0, 32), input.slice(0, 32));
+        assert.notDeepEqual(writes, input);
+        const output = writes.slice(2).map(timestamp);
+        assert.ok(output.every((ts, i) => !i || ts > output[i - 1]));
+      }
+    } finally {
+      res.emit('close');
+      await task;
+    }
+  }
+});
+
+test('虎牙备用连接预热时收到的唯一尺寸包在轮换后仍生效', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 100000 });
+  const feeds = [], writes = [];
+  t.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream({
+    start(controller) {
+      feeds.push(controller);
+      // 第二条连接随后只发视频，不再重复发送元数据。
+      controller.enqueue(Buffer.concat([header, huyaMetadata(), avc(feeds.length === 1 ? 0 : 200000)]));
+    },
+  })));
+  const res = Object.assign(new EventEmitter(), {
+    get() {}, set() {}, status() {}, end() {},
+    write(chunk) { writes.push(chunk); return true; },
+  });
+  const req = { headers: {}, query: { p: 'huya', u: 'https://test.huya.com/live.flv' } };
+  const task = proxyHandler(req, res);
+  const tick = async ms => {
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  try {
+    await tick(0);
+    for (let i = 1; i <= 105 && feeds.length === 1; i++) {
+      feeds[0].enqueue(avc(i * 1000));
+      await tick(1000);
+    }
+    assert.equal(feeds.length, 2);
+    await tick(150);
+    const start = writes.length;
+    const frames = Array.from({ length: 90 }, (_, i) =>
+      avc(200100 + Math.round(i * 1000 / 30) + (i % 2 ? 7 : -7)));
+    feeds[1].enqueue(Buffer.concat(frames));
+    await tick(100);
+    const output = writes.slice(start).map(timestamp);
+    assert.equal(output.length, frames.length);
+    assert.equal(output[1] - output[0], 47);
+    for (let i = 40; i < output.length; i++) {
+      assert.ok(Math.abs(output[i] - output[i - 1] - 33) <= 3);
+    }
+  } finally {
+    res.emit('close');
+    await task;
+  }
+});
 
 test('斗鱼 FLV 秒断重连时零时间戳配置包不能把旧媒体时钟叠加到新段', () => {
   const audio = ts => packet(8, ts, [0xaf, 1, 0x21, 0x10]);
