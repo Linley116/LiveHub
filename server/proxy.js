@@ -272,12 +272,13 @@ async function handleProxy(req, res, opts = {}) {
  *    也可能换一条从 0 开始的时间轴）。这里按 FLV tag 解析出时间戳，把新一段整体平移
  *    到老一段之后，重叠部分按时间戳丢掉。客户端看到的始终是一条连续单调的时间轴，
  *    不会触发重缓冲。
- * 3. 抖音/CDN 的数据是爆发式下发，忽快忽慢。每块数据固定延迟 FLV_JITTER_MS 再转发，
+ * 3. 抖音/CDN 的数据是爆发式下发，忽快忽慢。稳态每块数据延迟 FLV_JITTER_MS 再转发，
  *    相当于在服务端放一个抖动缓冲，上游短暂停顿不会立刻传导到播放器。
  *
  * 只作用于 FLV（四个平台现在都走 FLV）；HLS 的分片是短文件，走原逻辑。
  */
-const FLV_JITTER_MS = Number(process.env.LIVEHUB_FLV_JITTER_MS ?? 800);
+const DEFAULT_FLV_JITTER_MS = 800;
+const FLV_JITTER_MS = Number(process.env.LIVEHUB_FLV_JITTER_MS ?? DEFAULT_FLV_JITTER_MS);
 const FLV_MAX_QUEUE = 24 * 1024 * 1024;
 const FLV_MAX_FAILURES = 6;
 const FLV_MAX_SILENT = 8;
@@ -571,6 +572,47 @@ export class HuyaFrameClock {
   }
 }
 
+// 有些 CDN 首次会集中下发数秒历史数据。只有从关键帧起音视频均已连续
+// 到达 4 秒时才提前发出前 3 秒，余下数据仍按原到达时间排队。
+export class FlvStartup {
+  audioConfig = false;
+  videoConfig = false;
+  key = null;
+  audio = null;
+  video = null;
+  prefix = 0;
+
+  // 0 表示继续检查，-1 放弃提前放行，正值为可提前写出的队列项数。
+  inspect(buf, length) {
+    if (length > 1024) return -1;
+    const type = buf[0];
+    if (type !== 8 && type !== 9) return 0;
+    const video = type === 9;
+    if (buf.length < (video ? 21 : 18) ||
+        (video ? buf[11] !== 0x17 && buf[11] !== 0x27 : (buf[11] >>> 4) !== 10)) return -1;
+    if (buf[12] === 0) {
+      if (this.key !== null) return -1;
+      if (video) this.videoConfig = true;
+      else this.audioConfig = true;
+      return 0;
+    }
+    if (buf[12] !== 1 || !(video ? this.videoConfig : this.audioConfig)) return -1;
+    const ts = tagTime(buf);
+    if (this.key === null) {
+      if (!video) return 0;
+      if (buf[11] !== 0x17) return -1;
+      this.key = ts;
+    }
+    const previous = (video ? this.video : this.audio) ?? this.key;
+    if (ts < previous || ts - previous > 250) return -1;
+    if (video) this.video = ts;
+    else this.audio = ts;
+    if (ts - this.key <= 3000) this.prefix = length;
+    if (this.audio === null || Math.min(this.video, this.audio) - this.key < 4000) return 0;
+    return this.prefix;
+  }
+}
+
 async function streamFlv({ url, platform, headers, res, upstream, refresh, signal, quality, room = '', line = '' }) {
   for (const h of ['content-type', 'content-range', 'accept-ranges', 'last-modified', 'etag']) {
     const v = upstream.headers.get(h);
@@ -586,6 +628,8 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
 
   // ---- 输出侧：抖动队列 ----
   const queue = [];
+  let startup = FLV_JITTER_MS === DEFAULT_FLV_JITTER_MS ? new FlvStartup() : null;
+  let early = 0;
   let queuedBytes = 0;
   let closed = signal.aborted;
   let lastWriteAt = Date.now();
@@ -613,7 +657,9 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
   const onDrain = () => { blocked = false; wake(); };
 
   function pump(flush = false) {
-    while (!closed && !blocked && queue.length && (flush || Date.now() - queue[0].at >= FLV_JITTER_MS)) {
+    while (!closed && !blocked && queue.length && (flush || early > 0 || Date.now() - queue[0].at >= FLV_JITTER_MS)) {
+      startup = null;
+      if (early > 0) early--;
       const item = queue.shift();
       queuedBytes -= item.chunk.length;
       try {
@@ -637,6 +683,13 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
     clock?.observe?.(chunk);
     queue.push({ chunk, clock, at: Date.now() });
     queuedBytes += chunk.length;
+    if (startup) {
+      const prefix = startup.inspect(chunk, queue.length);
+      if (prefix !== 0) {
+        startup = null;
+        early = Math.max(0, prefix);
+      }
+    }
   };
 
   // 多条连接并行，只有 active 那条的数据进抖动队列。
@@ -684,6 +737,7 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
     const reader = body && typeof body.getReader === 'function' ? body.getReader() : null;
     if (!reader) return null;
     conns.add(conn);
+    if (conn.id > 1) startup = null;
     conn.reader = reader;
     conn.lastTs = -1;
 
