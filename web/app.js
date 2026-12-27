@@ -891,6 +891,7 @@ function scheduleOfflineRetry(room) {
 }
 
 function clearPlayerEngine(leaving = false) {
+  player.lowBufferSince = 0;
   const video = $('#watchVideo');
   // 拆流时 removeAttribute('src') + load() 必然触发一次 error 事件，
   // 这不是播放故障。不挡住它，error 回调会立刻触发重连，
@@ -2148,6 +2149,7 @@ function scheduleReconnectRetry(reason, { delay, minDelay = 0, fromStall = false
 }
 
 function handleNetworkOffline() {
+  player.lowBufferSince = 0;
   player.networkOffline = true;
   // 进房初始化结束后会再次检查网络。在此之前不能让 online 抢走进房请求。
   if (player.phase === 'preparing') return;
@@ -2248,6 +2250,7 @@ function bindPlaybackRecovery() {
     player.userPaused = !video.paused;
     player.autoplayBlocked = false;
     if (player.userPaused) {
+      player.lowBufferSince = 0;
       player.playSeq++;
       clearFirstFrameSession();
       clearRetryTimer();
@@ -2298,19 +2301,26 @@ function startBufferController() {
   bufferTimer = setInterval(tunePlaybackRate, 1000);
 }
 function stopBufferController() {
+  player.lowBufferSince = 0;
   clearInterval(bufferTimer);
   bufferTimer = null;
 }
 
 function tunePlaybackRate() {
   const video = $('#watchVideo');
-  if (!video || !state.currentRoom || video.paused) return;
-  const ranges = video.buffered;
-  if (!ranges || !ranges.length) return;
-  const depth = ranges.end(ranges.length - 1) - video.currentTime;
-  if (!Number.isFinite(depth) || depth <= 0) return;
+  // 只有同一次播放中连续观测到的低缓冲才触发降档，不能跨暂停或缓冲断点累加。
+  let depth = 0;
+  if (video && state.currentRoom && !video.paused && !video.seeking && !player.userPaused && !isBrowserOffline()) {
+    const ranges = video.buffered;
+    const time = video.currentTime;
+    for (let i = (ranges?.length || 0) - 1; i >= 0; i--) {
+      if (ranges.start(i) > time) continue;
+      depth = ranges.end(i) - time;
+      break;
+    }
+  }
 
-  if (depth < BUF_STALL) {
+  if (depth > 0 && depth < BUF_STALL) {
     player.lowBufferSince = player.lowBufferSince || Date.now();
     if (Date.now() - player.lowBufferSince > BUF_STALL_MS) {
       player.lowBufferSince = 0;
@@ -2583,8 +2593,9 @@ function resumeVisualProbes() {
  */
 function startFrameProbe() {
   const video = $('#watchVideo');
-  const st = { since: Date.now(), frames: 0, over100: 0, over200: 0, maxGap: 0, last: 0 };
+  const st = { since: Date.now(), frames: 0, merged: 0, over100: 0, over200: 0, maxGap: 0, last: 0 };
   player.frameStats = st;
+  measureFrameWindow(st, playbackQualitySnapshot(video), st.since, false);
   if (!video?.requestVideoFrameCallback) return;
   const onFrame = (now, metadata) => {
     if (player.frameStats !== st) return;
@@ -2594,6 +2605,7 @@ function startFrameProbe() {
       // 兼容没有元数据的环境及重建视频源后的计数归零。
       const delta = presented - st.presented;
       st.frames += Number.isSafeInteger(delta) && delta > 0 ? delta : 1;
+      if (Number.isSafeInteger(delta) && delta > 1) st.merged += delta - 1;
       if (gap > 100) st.over100 += 1;
       if (gap > 200) st.over200 += 1;
       if (gap > st.maxGap) st.maxGap = Math.round(gap);
@@ -2632,13 +2644,37 @@ function stopStallProbe() {
   player.stallState = null;
 }
 
+function playbackQualitySnapshot(video) {
+  try { return video?.getVideoPlaybackQuality?.() || {}; }
+  catch { return {}; }
+}
+
+// 启动时取一次基线，其后复用半秒采样和上报快照。首个样本、计数器回退或不可用时
+// 重新建立基线，避免把跨源、后台或更早时段的累计掉帧算进本段。
+function measureFrameWindow(st, quality, now, report) {
+  const total = quality?.totalVideoFrames;
+  const dropped = quality?.droppedVideoFrames;
+  if (!Number.isSafeInteger(total) || !Number.isSafeInteger(dropped) || dropped < 0 || dropped > total) {
+    st.qualityBase = null;
+    return null;
+  }
+  const base = st.qualityBase;
+  const valid = base && total >= st.lastTotal && dropped >= st.lastDropped &&
+    total - st.lastTotal >= dropped - st.lastDropped;
+  st.lastTotal = total;
+  st.lastDropped = dropped;
+  if (report || !valid) st.qualityBase = { total, dropped, now };
+  if (!report || !valid || now <= base.now) return null;
+  return { ms: now - base.now, total: total - base.total, dropped: dropped - base.dropped };
+}
+
 function samplePlayback() {
   const video = $('#watchVideo');
   if (!video || !state.currentRoom) return;
   const ranges = video.buffered;
   const edge = ranges && ranges.length ? ranges.end(ranges.length - 1) : 0;
   const depth = edge - video.currentTime;
-  const quality = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : {};
+  const quality = playbackQualitySnapshot(video);
   const row = {
     t: +video.currentTime.toFixed(2),
     depth: +depth.toFixed(2),
@@ -2654,6 +2690,7 @@ function samplePlayback() {
   if (depth > 3) player.diagBufferLow = 99;                   // 恢复了就重置
 
   const now = Date.now();
+  if (player.frameStats) measureFrameWindow(player.frameStats, quality, now, false);
   // 播放头不动 = 画面停住（暂停不算）
   if (!video.paused && prev && Math.abs(row.t - prev.t) < 0.2) {
     if (!player.diagFrozenSince) player.diagFrozenSince = now;
@@ -2686,7 +2723,7 @@ function reportEvent(kind, extra = {}) {
 
   const ranges = video.buffered;
   const depth = ranges && ranges.length ? ranges.end(ranges.length - 1) - video.currentTime : 0;
-  const quality = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : {};
+  const quality = playbackQualitySnapshot(video);
   // 帧统计：报告后重置，得到「这一分钟里掉帧几次」的增量
   const st = player.frameStats;
   let frameStats = null;
@@ -2695,12 +2732,14 @@ function reportEvent(kind, extra = {}) {
     frameStats = {
       secs: +secs.toFixed(0),
       frames: st.frames,
+      mergedCallbacks: st.merged,
+      qualityWindow: measureFrameWindow(st, quality, now, true),
       fps: secs > 0 ? +(st.frames / secs).toFixed(1) : 0,
       hitch100: st.over100,
       hitch200: st.over200,
       maxGap: st.maxGap,
     };
-    st.since = now; st.frames = 0; st.over100 = 0; st.over200 = 0; st.maxGap = 0;
+    st.since = now; st.frames = 0; st.merged = 0; st.over100 = 0; st.over200 = 0; st.maxGap = 0;
   }
 
   const payload = {

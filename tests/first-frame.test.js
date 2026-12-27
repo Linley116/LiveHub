@@ -1038,6 +1038,7 @@ test('逐帧探针按视频提交增量计数，兼容合并回调和换源归�
   sample(1100, 100);
   sample(1250, 105);
   assert.equal(f.player.frameStats.frames, 5);
+  assert.equal(f.player.frameStats.merged, 4);
   assert.equal(f.player.frameStats.over100, 1);
   sample(1300, 1);
   assert.equal(f.player.frameStats.frames, 6);
@@ -1062,4 +1063,36 @@ test('读取偏好期间断网又恢复，不跳过弹幕与探针初始化或�
   assert.ok(f.player.frameStats);
   assert.equal(f.resolveCalls.length, 1);
   f.stopWatchRoom();
+});
+
+test('分段掉帧包括起播瞬间，合并回调单列，换源和不可用计数不伪造增量', async () => {
+  const f = createFixture();
+  f.state.currentRoom = { platform: 'huya', roomId: '9', key: 'huya:9' };
+  const setQuality = (totalVideoFrames, droppedVideoFrames) => {
+    f.video.getVideoPlaybackQuality = () => ({ totalVideoFrames, droppedVideoFrames });
+  };
+  const report = (ms) => {
+    f.setNow(1000 + ms);
+    f.env.reportEvent('test' + ms);
+    return f.diagnostics.at(-1).frames;
+  };
+  setQuality(20, 1);
+  f.startStallProbe();
+  f.fireFrame([...f.frames.keys()][0], 1100, 1100, 2);
+  f.fireFrame([...f.frames.keys()][0], 1200, 1200, 7);
+  setQuality(30, 3);
+  const first = report(250);
+  assert.equal(first.mergedCallbacks, 4);
+  assert.deepEqual(first.qualityWindow, { ms: 250, total: 10, dropped: 2 });
+  setQuality(60, 4);
+  const second = report(750);
+  assert.equal(second.mergedCallbacks, 0);
+  assert.deepEqual(second.qualityWindow, { ms: 500, total: 30, dropped: 1 });
+  setQuality(2, 0);
+  assert.equal(report(1000).qualityWindow, null);
+  setQuality(14, 0);
+  assert.deepEqual(report(1200).qualityWindow, { ms: 200, total: 12, dropped: 0 });
+  f.video.getVideoPlaybackQuality = () => { throw new Error('unavailable'); };
+  assert.equal(report(1400).qualityWindow, null);
+  f.stopStallProbe();
 });

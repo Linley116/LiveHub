@@ -851,3 +851,52 @@ test('手动处理状态阻止引擎的迟到重连和旧线路播放', async ()
   assert.equal(f.resolveCalls().length, 1);
   assert.equal(flv.length, 0);
 });
+
+test('暂停期间不累计低缓冲时长，恢复后仍允许持续低缓冲降档', async () => {
+  const f = createFixture();
+  f.state.currentRoom = { platform: 'huya' };
+  f.video.buffered = { length: 1, start: () => 0, end: () => 0.6 };
+  let changes = 0;
+  f.env.degradeQuality = () => { changes++; };
+  f.env.tunePlaybackRate();
+  await f.advanceBy(2000);
+  f.video.pause();
+  f.env.tunePlaybackRate();
+  await f.advanceBy(10000);
+  await f.video.play();
+  f.env.tunePlaybackRate();
+  assert.equal(changes, 0);
+  await f.advanceBy(8001);
+  f.env.tunePlaybackRate();
+  assert.equal(changes, 1);
+});
+
+test('低缓冲只计算播放位置所在区间，切换引擎后重新计时', () => {
+  const f = createFixture();
+  f.state.currentRoom = { platform: 'huya' };
+  f.video.buffered = { length: 2, start: i => [0, 5][i], end: i => [0.6, 10][i] };
+  f.env.tunePlaybackRate();
+  assert.ok(f.player.lowBufferSince > 0);
+  f.env.clearPlayerEngine();
+  assert.equal(f.player.lowBufferSince, 0);
+});
+
+test('点击暂停、离线和缓冲区断点立即结束当前低缓冲计时', () => {
+  const f = createFixture();
+  f.state.currentRoom = { platform: 'huya' };
+  f.video.buffered = { length: 1, start: () => 0, end: () => 0.5 };
+  f.env.tunePlaybackRate();
+  f.getNode('#togglePlay').dispatchEvent(new Event('click'));
+  assert.equal(f.player.lowBufferSince, 0);
+  f.player.userPaused = false;
+  f.video.paused = false;
+  f.env.tunePlaybackRate();
+  assert.ok(f.player.lowBufferSince);
+  f.video.currentTime = 0.6;
+  f.env.tunePlaybackRate();
+  assert.equal(f.player.lowBufferSince, 0);
+  f.video.currentTime = 0;
+  f.env.tunePlaybackRate();
+  f.win.dispatchEvent(new Event('offline'));
+  assert.equal(f.player.lowBufferSince, 0);
+});
