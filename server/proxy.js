@@ -242,7 +242,7 @@ async function handleProxy(req, res, opts = {}) {
       roomId && typeof opts.resolveFresh === 'function'
         ? () => opts.resolveFresh(platform, roomId, streamName, quality)
         : null;
-    return streamFlv({ url: url.href, platform, headers, res, upstream, refresh, signal: client.signal, room: roomId, line: streamName });
+    return streamFlv({ url: url.href, platform, headers, res, upstream, refresh, signal: client.signal, quality, room: roomId, line: streamName });
   }
 
   for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'last-modified', 'etag']) {
@@ -450,15 +450,72 @@ function amfNumber(name, value) {
 }
 const HUYA_WIDTH = amfNumber('width', 960);
 const HUYA_HEIGHT = amfNumber('height', 544);
+const HUYA_HD_WIDTH = amfNumber('width', 1920);
+const HUYA_HD_HEIGHT = amfNumber('height', 1080);
 const FRAME_MS = 1000 / 30;
 
 function tagTime(b) {
   return b[7] * 0x1000000 + b.readUIntBE(4, 3);
 }
 
+// 虎牙 1080p AVC 有重排帧。按显示顺序识别 33/17/16/33 ms 的局部节奏，
+// 只在现有抖动队列里调整两侧合成偏移，不改解码时间、音频或帧顺序。
+class HuyaPresentationClock {
+  frames = [];
+  shifts = new WeakMap();
+
+  observe(buf) {
+    if (buf[0] !== 9) return;
+    const frames = this.frames;
+    if (buf.length <= 20 || (buf[11] !== 0x17 && buf[11] !== 0x27) ||
+        buf[12] !== 1 || frames.length >= 32) {
+      frames.length = 0;
+      return;
+    }
+    const dts = tagTime(buf);
+    const cts = buf.readIntBE(13, 3);
+    if (cts < 0 || cts > 400) {
+      frames.length = 0;
+      return;
+    }
+    const pts = dts + cts;
+    const index = frames.findIndex(frame => frame.pts > pts);
+    frames.splice(index < 0 ? frames.length : index, 0, { pts, dts, cts, buf });
+
+    // 等解码时钟越过整个窗口，避免迟来的 B 帧改变相邻关系。
+    while (frames.length >= 5 && frames[4].pts < dts) {
+      const [a, b, c, d, e] = frames;
+      if (b.pts - a.pts >= 32 && b.pts - a.pts <= 35 &&
+          c.pts - b.pts >= 16 && c.pts - b.pts <= 17 &&
+          d.pts - c.pts >= 16 && d.pts - c.pts <= 17 &&
+          e.pts - d.pts >= 32 && e.pts - d.pts <= 35 &&
+          // 不绑定具体的合成偏移值。窗口内必须确实存在显示顺序重排。
+          !this.shifts.has(a.buf) && b.cts >= 8 && d.cts <= 392 &&
+          (a.dts > b.dts || b.dts > c.dts || c.dts > d.dts || d.dts > e.dts)) {
+        this.shifts.set(b.buf, -8);
+        this.shifts.set(d.buf, 8);
+      }
+      frames.shift();
+    }
+  }
+
+  write(buf) {
+    if (buf[0] !== 9) return buf;
+    // 队列不足时按时发包，后续不能回头校正已经写出的帧。
+    if (this.frames.some(frame => frame.buf === buf)) this.frames.length = 0;
+    const shift = this.shifts.get(buf);
+    if (!shift) return buf;
+    const out = Buffer.from(buf);
+    out.writeIntBE(buf.readIntBE(13, 3) + shift, 13, 3);
+    return out;
+  }
+}
+
 export class HuyaFrameClock {
-  static fromMetadata(buf) {
-    if (buf[0] !== 18 || !buf.includes('onMetaData') || !buf.includes(HUYA_WIDTH) || !buf.includes(HUYA_HEIGHT)) return null;
+  static fromMetadata(buf, quality) {
+    if (buf[0] !== 18 || !buf.includes('onMetaData')) return null;
+    if (quality === '4000' && buf.includes(HUYA_HD_WIDTH) && buf.includes(HUYA_HD_HEIGHT)) return new HuyaPresentationClock();
+    if (!buf.includes(HUYA_WIDTH) || !buf.includes(HUYA_HEIGHT)) return null;
     return new HuyaFrameClock();
   }
 
@@ -514,7 +571,7 @@ export class HuyaFrameClock {
   }
 }
 
-async function streamFlv({ url, platform, headers, res, upstream, refresh, signal, room = '', line = '' }) {
+async function streamFlv({ url, platform, headers, res, upstream, refresh, signal, quality, room = '', line = '' }) {
   for (const h of ['content-type', 'content-range', 'accept-ranges', 'last-modified', 'etag']) {
     const v = upstream.headers.get(h);
     if (v) res.set(h, v);
@@ -577,6 +634,7 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
   const pumpTimer = setInterval(pump, 25);
 
   const enqueue = (chunk, clock) => {
+    clock?.observe?.(chunk);
     queue.push({ chunk, clock, at: Date.now() });
     queuedBytes += chunk.length;
   };
@@ -652,7 +710,7 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
           // 备用连接在切换前就会收到唯一的元数据包，必须先识别尺寸。
           if (platform === 'huya') {
             const metadata = tags.find(tag => tag.type === 18);
-            if (metadata) conn.clock = HuyaFrameClock.fromMetadata(metadata.buf);
+            if (metadata) conn.clock = HuyaFrameClock.fromMetadata(metadata.buf, quality);
           }
           if (conn !== active) continue;   // 还没换上的连接只把 socket 排空，一个字节都不发
           lastTagAt = Date.now();

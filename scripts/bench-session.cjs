@@ -45,22 +45,37 @@ async function run() {
   const server = site.listen(0, '127.0.0.1');
   await new Promise(resolve => server.once('listening', resolve));
   const origin = 'http://127.0.0.1:' + server.address().port;
-  // --inactive 使用普通的非活动窗口复核首帧超时，保留系统的后台节流。
-  const inactive = process.argv.includes('--inactive');
+  // --inactive 使用普通非活动窗口。--hidden 在起播前隐藏它，复用正式版调度。
+  // 不在切台前额外等待 paint，以免掩盖快速拆流时的 GPU 异常。
+  const hidden = process.argv.includes('--hidden');
+  const inactive = hidden || process.argv.includes('--inactive');
   const win = new BrowserWindow({
     show: false, focusable: !inactive,
-    webPreferences: { partition: 'session-bench', offscreen: !inactive, backgroundThrottling: inactive },
+    webPreferences: {
+      partition: 'session-bench', offscreen: !inactive, backgroundThrottling: inactive,
+      preload: inactive ? path.resolve(__dirname, '../desktop/preload.cjs') : undefined,
+    },
   });
+  if (inactive) require('../desktop/minimized-playback.cjs').bindMinimizedPlayback(win);
   const wc = win.webContents;
   wc.session.webRequest.onBeforeRequest(({ url }, done) => {
     done({ cancel: new URL(url).origin !== origin && !url.startsWith('data:') });
   });
   const js = code => wc.executeJavaScript(code, true);
+  let gpuExits = 0;
+  app.on('child-process-gone', (_, details) => {
+    if (details.type === 'GPU') gpuExits++;
+  });
   let paints = 0;
   wc.on('paint', () => paints++);
   if (inactive) win.showInactive();
   await win.loadURL(origin);
   url = await js('(' + clip + ')()');
+  if (hidden) {
+    win.hide();
+    await wait(500);
+    assert.ok(await js('document.hidden && isDocumentHidden()'));
+  }
   const counts = { attempts: 0, success: 0, failure: 0, timeout: 0, cancelled: 0 };
   for (let i = 0; i <= 6; i++) {
     counts.attempts++;
@@ -81,7 +96,7 @@ async function run() {
         const v = document.getElementById('watchVideo');
         const q = v.getVideoPlaybackQuality();
         return {
-          hidden: document.hidden, focused: document.hasFocus(), ready: v.readyState,
+          hidden: document.hidden, background: isDocumentHidden(), focused: document.hasFocus(), ready: v.readyState,
           time: v.currentTime, paused: v.paused, ended: v.ended, error: v.error?.code ?? null,
           total: q.totalVideoFrames, dropped: q.droppedVideoFrames,
           decoded: v.webkitDecodedFrameCount ?? null, presented: player.frameStats?.presented ?? null,
@@ -89,6 +104,10 @@ async function run() {
         };
       })()`);
       console.log('diagnosis', JSON.stringify({ index: i, recorded: samples.length > before, ...snapshot }));
+      if (hidden && samples.length > before) {
+        assert.ok(snapshot.background && !wc.getBackgroundThrottling());
+        assert.equal(snapshot.presented, null);
+      }
     }
     if (samples.length > before) counts.success++;
     else if (Date.now() >= end) counts.timeout++;
@@ -103,13 +122,15 @@ async function run() {
     const median = !values.length ? null : values.length % 2 ? values[mid] : (values[mid-1] + values[mid]) / 2;
     counts[key] = { n: values.length, median: median == null ? null : +median.toFixed(2), p95: p(.95) };
   }
-  console.log('session', JSON.stringify(counts));
+  console.log('session', JSON.stringify({ ...counts, gpuExits }));
+  assert.equal(gpuExits, 0);
   console.log('frames', JSON.stringify(samples.map(({prepMs,resolveMs,waitMs,totalMs}) => [prepMs,resolveMs,waitMs,totalMs])));
   if (!inactive) assert.ok(paints > 0);
   assert.ok(samples.every(s => s.method === 'rvfc'));
   assert.equal(counts.success, 6);
   assert.equal(samples.length, 6);
   assert.ok(await js('!state.currentRoom && !player.firstFrameSession && !document.querySelector("video").getAttribute("src")'));
+  if (inactive) assert.ok(wc.getBackgroundThrottling());
   server.close();
   app.exit(0);
 }

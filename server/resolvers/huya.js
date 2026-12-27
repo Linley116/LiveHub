@@ -152,10 +152,11 @@ function extractCandidates(data) {
  */
 function extractQualities(data) {
   const tiers = [];
-  const push = (id, name) => {
-    if (!name) return;
-    if (tiers.some((tier) => tier.id === id)) return;
-    tiers.push({ id, name, bitRate: Number(id) || 0 });
+  const push = ({ iBitRate, sDisplayName: name }) => {
+    const bitRate = Number(iBitRate);
+    if (!name || iBitRate == null || !Number.isSafeInteger(bitRate) || bitRate < 0) return;
+    if (tiers.some(tier => tier.bitRate === bitRate)) return;
+    tiers.push({ id: String(bitRate), name, bitRate });
   };
 
   let info = [];
@@ -164,11 +165,8 @@ function extractQualities(data) {
   } catch {
     info = [];
   }
-  for (const item of records(info)) push(String(Number(item.iBitRate) || 0), item.sDisplayName);
-
-  for (const item of records(data.stream?.flv?.rateArray)) {
-    push(String(Number(item.iBitRate) || 0), item.sDisplayName);
-  }
+  for (const item of records(info)) push(item);
+  for (const item of records(data.stream?.flv?.rateArray)) push(item);
 
   if (!tiers.length) tiers.push({ id: '0', name: '原画', bitRate: 0 });
   // iBitRate=0 是原画（最高），排序时按最高码率处理
@@ -228,7 +226,9 @@ export async function resolve(roomId, opts = {}) {
 
   result.qualities = extractQualities(data);
   const requested = Number(opts.ratio || 0);
-  const ratio = Number.isFinite(requested) && requested > 0 ? requested : 0;
+  // 平台偏好可能来自另一间房。只发送当前房间支持的档位，否则沿用默认首档。
+  // 统一菜单、取流和代理轮换参数，不改写用户保存的偏好。
+  const ratio = (result.qualities.find(q => q.bitRate === requested) || result.qualities[0]).bitRate;
 
   const candidates = extractCandidates(data);
   if (!candidates.length) throw Object.assign(Error('虎牙未下发可用的 CDN 线路'), { code: 'NO_STREAM', retryable: false });

@@ -55,7 +55,7 @@ function timestamp(buf) {
   return buf[7] * 0x1000000 + buf.readUIntBE(4, 3);
 }
 
-function huyaMetadata(height = 544) {
+function huyaMetadata(height = 544, width = 960) {
   function field(name, n) {
     const bytes = Buffer.alloc(8);
     bytes.writeDoubleBE(n);
@@ -63,11 +63,77 @@ function huyaMetadata(height = 544) {
   }
   return packet(18, 0, Buffer.concat([
     Buffer.from('\x02\x00\x0aonMetaData\x08\x00\x00\x00\x03', 'latin1'),
-    field('width', 960), field('height', height), field('framerate', 24), Buffer.from([0, 0, 9]),
+    field('width', width), field('height', height), field('framerate', 24), Buffer.from([0, 0, 9]),
   ])).buf;
 }
 
 const avc = (ts, cts = 0) => packet(9, ts, [0x27, 1, 0, 0, cts, 1, 2, 3]).buf;
+
+// 解码顺序与显示顺序不同，模拟虎牙 1080p 的 33/17/17/33 ms 局部间隔。
+function reorderedVideo() {
+  return [
+    avc(250, 233), avc(383, 67), packet(8, 400, [0xaf, 1, 0x21]).buf,
+    avc(417, 83), avc(500, 50), avc(517), avc(560, 40),
+  ];
+}
+
+test('虎牙 1080p 仅调整重排帧显示偏移，保持音频、解码时间和载荷', () => {
+  const clock = HuyaFrameClock.fromMetadata(huyaMetadata(1080, 1920), '4000');
+  const input = reorderedVideo();
+  const original = input.map(b => Buffer.from(b));
+  input.forEach(b => clock.observe(b));
+  const output = input.map(b => clock.write(b));
+  assert.deepEqual(input, original);
+  const pts = [];
+  for (const [i, b] of output.entries()) {
+    if (i !== 0 && i !== 5) assert.equal(b, input[i]);
+    if (b[0] !== 9) continue;
+    assert.deepEqual(b.subarray(0, 13), input[i].subarray(0, 13));
+    assert.deepEqual(b.subarray(16), input[i].subarray(16));
+    pts.push(timestamp(b) + b.readIntBE(13, 3));
+  }
+  assert.deepEqual(pts.sort((a, b) => a - b), [450, 475, 500, 525, 550, 600]);
+});
+
+test('1080p 切换重排方式后仍按显示顺序校正，非零尾帧偏移保留', () => {
+  const clock = HuyaFrameClock.fromMetadata(huyaMetadata(1080, 1920), '4000');
+  const input = [avc(350, 150), avc(383, 67), avc(450, 33), avc(483, 67), avc(500, 17), avc(560, 40)];
+  input.forEach(b => clock.observe(b));
+  assert.deepEqual(input.map(b => clock.write(b).readIntBE(13, 3)), [150, 67, 25, 67, 25, 40]);
+});
+
+test('相邻两组短帧不能同时挤压共享间隔，连续处理不积累偏差', () => {
+  const clock = HuyaFrameClock.fromMetadata(huyaMetadata(1080, 1920), '4000');
+  const frames = [
+    avc(250, 233), avc(383, 67), avc(417, 83), avc(450, 117),
+    avc(500, 50), avc(517), avc(584), avc(600, 17), avc(650, 67),
+  ];
+  frames.forEach(b => clock.observe(b));
+  const pts = frames.map(b => timestamp(b) + clock.write(b).readIntBE(13, 3)).sort((a, b) => a - b);
+  assert.deepEqual(pts, [450, 475, 500, 525, 550, 567, 584, 617, 717]);
+});
+
+test('1080p 仅在相邻帧齐全时校正，配置变化、提前输出、异常偏移和常规帧率不改', () => {
+  const make = () => HuyaFrameClock.fromMetadata(huyaMetadata(1080, 1920), '4000');
+  assert.equal(HuyaFrameClock.fromMetadata(huyaMetadata(1080, 1280), '4000'), null);
+  assert.equal(HuyaFrameClock.fromMetadata(huyaMetadata(1080, 1920), '0'), null);
+  const incomplete = make();
+  for (const b of reorderedVideo()) {
+    incomplete.observe(b);
+    assert.equal(incomplete.write(b), b);
+  }
+  const changed = reorderedVideo();
+  changed.splice(3, 0, packet(9, 415, [0x17, 0, 0, 0, 0, 1]).buf);
+  const negative = reorderedVideo();
+  negative[3].writeIntBE(-1, 13, 3);
+  const plain = [450, 483, 500, 517, 550, 600].map(t => avc(t));
+  for (const frames of [changed, negative, plain, ...[24, 30, 60].map(fps =>
+    Array.from({ length: 120 }, (_, i) => avc(Math.round(i * 1000 / fps), 67)))]) {
+    const clock = make();
+    frames.forEach(b => clock.observe(b));
+    for (const b of frames) assert.equal(clock.write(b), b);
+  }
+});
 
 test('虎牙 544p 实测 30 fps 长短帧校正不改音频、负载及相邻顺序，误差不累积', () => {
   const clock = HuyaFrameClock.fromMetadata(huyaMetadata());
@@ -131,15 +197,35 @@ test('校正受相邻音频时间限制，跳点、重发配置和重建连接�
   assert.equal(HuyaFrameClock.fromMetadata(huyaMetadata()).active, false);
 });
 
-test('544p 代理仅校正虎牙目标流，连续视频包严格递增，切换平台不影响源数据', async t => {
+test('虎牙 544p 已过滤的重叠视频不能推进时钟，后续新帧保持原时间', () => {
+  const timeline = new FlvTimeline();
+  const seg = timeline.segment();
+  const video = n => packet(9, 1000 + Math.round(n * 1000 / 24), [0x27, 1, 0, 0, 0, 1]);
+  for (let i = 0; i <= 133; i++) assert.ok(timeline.accept(seg, video(i)));
+  const last = timeline.lastOut;
+  for (let i = 0; i < 133; i++) assert.equal(timeline.accept(seg, video(i)), null);
+  assert.equal(timeline.lastOut, last);
+  assert.equal(timeline.dropped, 133);
+  const next = video(134);
+  assert.equal(timeline.accept(seg, next), next.buf);
+});
+
+test('代理按平台、尺寸和画质隔离时钟，544p 时间递增，1080p 保持解码时间', async t => {
   const frames = Array.from({ length: 90 }, (_, i) => avc(
     1000 + Math.round(i * 1000 / 30) + (i % 2 ? 8 : -8)
   ));
-  const input = [header, huyaMetadata(), ...frames];
+  const small = [header, huyaMetadata(), ...frames];
+  const hd = [header, huyaMetadata(1080, 1920), ...reorderedVideo()];
+  let input;
   t.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream({
     start(controller) { controller.enqueue(Buffer.concat(input)); },
   })));
-  for (const [platform, host] of [['huya', 'test.huya.com'], ['douyu', 'test.douyucdn.cn']]) {
+  for (const [platform, tier, source] of [
+    ['huya', '0', small], ['douyu', '0', small],
+    ['huya', '4000', hd], ['huya', '0', hd], ['douyu', '4000', hd],
+  ]) {
+    input = source;
+    const host = platform === 'huya' ? 'test.huya.com' : 'test.douyucdn.cn';
     const writes = [];
     const res = Object.assign(new EventEmitter(), {
       get() {}, set() {}, status() {}, end() {},
@@ -149,12 +235,16 @@ test('544p 代理仅校正虎牙目标流，连续视频包严格递增，切换
         return true;
       },
     });
-    const req = { headers: {}, query: { p: platform, u: 'https://' + host + '/test.flv' } };
+    const req = { headers: {}, query: { p: platform, b: tier, u: 'https://' + host + '/test.flv' } };
     const task = proxyHandler(req, res);
     try {
       await once(res, 'complete', { signal: AbortSignal.timeout(2000) });
-      if (platform === 'douyu') {
+      if (platform === 'douyu' || (input === hd && tier !== '4000')) {
         assert.deepEqual(writes, input);
+      } else if (input === hd) {
+        assert.equal(writes[2].readIntBE(13, 3), 225);
+        assert.equal(writes[7].readIntBE(13, 3), 8);
+        assert.deepEqual(writes.slice(2).map(timestamp), hd.slice(2).map(timestamp));
       } else {
         assert.deepEqual(writes.slice(0, 32), input.slice(0, 32));
         assert.notDeepEqual(writes, input);
