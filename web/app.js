@@ -540,7 +540,6 @@ function applyRail(animate = false) {
       [$('.catalog-header'), $('#platformFilters'), $('.search-box'), $('#sortSelect'), $('#refreshRooms')]),
   ]);
   shell.classList.toggle('is-rail', rail);
-  if (state.currentRoom) syncPlayerAspect();
   if (finish) finish();
   if (settle) settle();
 }
@@ -3250,46 +3249,29 @@ function syncSoundUI() {
   paintRange($('#volumeRange'));
 }
 
-/** 清掉算出来的尺寸再立刻按当前可用空间铺一次（换房间时用） */
+// 宽度跟随列布局，只有可用高度和视频比例决定上限。侧栏切换无需读回
+// 刚修改的列宽、写入两个像素尺寸，再让动效测量第二次布局。
 function resetPlayerSize() {
   const stage = $('#watchPlayer');
   if (!stage) return;
-  stage.style.width = '';
-  stage.style.height = '';
-  // 只清不铺的话，.watch-player 会退回 CSS 的 width:100% + 16:9，
-  // 在宽窗口里就是一大块黑底，等元数据回来再缩，看起来就是「进房先黑一下」。
+  stage.style.maxWidth = '';
+  stage.style.aspectRatio = '';
   syncPlayerAspect();
 }
 
-/**
- * 播放器在可用空间里取最大。
- * 宽度和高度都得顾：只按宽度推高度，遇到竖屏流会顶出可视区；
- * 只按高度推宽度又可能超出可用宽度。取两者较小的那个，
- * 容器严格等于视频比例 —— 既无黑边也不裁切，还尽量占满区域。
- * 极端比例收敛一下，免得竖屏直播把播放器撑成一根长条。
- */
 function syncPlayerAspect() {
   const video = $('#watchVideo');
   const stage = $('#watchPlayer');
   if (!stage || !video) return;
   const { videoWidth: w, videoHeight: h } = video;
-  // 元数据还没回来时先按 16:9 铺满可用空间：这样容器大小从一开始就是对的，
-  // 不会出现「先给一块 100% 宽的黑底、拿到尺寸再缩」的跳变。
-  // 下限放到 0.5：抖音这类手机竖屏直播常见 9:16(0.56)，卡在 0.8 会左右各留 15% 黑边。
-  // 高度已经由 min(可用宽/比例, 可用高) 兜住，竖屏不会顶出可视区，放心放开。
   const ratio = w && h ? Math.min(Math.max(w / h, 0.5), 2.8) : 16 / 9;
-  const column = stage.parentElement; // .player-column
-  const availW = column?.clientWidth || stage.clientWidth;
-  const availH = column?.clientHeight || 0;
-  if (!availW) return;
-  const byWidth = availW / ratio;
-  const height = availH ? Math.min(byWidth, availH) : byWidth;
-  const width = height * ratio;
-  stage.style.width = `${Math.round(width)}px`;
-  stage.style.height = `${Math.round(height)}px`;
+  const height = stage.parentElement?.clientHeight;
+  // 窄屏列高度由内容撑起，不能再用它限制宽度，否则旋转后播放器无法放大。
+  const limit = height && window.innerWidth > 900 ? Math.round(height * ratio) + 'px' : '';
+  if (stage.style.maxWidth !== limit) stage.style.maxWidth = limit;
+  const aspect = w && h ? (ratio === w / h ? w + ' / ' + h : String(ratio)) : '';
+  if (stage.style.aspectRatio !== aspect) stage.style.aspectRatio = aspect;
 }
-
-
 
 /** 播放/暂停图标跟着实际状态走 */
 function syncPlayUI() {
@@ -3602,13 +3584,15 @@ async function init() {
     finish?.();
     syncFavOverflow();
   });
-  // 播放器容器尺寸变了就重新算播放器大小（侧栏折叠、窗口拉伸都会触发）
+  // 仅跟踪高度变化，宽度已由 CSS 约束。
   const playerColumn = $('.player-column');
   if (playerColumn && typeof ResizeObserver === 'function') {
-    let raf = 0;
-    const observer = new ResizeObserver(() => {
-      if (raf) return;
-      raf = requestAnimationFrame(() => { raf = 0; syncPlayerAspect(); });
+    let lastHeight;
+    const observer = new ResizeObserver(([entry]) => {
+      const height = entry.contentRect.height;
+      if (height === lastHeight) return;
+      lastHeight = height;
+      syncPlayerAspect();
     });
     observer.observe(playerColumn);
   }

@@ -511,7 +511,7 @@ html[data-theme="light"] .brand-live { color: #191d19; }
 
 /* 弹幕不再单独占一列：整块空间都给播放器，弹幕飘在画面上、输入框做进播放器 */
 .watch-layout { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); }
-/* 播放器在可用空间里最大化并居中，具体宽高由 JS 按视频比例算（syncPlayerAspect） */
+/* 播放器在可用空间里最大化并居中，宽度跟随容器，视频比例和宽度上限由 syncPlayerAspect 提供 */
 .player-column { min-width: 0; min-height: 0; display: flex; align-items: center; justify-content: center; }
 /* container-type 供下面的控制条分级收缩查询（按播放器自身宽度，而不是窗口宽度） */
 .watch-player { position: relative; width: 100%; flex: none; aspect-ratio: 16 / 9; display: grid; place-items: center; overflow: hidden; container-type: size; border: 1px solid var(--line); border-radius: var(--r-lg); background: #050608; box-shadow: 0 40px 90px -38px #000, 0 2px 10px -4px rgba(0,0,0,.6); }
@@ -744,7 +744,7 @@ html[data-theme="light"] .brand-live { color: #191d19; }
  * 全屏：必须把「播放器容器」而不是 <video> 送进全屏。
  * 元素全屏时只有该元素本身进入 top layer，它的兄弟节点（弹幕浮层）会被排除在外渲染不出来。
  */
-.watch-player:fullscreen { width: 100vw; height: 100vh; border: 0; border-radius: 0; box-shadow: none; }
+.watch-player:fullscreen { max-width: none !important; width: 100vw; height: 100vh; border: 0; border-radius: 0; box-shadow: none; }
 .watch-player:fullscreen .danmaku-overlay { inset: 5% 3% 14%; }
 .watch-player:fullscreen .danmaku-float { font-size: calc(var(--dm-size, 14px) + 3px); }
 .watch-player:fullscreen .player-message { font-size: var(--fs-sm); }

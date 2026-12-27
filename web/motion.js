@@ -10,7 +10,10 @@ window.hubMotion = (() => {
   const running = new Map();
   const enabled = () => !reduced.matches && !document.hidden && !!Element.prototype.animate;
   function stop() {
-    for (const animation of running.values()) animation.cancel();
+    for (const [node, animation] of running) {
+      animation.cancel();
+      if (node.id === 'watchPlayer') node.style.willChange = '';
+    }
     running.clear();
   }
   reduced.addEventListener('change', () => {
@@ -22,10 +25,14 @@ window.hubMotion = (() => {
 
   function play(node, from, ms) {
     running.get(node)?.cancel();
+    // 仅在播放器变换期间提示合成，避免常驻整块视频图层。
+    if (node.id === 'watchPlayer') node.style.willChange = 'transform';
     const animation = node.animate([from, {}], { duration: ms, easing: curve });
     running.set(node, animation);
     const done = () => {
-      if (running.get(node) === animation) running.delete(node);
+      if (running.get(node) !== animation) return;
+      running.delete(node);
+      if (node.id === 'watchPlayer') node.style.willChange = '';
     };
     animation.onfinish = animation.oncancel = done;
   }
