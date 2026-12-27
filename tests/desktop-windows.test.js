@@ -167,7 +167,7 @@ test('服务端删除失败时桌面端不报告成功，不清空分区', async
   assert.deepEqual(releases, ['huya']);
 });
 
-test('只有最小化主窗口的静音播放解除节流，暂停、恢复、重载、崩溃均归还', async () => {
+test('最小化主窗口的静音播放解除节流，暂停、恢复、重载、崩溃均归还', async () => {
   const f = fixture();
   await f.createWindow(0);
   const win = f.windows[0];
@@ -198,6 +198,44 @@ test('只有最小化主窗口的静音播放解除节流，暂停、恢复、�
   report(true);
   wc.emit('render-process-gone');
   assert.deepEqual(changes, [false, true, false, true]);
+});
+
+test('主窗口完全遮挡与最小化可交叠，失焦、暂停和有声播放保留节流', async () => {
+  const f = fixture();
+  await f.createWindow(0);
+  const win = f.windows[0];
+  const wc = win.webContents;
+  const changes = [], notices = [];
+  Object.assign(wc, {
+    mainFrame: {}, isDestroyed: () => false,
+    send: (_, value) => notices.push(value),
+    setBackgroundThrottling: value => changes.push(value),
+  });
+  const report = active => wc.ipc.emit('livehub:silent-playback', { senderFrame: wc.mainFrame }, active);
+  win.emit('blur');
+  report(true);
+  assert.deepEqual(changes, []);
+  win.emit('hide');
+  win.emit('hide');
+  win.emit('minimize');
+  win.emit('show');
+  assert.deepEqual(changes, [false]);
+  win.emit('restore');
+  report(false);
+  win.emit('hide');
+  assert.deepEqual(changes, [false, true]);
+  // 已遮挡时开始静音播放。重载后仍要同步后台状态，但不继承播放。
+  report(true);
+  wc.emit('did-navigate');
+  wc.emit('did-finish-load');
+  assert.deepEqual(changes, [false, true, false, true]);
+  report(true);
+  win.emit('minimize');
+  win.emit('restore');
+  assert.equal(changes.at(-1), false);
+  win.emit('show');
+  assert.deepEqual(changes, [false, true, false, true, false, true]);
+  assert.deepEqual(notices, [true, false, true, true, false]);
 });
 
 test('预加载仅传递主视频静音播放的状态变化，零音量、结束和错误也处理', () => {
