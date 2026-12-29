@@ -977,3 +977,50 @@ B 站 1080p HLS 另做两次 42 秒短测，使用同一套计时方法。一次
 - 空目录按首轮布局坐标点击外观按钮，原版两次均落空。初始高度 940，显示时可视高度约 843，原坐标 y=877 已在视口外。按 Mac 主屏工作区限制初始尺寸和最小尺寸后两次均命中。此为边界复现，不能推算用户误点率。多显示器尚未实测。
 - 新签名测试副本首次启动单列。优化版空目录一次从进程启动到进入主进程脚本为 1657 毫秒，到可交互为 1919 毫秒。脚本前耗时原因未确定，未测重启系统后的首次启动，不计入上表。
 - 无探针包通过内容、版本、签名校验。隔离启动后验证 14 个房间筛选及切回全部、空目录和有房间时打开外观菜单。原房间文件内容未变。Node 22.12、24、26 各通过类型检查及 266 项测试。未替换正式安装版。
+
+## 46.3.1 新签名首次运行与重复启动排查（2026-12-29）
+
+以 `e7b6cab` 为基准，在 macOS 27.3.1 arm64 上将 `LiveHub.app` 构建到隔离临时目录（未触碰 `/Applications/LiveHub.app`），通过 `cp -cR` 克隆副本并注入仅用于测时的主进程首行探针，每次启动分配空 `userData` 目录。产物保留 ad-hoc 签名与 hardened runtime（含 `allow-jit`、`allow-unsigned-executable-memory`、`disable-library-validation`），通过 `node scripts/mac-bundle.mjs` 与 `codesign --verify --deep --strict`。
+
+| 场景（隔离副本） | 进程启动 → `main.cjs` (ms) | `main.cjs` `process.uptime()` (ms) | 进程启动 → `whenReady` (ms) | 进程启动 → `ready-to-show` (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 新路径 + 外层重签，第 1 次 | 1662 | 13.4 | 1712 | 1880 |
+| 同路径 + 外层重签，第 2 次 | 91 | 6.7 | 130 | 287 |
+| 同路径重新改文件并仅外层重签，第 1 次 | 88 | 6.3 | 126 | 298 |
+| 同路径重新改文件并 `--deep` 重签，第 1 次 | 1116 | 12.4 | 1158 | 1327 |
+| 同路径 `--deep` 重签，第 2 次 | 87 | 6.6 | 125 | 274 |
+| 重命名（同 inode，新路径），第 1 次 | 92 | 6.7 | 131 | 269 |
+| 重命名（同 inode，新路径），第 2 次 | 90 | 6.4 | 135 | 287 |
+| `cp -cR` 复制（新 inode，新路径，同 CDHash），第 1 次 | 1791 | 13.5 | 1840 | 2009 |
+| `cp -cR` 复制（新 inode，新路径，同 CDHash），第 2 次 | 98 | 6.8 | 143 | 312 |
+
+- **原因确认**：另一次新路径 5 轮测量为 1948 / 125 / 124 / 119 / 122 ms（`uptime` 仅 12.7 → 6.7–7.1 ms），说明约 1.5～1.8 秒耗时发生在进入 `main.cjs` 之前。统一日志显示，首次执行新副本时 `kernel`/`amfid` 报告 ad-hoc 签名（`AppleMobileFileIntegrityError Code=-423`），随即 `syspolicyd` 执行 `GK performScan`（`11:02:56.453` → `11:02:57.976`，约 1.52 秒，期间出现 11 条 `GatekeeperPolicyScanError Code=-67018`），完成并写入 provenance 记录（`Putting executable into provenance`）后才继续加载内嵌框架（约 12 ms）。
+- **结论与边界**：该延迟属于 macOS 对 ad-hoc 签名新 inode/路径或内嵌框架 CDHash 变化时的首次 Gatekeeper/provenance 扫描缓存未命中，不是 LiveHub 启动脚本回归，重复启动稳定回落至约 87～125 ms。现有 `scripts/sync-app.mjs` 仅重签外层 bundle、不加 `--deep`，已避免破坏内嵌框架 CDHash（实测原地外层重签后首启仅 88 ms，而 `--deep` 重签后首启 1116 ms），因此无需改动运行时或签名代码。未测重启系统后缓存失效与正式公证签名对照。
+
+## 46.4 固定候选版本与 Mac 构建可复现性（2026-12-29）
+
+固定候选版本以提交 `e7b6cab` 为准，仅在文档中补充 46.3.1 与 46.4 记录，未改动任何运行代码、依赖或签名配置，也未触碰 `/Applications/LiveHub.app`。
+
+### 候选版本与构建环境
+
+| 项目 | 固定值 |
+| --- | --- |
+| 基准提交 | `e7b6cab4ac78e4acb8b59d77e9c2988bb570066d` |
+| 应用版本 | `1.0.0` |
+| `package.json` SHA-256 | `b83ac15dab38940114c5204d8c67cab953b96189c99618a2ccdb1b35b408cf23` |
+| `package-lock.json` SHA-256 | `57c0a909eed4175c1b7a90f866c34181e302ee6726f28da30f92990b23caa677` |
+| 锁定核心依赖 | `electron` 45.8.2、`electron-builder` 26.18.0、`express` 4.22.3、`hls.js` 1.7.5、`mpegts.js` 1.8.2、`ws` 8.23.4、`typescript` 5.9.3 |
+| 系统与工具链 | macOS 27.3.1（`26C91`）arm64、Node.js v26.0.0、npm 11.12.1、CLTools `27.3.0.0.1796019205` |
+| 干净复构命令 | `git archive e7b6cab \| tar -x -C <dir>` → `npm ci --prefer-offline --no-audit --no-fund` → `npm run dist:dir -- --publish never -c.directories.output=<out>` |
+
+### 三轮构建字节级核对
+
+| 构建 | 方式 | 普通文件数 | 总体积 | `Resources/app` | 主 bundle CDHash | 清单 SHA-256 |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| `build-base` | 工作区首次构建（`pm=npm`） | 703 | 259.70 MiB | 2.87 MiB | `a6e78d6a69e59f3d364da27425ac2676e38d8f3c` | `7464e670aeb06d925cc1f0576557c0a7dd44d5bb1a0f244ceda9f915325d7ec8` |
+| `build-repro` | 工作区间隔重构建（`pm=npm`） | 703 | 259.70 MiB | 2.87 MiB | `a6e78d6a69e59f3d364da27425ac2676e38d8f3c` | `7464e670aeb06d925cc1f0576557c0a7dd44d5bb1a0f244ceda9f915325d7ec8` |
+| `build-clean` | 干净导出 + `npm ci`（`pm=traversal`） | 703 | 259.70 MiB | 2.87 MiB | `a6e78d6a69e59f3d364da27425ac2676e38d8f3c` | `7464e670aeb06d925cc1f0576557c0a7dd44d5bb1a0f244ceda9f915325d7ec8` |
+
+- `build-base` vs `build-repro`、`build-base` vs `build-clean` 逐项比对结果均为：新增 0、缺失 0、差异 0（含普通文件内容 SHA-256、符号链接目标、POSIX 权限与签名密封文件）。
+- 三份产物均通过 `node scripts/mac-bundle.mjs` 与 `codesign --verify --deep --strict`。干净复构产物使用空 `userData` 目录独立启动，本地服务 `http://127.0.0.1:8756/` 返回 200，未见崩溃。
+- **未测边界**：本次未验证跨机器、跨 macOS 小版本、跨 Node 大版本或正式 Developer ID 签名/公证下的字节级一致性。
