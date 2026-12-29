@@ -311,3 +311,12 @@ test('预加载仅传递主视频静音播放的状态变化，零音量、结�
   assert.deepEqual(reports, [true, false, true, false, true, false, true, false]
     .map(value => ['livehub:silent-playback', value]));
 });
+
+test('桌面服务桥接同房间的早到播放结果、监听和失效检查', () => {
+  const { env } = fixture();
+  const names = ['preparePlayback', 'liveWaitMs', 'recentLive', 'watchLive',
+    'getPlayback', 'playbackSession', 'playbackState', 'isBlocked'];
+  const shadow = Object.fromEntries(names.map(name => [name, () => name]));
+  const bridge = env.desktopPlaybackBridge(shadow);
+  for (const name of names) assert.equal(bridge[name], shadow[name], name);
+});

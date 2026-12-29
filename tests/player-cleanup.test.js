@@ -23,7 +23,7 @@ function fixture() {
     document: { querySelector: s => s === '#watchVideo' ? video : node },
     setInterval: schedule, setTimeout: schedule, clearInterval: cancel, clearTimeout: cancel,
   };
-  const app = runInNewContext(source + '\n({ player, state, playStream, clearPlayerEngine, stopWatchRoom, startStallProbe, stopStallProbe, startBufferController, startLatencyProbe, startPlayWatchdog, handleFiniteStream })', env);
+  const app = runInNewContext(source + '\n({ player, state, playStream, clearPlayerEngine, stopWatchRoom, startStallProbe, stopStallProbe, startBufferController, startPlayWatchdog, handleFiniteStream })', env);
   Object.assign(env, { loadEngine: async () => {}, syncSoundUI() {}, showPlayerMessage() {}, render() {} });
   app.state.currentRoom = { platform: 'huya', key: 'huya:1' };
   return { ...app, env, video, calls, frames, timers };
@@ -79,7 +79,6 @@ test('切台后迟到的逐帧回调不能为新房间额外启动一条采样�
 test('离开房间时清理短流重试、采样、看门狗和控制条计时器', () => {
   const app = fixture();
   app.startBufferController();
-  app.startLatencyProbe();
   app.startStallProbe();
   app.startPlayWatchdog();
   app.env.bumpPlayerBar();
@@ -249,4 +248,20 @@ test('FLV 和 HLS 交替挂载 1000 次，退出后没有活动实例、监听�
   assert.equal(getEventListeners(video, 'playing').length, 0);
   assert.equal(app.timers.size, 0);
   assert.equal(app.frames.size, 0);
+});
+
+test('画质菜单只统计当前连续缓冲，播放点落在空档或已卸载时隐藏', () => {
+  const { env, timers } = fixture();
+  const node = env.document.querySelector('#bufferInfo');
+  const ranges = { length: 2, start: i => [0, 20][i], end: i => [8, 32][i] };
+  env.updateBufferInfo(ranges, 1.5);
+  assert.equal(node.hidden, false);
+  assert.equal(node.textContent, '已缓冲 6.5 秒');
+  env.updateBufferInfo(ranges, 10);
+  assert.equal(node.hidden, true);
+  env.updateBufferInfo(ranges, 30);
+  assert.equal(node.textContent, '已缓冲 2.0 秒');
+  env.updateBufferInfo(null, 0);
+  assert.equal(node.hidden, true);
+  assert.equal(timers.size, 0);
 });

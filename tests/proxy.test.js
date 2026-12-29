@@ -536,3 +536,15 @@ test('FLV 重签超时后共享同一个在途请求，不并发堆积平台解�
   assert.equal(peak, 1);
   assert.ok(calls <= 3);
 });
+
+test('抖音视频代理允许 douyinliving 子域并拒绝相似域名', async t => {
+  const upstream = t.mock.method(globalThis, 'fetch', async () => new Response('#EXTM3U'));
+  for (const host of ['sample.douyinliving.com', 'douyinliving.com.invalid', 'otherdouyinliving.com']) {
+    const res = Object.assign(new EventEmitter(), {
+      code: 200, set() {}, status(code) { this.code = code; return this; }, end() {}, send() {},
+    });
+    await proxyHandler({ headers: {}, query: { p: 'douyin', u: 'http://' + host + '/live.m3u8' } }, res);
+    assert.equal(res.code, host === 'sample.douyinliving.com' ? 200 : 403);
+  }
+  assert.equal(upstream.mock.callCount(), 1);
+});

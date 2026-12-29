@@ -551,3 +551,12 @@ test('接口空白后页面没有出流，只等一次剩余窗口，随后重�
   assert.equal(enters, 2);
   assert.equal(entry.listeners.size, 0);
 });
+
+test('同房间官方页面允许 douyinliving 视频，过滤相似域名', async () => {
+  const { shadow, emit } = desktop();
+  const url = 'http://sample.douyinliving.com/live.flv';
+  emit({ flv_pull_url: { HD1: url, SD1: 'https://douyinliving.com.invalid/live' } });
+  const result = await shadow.getPlayback('42');
+  assert.deepEqual({ ...result.flv_pull_url }, { HD1: url });
+  shadow.closeAllShadows();
+});

@@ -49,6 +49,7 @@ async function verify(win, js) {
   const check = async (code, label) => {
     if (!await js(code)) throw Error(label);
   };
+  await check('document.querySelector(".brand img").naturalWidth > 0', 'brand icon');
   const total = await js('document.getElementById("roomGrid").offsetHeight');
   await js('document.querySelector("#roomGrid").lastElementChild.scrollIntoView({block:"end"})');
   await wait(450);
@@ -76,18 +77,40 @@ async function verify(win, js) {
   await check(`(async () => {
     const stage = document.getElementById('watchPlayer');
     const page = document.getElementById('watchPage');
+    const video = document.getElementById('watchVideo');
+    const column = stage.parentElement;
+    Object.defineProperties(video, {
+      videoWidth: { configurable: true, value: column.clientWidth },
+      videoHeight: { configurable: true, value: column.clientHeight },
+    });
+    setFitMode('auto');
     for (let i = 0; i < 4; i++) {
       document.getElementById('railToggle').click();
       const start = performance.now();
       do {
         await new Promise(requestAnimationFrame);
         const rect = stage.getBoundingClientRect(), bounds = page.getBoundingClientRect();
-        if (!rect.width || rect.left < bounds.left - 1 || rect.right > bounds.right + 1) return false;
+        if (!rect.width || rect.left < bounds.left - 1 || rect.right > bounds.right + 1 ||
+            rect.top < bounds.top - 1 || rect.bottom > bounds.bottom + 1) return false;
       } while (performance.now() - start < (i === 1 ? 70 : 300));
     }
+    delete video.videoWidth;
+    delete video.videoHeight;
+    syncPlayerAspect();
     return true;
   })()`, 'player clipped during sidebar transition');
   await check('!document.getElementById("watchPlayer").style.willChange', 'player layer retained');
+  await check(`(() => {
+    const input = document.getElementById('searchInput');
+    const results = document.getElementById('searchResults');
+    const previous = state.currentRoom.key;
+    input.value = '模拟主播 1';
+    input.dispatchEvent(new Event('input'));
+    const ok = !results.hidden && results.childElementCount > 0 && !state.query && previous === state.currentRoom.key;
+    input.value = '';
+    input.dispatchEvent(new Event('input'));
+    return ok && results.hidden;
+  })()`, 'search while watching');
   await js('stopWatchRoom();true');
   await wait(300);
   wc.debugger.attach('1.3');
@@ -100,10 +123,57 @@ async function verify(win, js) {
   await check('hubMotion.reduced && !document.getAnimations().length && !document.getElementById("accountMask").hidden', 'reduced motion');
   await js('document.getElementById("closeAccounts").click();document.getElementById("railToggle").click()');
   // 模拟流的尺寸变化。用真实布局验证宽度受限、高度受限和竖屏三种情形。
+  for (const height of [590, 740, 820]) {
+    win.setContentSize(1200, height);
+    await wait(80);
+    await check(`(() => {
+      const list = document.getElementById('streamerList');
+      list.scrollTop = 260;
+      document.getElementById('catalog').scrollTop = 1200;
+      const nodes = [list.children[Math.min(5, list.childElementCount - 1)].firstElementChild, document.querySelector('.fav-items .creator-avatar'),
+        document.getElementById('roomGrid').children[Math.min(24, state.rooms.length - 1)]];
+      const before = nodes.map(el => el.getBoundingClientRect());
+      const toggle = document.getElementById('railToggle');
+      toggle.click();
+      const stable = nodes.every((el, i) => {
+        const rect = el.getBoundingClientRect();
+        return Math.abs(rect.y - before[i].y) < 1 && (i === 2 || rect.x === before[i].x);
+      });
+      toggle.click();
+      return stable;
+    })()`, 'scroll anchor '+height);
+  }
+  await check(`(() => {
+    const dialog = document.getElementById('importDialog');
+    document.getElementById('openImport').click();
+    const focused = dialog.open && document.activeElement.id === 'addInput';
+    document.getElementById('closeImport').click();
+    return focused && !dialog.open;
+  })()`, 'import dialog');
+  await check(`(() => {
+    const toggle = document.getElementById('creatorToggle');
+    const fav = document.getElementById('favToggle');
+    const list = document.getElementById('streamerList');
+    const original = fav.getAttribute('aria-expanded');
+    const footer = document.querySelector('.roster-footer').offsetTop;
+    toggle.click();
+    if (!list.inert || fav.getAttribute('aria-expanded') !== original) return false;
+    fav.click();
+    if (!list.inert || toggle.getAttribute('aria-expanded') !== 'false') return false;
+    fav.click();
+    renderSidebar();
+    if (!list.inert || document.querySelector('.roster-footer').offsetTop !== footer) return false;
+    toggle.click();
+    return !list.inert && toggle.getAttribute('aria-expanded') === 'true' &&
+      document.getElementById('creatorCount').textContent === list.childElementCount + ' 位';
+  })()`, 'independent sidebar groups');
   const fitsPlayer = `(() => {
     const stage = document.getElementById('watchPlayer');
     const video = document.getElementById('watchVideo');
     const column = stage.parentElement;
+    const quality = document.getElementById('qualityBtn');
+    quality.textContent = '超高清原画 1080P60';
+    quality.disabled = false;
     try {
       for (const [w,h] of [[1920,1080], [1080,1920], [960,544], [0,0]]) {
         Object.defineProperties(video, {
@@ -112,16 +182,62 @@ async function verify(win, js) {
         });
         video.dispatchEvent(new Event('resize'));
         const ratio = w && h ? w / h : 16 / 9;
+        const bar = document.getElementById('playerBar');
+        const form = document.getElementById('danmakuForm').getBoundingClientRect();
+        const bounds = stage.getBoundingClientRect();
+        if (Math.abs(form.left + form.width / 2 - bounds.left - bounds.width / 2) > 1) return false;
+        const controls = [...bar.querySelectorAll('.player-icon, #volumeRange, #volumeValue, #qualityBtn, .player-composer')]
+          .map(node => node.getBoundingClientRect()).filter(rect => rect.width);
+        if (controls.some((a, i) => a.left < bounds.left || a.right > bounds.right ||
+          controls.slice(i+1).some(b => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom))) return false;
+        const overlay = document.getElementById('danmakuOverlay').getBoundingClientRect();
+        if (Math.abs(overlay.width - Math.min(bounds.width, bounds.height * ratio)) > 1 ||
+            Math.abs(overlay.left + overlay.right - bounds.left - bounds.right) > 1 ||
+            Math.abs(overlay.height - Math.min(bounds.height, bounds.width / ratio)) > 1) return false;
+        if (h > w) {
+          const controlsRect = bar.getBoundingClientRect();
+          const media = video.getBoundingClientRect();
+          if (!stage.classList.contains('is-portrait') || !media.height ||
+              Math.abs(media.bottom - bounds.bottom) > 1 || Math.abs(media.top - bounds.top) > 1 ||
+              getComputedStyle(bar).position !== 'absolute' || getComputedStyle(bar).backgroundImage !== 'none' ||
+              Math.abs(controlsRect.width - bounds.width) > 1 ||
+              Math.abs(stage.offsetWidth - column.clientWidth) > 1 ||
+              getComputedStyle(video).objectFit !== 'contain') return false;
+          if (stage.clientWidth >= 660 && Math.abs(form.y + form.height/2 - controlsRect.y - controlsRect.height/2) > 1) return false;
+          continue;
+        }
+        if (stage.classList.contains('is-portrait')) return false;
         const expected = innerWidth > 900 ? Math.min(column.clientWidth, column.clientHeight * ratio) : column.clientWidth;
         if (Math.abs(stage.offsetWidth - expected) > 1 ||
             Math.abs(stage.offsetHeight - stage.offsetWidth / ratio) > 1.5) return false;
       }
       return true;
     } finally {
+      quality.textContent = '自动';
+      quality.disabled = true;
       delete video.videoWidth;
       delete video.videoHeight;
       video.dispatchEvent(new Event('resize'));
     }
+  })()`;
+  const toolbarFits = `(() => {
+    const rect = selector => document.querySelector(selector).getBoundingClientRect();
+    const brand = rect('.app-bar .brand'), search = rect('.search-box'), add = rect('#openImport');
+    const box = rect('#sortSelect'), arrow = rect('.sort-picker svg');
+    const left = search.left - brand.right, right = add.left - search.right;
+    return (!brand.width || (left > 0 && Math.abs(left - right) < 1)) &&
+      box.right - arrow.right >= 10 && Math.abs(box.top + box.height/2 - arrow.top - arrow.height/2) < 1 &&
+      document.elementFromPoint(arrow.left + 7, arrow.top + 7)?.id === 'sortSelect';
+  })()`;
+  const toggleFits = `(() => {
+    const button = document.getElementById('railToggle');
+    const rect = button.getBoundingClientRect();
+    const sidebar = document.getElementById('roster').getBoundingClientRect();
+    const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+    const closed = innerWidth <= 720 && button.getAttribute('aria-expanded') === 'false';
+    return Math.abs((closed ? rect.left : x) - sidebar.right) <= 1 &&
+      Math.abs(y - sidebar.top - sidebar.height / 2) <= 1 &&
+      button.contains(document.elementFromPoint(x,y));
   })()`;
   const fits = `document.documentElement.scrollWidth <= innerWidth &&
     ['.catalog','.watch-page','.watch-player','.player-bar','.catalog-tools','.footer-row'].every(s=>{
@@ -134,9 +250,56 @@ async function verify(win, js) {
     for (const theme of ['dark', 'light']) {
       await js('setTheme("'+theme+'");true');
       await check('innerWidth === '+width+' && '+fits, 'catalog overflow '+width);
+      await js('document.getElementById("catalog").scrollTop = 0');
+      await check(toolbarFits, 'toolbar spacing '+width);
+      await js('document.documentElement.classList.add("mac")');
+      await check(toolbarFits, 'mac toolbar spacing '+width);
+      await js('document.documentElement.classList.remove("mac")');
+      await check(toggleFits, 'sidebar handle '+width);
+      await js('document.getElementById("railToggle").click()');
+      await check(toggleFits, 'sidebar handle toggled '+width);
+      await js('document.getElementById("railToggle").click()');
+      if (width <= 720) await check(`(() => {
+        const button = document.getElementById('railToggle');
+        button.click();
+        const shown = !document.getElementById('roster').inert && document.getElementById('catalog').inert;
+        document.querySelector('.drawer-shade').click();
+        return shown && document.getElementById('roster').inert && !document.getElementById('catalog').inert;
+      })()`, 'drawer '+width);
       await js('enterWatchRoom(state.rooms[0]);true');
       await wait(90);
       await check(fits+' && document.getElementById("watchPlayer").offsetHeight > 0', 'watch overflow '+width);
+      await check(`(() => {
+        const stage = document.getElementById('watchPlayer');
+        const settings = document.getElementById('openDanmakuSettings');
+        const fit = document.getElementById('fitVideo');
+        setFitMode(undefined);
+        if (fitMode !== 'contain' || stage.classList.contains('is-fill')) return false;
+        setFitMode('auto');
+        if (document.getElementById('fitLabel').textContent !== '智能裁剪') return false;
+        const volume = document.getElementById('volumeRange');
+        const label = document.getElementById('volumeValue');
+        const labelWidth = label.offsetWidth;
+        for (const value of ['0.07', '0.56', '1', '0']) {
+          volume.value = value;
+          volume.dispatchEvent(new Event('input'));
+          if (label.textContent !== Math.round(Number(value) * 100) + '%' || label.offsetWidth !== labelWidth) return false;
+        }
+        fit.click();
+        if (document.getElementById('fitPop').hidden || !document.getElementById('qualityPop').hidden) return false;
+        document.querySelector('[data-fit="cover"]').click();
+        const filled = getComputedStyle(document.getElementById('watchVideo')).objectFit === 'cover';
+        fit.click();
+        document.querySelector('[data-fit="contain"]').click();
+        settings.click();
+        const pop = document.getElementById('danmakuPop').getBoundingClientRect();
+        const rect = stage.getBoundingClientRect();
+        settings.click();
+        const selected = document.querySelector('.creator-nav.is-selected');
+        return filled && pop.height && pop.top >= rect.top && pop.right <= rect.right && pop.left >= rect.left &&
+          !selected.querySelector('.nav-dot').offsetWidth && selected.querySelector('.now-playing').offsetWidth > 0;
+      })()`, 'player actions '+width);
+      await check(toggleFits, 'watch sidebar handle '+width);
       await check(fitsPlayer, 'player geometry '+width+' '+theme);
       await js('stopWatchRoom();true');
     }
@@ -151,14 +314,32 @@ async function verify(win, js) {
       nodes.every(node => getComputedStyle(node).animationName === 'dm-static') &&
       new Set(nodes.map(node => node.style.top)).size === nodes.length;
   })()`, 'static comments');
+  await wc.debugger.sendCommand('Emulation.setEmulatedMedia', {
+    features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
+  });
+  await wait(100);
+  await check(`(() => {
+    const layer = document.getElementById('danmakuOverlay');
+    layer.replaceChildren();
+    const node = spawnOverlay({ content: '测试弹幕' });
+    const animation = node.getAnimations()[0];
+    animation.pause();
+    const bounds = layer.getBoundingClientRect();
+    animation.currentTime = 0;
+    const start = node.getBoundingClientRect().left;
+    animation.currentTime = animation.effect.getTiming().duration;
+    const end = node.getBoundingClientRect().right;
+    node.remove();
+    return Math.abs(start - bounds.right) < 1 && Math.abs(end - bounds.left) < 1;
+  })()`, 'danmaku travels exactly across video');
   wc.debugger.detach();
-  console.log('motion checks passed: last cover, reversal, reduced motion, static comments, 10 widths × 2 themes × 2 pages, 4 video sizes');
+  console.log('motion checks passed: last cover, scroll anchors, drawer, controls, reversal, reduced motion, static comments, 10 widths × 2 themes × 2 pages, 4 video sizes');
 }
 
 async function run() {
   const server = site.listen(0, '127.0.0.1');
   await new Promise(resolve=>server.once('listening',resolve));
-  const win = new BrowserWindow({width:1280,height:800,show:false,frame:false});
+  const win = new BrowserWindow({width:1280,height:800,show:false,frame:false,webPreferences:{partition:'motion-test'}});
   const wc = win.webContents, js = code => wc.executeJavaScript(code,true);
   const origin = 'http://127.0.0.1:' + server.address().port;
   wc.session.webRequest.onBeforeRequest(({ url }, done) => {

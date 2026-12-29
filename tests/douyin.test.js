@@ -280,3 +280,56 @@ test('抖音 metadataOnly 开播检测不携带登录 sessionid，且不被后�
   assert.doesNotMatch(seenCookies[2], /sessionid/);
   assert.match(seenCookies[2], /ttwid=anon-fresh/);
 });
+
+test('抖音登录取流空正文时只用原有一次重试匿名取流，下一次播放仍优先登录态', async t => {
+  const { saveAccount, removeAccount } = await import('../server/accounts.js');
+  await saveAccount('douyin', 'sessionid=fixture; sessionid_ss=fixture');
+  t.after(() => removeAccount('douyin'));
+  const cookies = [];
+  const { open, calls } = await mockDouyin(t, (n, opts) => {
+    cookies.push(opts.headers.Cookie);
+    return n === 1 ? new Response('') : live();
+  }, n => new Response('', { headers: { 'Set-Cookie': 'ttwid=anon-' + n } }));
+
+  const result = await open();
+  assert.ok(result.live && result.streams.length);
+  assert.deepEqual(calls, ['page', 'enter', 'delay', 'page', 'enter']);
+  assert.match(cookies[0], /sessionid=fixture/);
+  assert.equal(cookies[1], 'ttwid=anon-2');
+  await open();
+  assert.match(cookies[2], /sessionid=fixture/);
+});
+
+test('抖音登录取流返回缺字段时重试保留账号', async t => {
+  const { saveAccount, removeAccount } = await import('../server/accounts.js');
+  await saveAccount('douyin', 'sessionid=fixture');
+  t.after(() => removeAccount('douyin'));
+  const { open } = await mockDouyin(t, (n, opts) => {
+    assert.match(opts.headers.Cookie, /sessionid=fixture/);
+    return n === 1 ? Response.json({ data: { data: [] } }) : live();
+  });
+  assert.equal((await open()).live, true);
+});
+
+test('桌面登录取流空正文时复用刚建立的公开会话，不重复加载页面，过期后重新检查', async t => {
+  const { saveAccount, removeAccount } = await import('../server/accounts.js');
+  await saveAccount('douyin', 'sessionid=fixture');
+  t.after(() => removeAccount('douyin'));
+  let now = 100000;
+  t.mock.method(Date, 'now', () => now);
+  const cookies = [];
+  const { calls, open } = await mockDouyin(t, (n, opts) => {
+    cookies.push(opts.headers.Cookie);
+    return n % 2 ? new Response('') : live();
+  }, n => new Response('', { headers: { 'Set-Cookie': 'ttwid=public-' + n } }));
+  const desktopLive = { read: () => null, watch() {} };
+  assert.ok((await open({ desktopLive })).live);
+  assert.deepEqual(calls, ['page', 'enter', 'delay', 'enter']);
+  assert.match(cookies[0], /sessionid=fixture/);
+  assert.equal(cookies[1], 'ttwid=public-1');
+  now += 60001;
+  assert.ok((await open({ desktopLive })).live);
+  assert.deepEqual(calls.slice(4), ['enter', 'delay', 'page', 'enter']);
+  assert.match(cookies[2], /sessionid=fixture/);
+  assert.equal(cookies[3], 'ttwid=public-2');
+});

@@ -31,10 +31,24 @@ export function observe(platform, roomId) {
   };
 }
 
+// 仅返回固定分类，丢弃原始异常中的 URL、凭据、地址等信息。
+export function networkFailure(err) {
+  if (!err || err.retryable === false || err.name === 'AbortError') return null;
+  const code = String(err.cause?.code || err.code || '');
+  if (['ENOTFOUND', 'EAI_AGAIN'].includes(code)) return 'dns';
+  if (err.cause?.name === 'TimeoutError' || err.name === 'TimeoutError' || /^(?:ETIMEDOUT|UND_ERR_.*TIMEOUT)$/.test(code)) return 'timeout';
+  if (/^(?:ERR_TLS_|ERR_SSL_|CERT_|UNABLE_TO_VERIFY_|DEPTH_ZERO_)/.test(code)) return 'tls';
+  if (/^(?:ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ENETDOWN|EPIPE|UND_ERR_SOCKET)$/.test(code)) return 'connection';
+  if (err instanceof TypeError && err.message === 'fetch failed') return 'connection';
+  return null;
+}
+
 export function failurePatch(err) {
   const status = ['ACCESS_DENIED', 'DOUYIN_ACCESS_DENIED', 'DOUYIN_VERIFICATION', 'DOUYIN_RATE_LIMIT'].includes(err.code)
     ? 'restricted' : ['NO_STREAM', 'DOUYIN_NO_STREAM'].includes(err.code) ? 'no_stream' : 'unknown';
-  return { status, lastChecked: Date.now(), lastError: '平台资料暂时不可用' };
+  const failure = status === 'unknown' ? networkFailure(err) : null;
+  return { status, lastChecked: Date.now(), lastError: '平台资料暂时不可用',
+    failure: failure || (err.retryable === false ? 'manual' : 'other') };
 }
 
 function expired() {
@@ -52,6 +66,7 @@ export function roomPatch(room, data) {
     coverAlt: data.cover ? data.coverAlt : room.coverAlt,
     area: data.area || room.area,
     online: Number(data.online ?? room.online) || 0,
+    failure: null,
     status: data.live ? 'live' : 'offline',
     live: data.live,
     lastChecked: Date.now(),
@@ -67,14 +82,21 @@ export function roomPatch(room, data) {
 const REFRESH_CONCURRENCY = 3;
 const REFRESH_MIN_INTERVAL = 45_000;
 
-export async function refreshCatalog(force) {
+export async function refreshCatalog(force, recovery = false, onRoom = null) {
   const rooms = await listRooms();
   const now = Date.now();
-  const targets = rooms.filter(
-    (room) => !observations.has(room.key) && (force || (room.status !== 'restricted' &&
-      (!room.lastChecked || now - room.lastChecked > REFRESH_MIN_INTERVAL))),
-  );
+  const targets = rooms.filter(room => {
+    if (observations.has(room.key)) return false;
+    if (force) return true;
+    if (room.status === 'restricted' || room.failure === 'manual') return false;
+    const age = now - room.lastChecked;
+    // 旧版未记录错误类型，允许对历史黄点重新核实一次。
+    if (recovery) return room.status === 'unknown' && room.failure !== 'other' && age >= 3000;
+    return !room.lastChecked || age > REFRESH_MIN_INTERVAL;
+  });
 
+  // 先处理等待最久的房间，避免同一个不可达平台长期挡住后面的房间。
+  if (recovery) targets.sort((a, b) => a.lastChecked - b.lastChecked);
   const patches = new Map();
   const jobs = new Map();
   const snapshots = new Map(targets.map(room => [room.key, room]));
@@ -89,6 +111,11 @@ export async function refreshCatalog(force) {
         patches.set(room.key, roomPatch(room, data));
       } catch (err) {
         if (err.code !== 'ROOM_MISMATCH') patches.set(room.key, failurePatch(err));
+        // 网络仍然不通时，每个恢复任务只试一次，避免把整份目录逐个打到超时。
+        if (recovery && networkFailure(err)) return;
+      } finally {
+        const patch = patches.get(room.key);
+        if (patch && jobs.get(room.key).current()) onRoom?.({ ...room, ...patch });
       }
     }
   };

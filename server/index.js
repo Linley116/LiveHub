@@ -6,7 +6,7 @@ import express from 'express';
 
 import { PLATFORMS, parseInput, resolveRoom } from './resolvers/index.js';
 import { decorateRoom, withProxy } from './room-view.js';
-import { observe, forgetRoom, refreshCatalog, roomPatch, failurePatch, resolveCached, resolveFreshUrl } from './room-service.js';
+import { observe, forgetRoom, refreshCatalog, roomPatch, failurePatch, networkFailure, resolveCached, resolveFreshUrl } from './room-service.js';
 import { sessionSignal, inSession } from './lib/session.js';
 import * as accounts from './accounts.js';
 import { proxyHandler } from './proxy.js';
@@ -259,18 +259,48 @@ app.put('/api/prefs', asyncRoute(async (req, res) => {
 // 多窗口同时打开时共享刷新。强制刷新排在正在执行的增量刷新后，保持总并发上限。
 let refreshTask;
 let forcedRefresh;
+
+function catalogTask(force, recovery, previous) {
+  const listeners = new Set();
+  const publish = room => {
+    if (!listeners.size) return;
+    const line = JSON.stringify({ room: decorateRoom(room) }) + '\n';
+    for (const res of listeners) {
+      // 慢窗口可跳过中间状态，末尾仍返回完整目录。
+      if (!res.destroyed && !res.writableNeedDrain) res.write(line);
+    }
+  };
+  const done = Promise.resolve(previous?.done).catch(() => {})
+    .then(() => refreshCatalog(force, recovery, publish))
+    .finally(() => {
+      if (force) forcedRefresh = null;
+      else refreshTask = null;
+    });
+  return { done, listeners };
+}
+
 app.post('/api/rooms/refresh', asyncRoute(async (req, res) => {
-  if (req.body?.force && !forcedRefresh) {
-    forcedRefresh = Promise.resolve(refreshTask)
-      .catch(() => {})
-      .then(() => refreshCatalog(true))
-      .finally(() => { forcedRefresh = null; });
+  if (req.body?.force && !forcedRefresh) forcedRefresh = catalogTask(true, false, refreshTask);
+  if (!forcedRefresh && !refreshTask) refreshTask = catalogTask(false, req.body?.recovery === true);
+  const task = forcedRefresh || refreshTask;
+  const stream = req.get('Accept') === 'application/x-ndjson';
+  if (stream) {
+    res.set('Content-Type', 'application/x-ndjson; charset=utf-8');
+    task.listeners.add(res);
+    res.once('close', () => task.listeners.delete(res));
   }
-  if (!forcedRefresh && !refreshTask) {
-    refreshTask = refreshCatalog(false).finally(() => { refreshTask = null; });
+  try {
+    const result = await task.done;
+    if (res.destroyed) return;
+    const payload = { ...result, rooms: result.rooms.map(decorateRoom) };
+    if (stream) res.end(JSON.stringify(payload) + '\n');
+    else res.json(payload);
+  } catch (err) {
+    if (!res.headersSent) throw err;
+    res.end(JSON.stringify({ error: '刷新未完成' }) + '\n');
+  } finally {
+    task.listeners.delete(res);
   }
-  const result = await (forcedRefresh || refreshTask);
-  res.json({ ...result, rooms: result.rooms.map(decorateRoom) });
 }));
 
 app.post('/api/rooms', async (req, res) => {
@@ -440,6 +470,8 @@ app.get('/api/resolve', async (req, res) => {
         error: err.message, code: err.code, retryable: false, roomStatus: failurePatch(err).status,
       });
     }
+    const failure = networkFailure(err);
+    if (failure) return res.status(502).json({ error: '网络连接异常，暂时无法获取直播流', failure });
     res.status(502).json({ error: err.message });
   }
 });

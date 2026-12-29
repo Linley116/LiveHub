@@ -100,3 +100,15 @@ test('播放器合成提示仅保留到动画结束，反向、隐藏和取消�
   animations[3].oncancel();
   assert.equal(node.style.willChange, '');
 });
+
+test('播放器宽高比变化也等比过渡，位置与尺寸未变时不创建动画', () => {
+  const { motion, node, animations } = scene();
+  node.id = 'watchPlayer';
+  node.getBoundingClientRect = () => ({ left: 0, top: 0, width: 640, height: 360, bottom: 360 });
+  motion.capture([node])();
+  assert.equal(animations.length, 0);
+  const finish = motion.capture([node]);
+  node.getBoundingClientRect = () => ({ left: 0, top: 0, width: 800, height: 500, bottom: 500 });
+  finish();
+  assert.equal(animations[0].from.scale, '0.72 0.72');
+});
