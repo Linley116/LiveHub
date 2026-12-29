@@ -1255,3 +1255,29 @@ test('静音 FLV 恢复只追回可证实的积压，保留原缓冲且不跨会
     f.stopWatchRoom();
   }
 });
+
+test('全屏短暂遮挡同时触发桌面和网页隐藏时保留弹幕，长时间后台及退出立即回收到期任务', async () => {
+  let minimize;
+  const f = createFixture({ livehub: { onMinimized(fn) { minimize = fn; } } });
+  const layer = f.getNode('#danmakuOverlay');
+  let cleared = 0;
+  layer.childElementCount = 1;
+  layer.replaceChildren = () => { cleared++; layer.childElementCount = 0; };
+  minimize(true);
+  setHidden(f, true);
+  await f.advanceBy(350);
+  setHidden(f, false);
+  minimize(false);
+  await f.advanceBy(2000);
+  assert.equal(cleared, 0);
+  minimize(true);
+  await f.advanceBy(1600);
+  assert.equal(cleared, 1);
+  minimize(false);
+  layer.childElementCount = 1;
+  setHidden(f, true);
+  f.env.setDanmakuOverlay(false);
+  assert.equal(cleared, 2);
+  await f.advanceBy(2000);
+  assert.equal(cleared, 2);
+});

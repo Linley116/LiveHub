@@ -40,7 +40,7 @@
   /* 弹幕：永远压在视频上，两套主题同一套外观（浅色字 + 深色描边） */
   --dm-color: #f1f4f8;
   --dm-shadow: 0 1px 2px rgba(0, 0, 0, .85), 0 0 4px rgba(0, 0, 0, .55);
-  --dm-stroke: rgba(0, 0, 0, .35);
+  --dm-stroke: rgba(0, 0, 0, .55);
 
   /* 播放器浮层（画质/线路/弹幕设置）：浮在画面上，
      两套主题保持同一套外观——深底浅字，日间也不变白 */
@@ -624,9 +624,10 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   font-size: var(--dm-size, 14px); font-weight: 600; color: var(--dm-color);
   opacity: var(--dm-opacity, 1);
   text-shadow: var(--dm-shadow); -webkit-text-stroke: .4px var(--dm-stroke);
-  animation-name: dm-fly; animation-timing-function: linear; animation-fill-mode: forwards;
+  line-height: 1.45;
   will-change: transform;
 }
+.danmaku-float.dm-fallback { animation: dm-fly linear forwards; }
 @keyframes dm-fly {
   from { transform: translateX(0); }
   to { transform: translateX(calc(-100cqw - 100%)); }
@@ -637,7 +638,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
  * 元素全屏时只有该元素本身进入 top layer，它的兄弟节点（弹幕浮层）会被排除在外渲染不出来。
  */
 .watch-player:fullscreen { max-width: none !important; width: 100vw; height: 100vh; border: 0; border-radius: 0; box-shadow: none; }
-.watch-player:fullscreen .danmaku-float { font-size: calc(var(--dm-size, 14px) + 3px); }
 .watch-player:fullscreen .player-message { font-size: var(--fs-sm); }
 
 /* ---------- 侧栏账号入口 ---------- */

@@ -329,11 +329,80 @@ async function verify(win, js) {
     const start = node.getBoundingClientRect().left;
     animation.currentTime = animation.effect.getTiming().duration;
     const end = node.getBoundingClientRect().right;
-    node.remove();
-    return Math.abs(start - bounds.right) < 1 && Math.abs(end - bounds.left) < 1;
+    const middle = animation.effect.getTiming().duration / 2;
+    animation.currentTime = middle;
+    const stage = document.getElementById('watchPlayer');
+    stage.style.setProperty('--source-ratio', '0.5625');
+    const resized = layer.getBoundingClientRect();
+    const rect = node.getBoundingClientRect();
+    const centered = Math.abs(rect.left + rect.right - resized.left - resized.right) < 1;
+    const same = node.getAnimations()[0] === animation;
+    stage.style.removeProperty('--source-ratio');
+    setDanmakuOverlay(false);
+    return centered && same && !layer.childElementCount && animation.playState === 'idle' &&
+      Math.abs(start - bounds.right) < 1 && Math.abs(end - bounds.left) < 1;
   })()`, 'danmaku travels exactly across video');
   wc.debugger.detach();
   console.log('motion checks passed: last cover, scroll anchors, drawer, controls, reversal, reduced motion, static comments, 10 widths × 2 themes × 2 pages, 4 video sizes');
+}
+
+// 隔离合成画面，以固定速率注入本地消息。统计渲染进程，不访问直播平台。
+async function benchDanmaku(win, js) {
+  const wc = win.webContents;
+  wc.debugger.attach('1.3');
+  const command = method => wc.debugger.sendCommand(method);
+  await command('Performance.enable');
+  const sample = async () => {
+    const { metrics } = await command('Performance.getMetrics');
+    const m = Object.fromEntries(metrics.map(({ name, value }) => [name, value]));
+    const proc = app.getAppMetrics().find(x => x.pid === wc.getOSProcessId());
+    return { time: m.Timestamp, cpu: proc.cpu.cumulativeCPUUsage, heap: m.JSHeapUsedSize, rss: proc.memory.workingSetSize };
+  };
+  await js(`(async()=>{
+    catalog.hidden=true;watchPage.hidden=false;setDanmakuOverlay(true);
+    const canvas=document.createElement('canvas');canvas.width=1280;canvas.height=720;
+    const ctx=canvas.getContext('2d');let x=0;
+    window.paintTimer=setInterval(()=>{ctx.fillStyle='#182623';ctx.fillRect(0,0,1280,720);
+      ctx.fillStyle='#588669';ctx.fillRect((x+=5)%1280,200,80,80)},40);
+    watchVideo.muted=true;watchVideo.srcObject=canvas.captureStream(25);await watchVideo.play();
+  })()`);
+  await wait(500);
+  await command('HeapProfiler.collectGarbage');
+  const before = await sample();
+  const result = await js(`(async()=>{
+    const q=watchVideo.getVideoPlaybackQuality(),start=performance.now();
+    let last=start, sent=0, shown=0, peak=0, overlaps=0;
+    const gaps=[];
+    while(sent<6000){
+      await new Promise(requestAnimationFrame);
+      const now=performance.now();gaps.push(now-last);last=now;
+      while(sent<Math.min(6000,Math.floor(now-start))){
+        if(spawnOverlay({content:'模拟弹幕'.repeat(1+sent%3)}))shown++;
+        sent++;
+      }
+      peak=Math.max(peak,danmakuOverlay.childElementCount);
+      if(gaps.length%30===0){
+        const rects=Array.from(danmakuOverlay.children,n=>n.getBoundingClientRect());
+        rects.forEach((a,i)=>rects.slice(i+1).forEach(b=>{
+          if(a.left<b.right&&b.left<a.right&&a.top<b.bottom&&b.top<a.bottom)overlaps++;
+        }));
+      }
+    }
+    const end=watchVideo.getVideoPlaybackQuality();
+    return {sent,shown,peak,overlaps,p95:gaps.sort((a,b)=>a-b)[Math.floor(.95*gaps.length)],
+      long:gaps.filter(x=>x>25).length,frames:end.totalVideoFrames-q.totalVideoFrames,
+      drops:end.droppedVideoFrames-q.droppedVideoFrames};
+  })()`);
+  const during = await sample();
+  const left = await js(`(()=>{clearInterval(paintTimer);watchVideo.srcObject.getTracks().forEach(t=>t.stop());
+    watchVideo.srcObject=null;setDanmakuOverlay(false);return danmakuOverlay.childElementCount})()`);
+  await wait(300);
+  await command('HeapProfiler.collectGarbage');
+  const after = await sample();
+  wc.debugger.detach();
+  console.log(JSON.stringify({ ...result, left, cpuPct:100*(during.cpu-before.cpu)/(during.time-before.time),
+    rssKiB:during.rss,heapDelta:after.heap-before.heap }));
+  if (!result.frames || !result.shown || left || result.peak>41) throw Error('invalid danmaku run');
 }
 
 async function run() {
@@ -349,10 +418,15 @@ async function run() {
   wc.on('console-message', details => {
     if (details.level === 'error' && /Uncaught/.test(details.message)) errors.push(details.message);
   });
-  win.showInactive();
+  if (process.argv.includes('--danmaku')) win.show(); else win.showInactive();
   await win.loadURL(origin);
   await wait(1100);
   if (await js('document.querySelectorAll(\'.room-card\').length') !== n) throw Error('catalog incomplete');
+  if (process.argv.includes('--danmaku')) {
+    await benchDanmaku(win, js);
+    server.close();
+    return app.exit(0);
+  }
   for (const kind of ['rail','filter','favorites','panel','scroll']) {
     const result = await js('('+measure.toString()+')("'+kind+'")');
     console.log('motion', n, JSON.stringify(result));
