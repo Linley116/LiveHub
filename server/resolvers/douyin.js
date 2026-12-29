@@ -95,10 +95,17 @@ function invalidResponse() {
 }
 
 /** 空正文与缺失房间可重建一次会话，明确验证、限流或无效格式立即停止。 */
-async function fetchEnter(rid) {
+function requestJar(includeAccount) {
+  const reqJar = new CookieJar();
+  for (const [key, value] of jar.map) reqJar.map.set(key, value);
+  if (includeAccount) applyAccount('douyin', reqJar);
+  return reqJar;
+}
+
+async function fetchEnter(rid, includeAccount = true) {
   const qs = new URLSearchParams({ ...ENTER_PARAMS, web_rid: rid });
   const text = await getText(`https://live.douyin.com/webcast/room/web/enter/?${qs}`, {
-    jar, redirect: 'manual', expectedStatus: 200,
+    jar: requestJar(includeAccount), redirect: 'manual', expectedStatus: 200,
     headers: {
       Referer: `https://live.douyin.com/${rid}`,
       Accept: 'application/json, text/plain, */*',
@@ -153,11 +160,11 @@ async function waitForRetry(page) {
 
 export async function resolve(roomId, opts = {}) {
   const rid = String(roomId).trim();
+  const includeAccount = !opts.metadataOnly;
   await ensureSession(rid);
   opts.checkAccess?.();
-  applyAccount('douyin', jar);
 
-  let res = await fetchEnter(rid);
+  let res = await fetchEnter(rid, includeAccount);
   const firstEmpty = res.empty;
   if (!res.room) {
     // 只在首次明确空正文时采纳同房间页面。缺字段、下播和访问限制不能走捷径。
@@ -177,8 +184,7 @@ export async function resolve(roomId, opts = {}) {
     await ensureSession(rid, { force: true });
     const late = readLive();
     if (late) return late;
-    applyAccount('douyin', jar);
-    res = await fetchEnter(rid);
+    res = await fetchEnter(rid, includeAccount);
   }
   if (firstEmpty && res.empty) fail('DOUYIN_EMPTY_RESPONSE', '抖音未返回房间信息，请稍后手动重试');
   if (!res.room) fail('DOUYIN_ROOM_MISSING', '未找到抖音房间信息，请检查房间链接后重试');
