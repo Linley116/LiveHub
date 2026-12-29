@@ -254,3 +254,29 @@ for (const [name, enter, error, expected, metadataOnly] of [
     assert.deepEqual(calls, expected);
   });
 }
+
+test('抖音 metadataOnly 开播检测不携带登录 sessionid，且不被后续播放请求污染共享会话', async t => {
+  const { saveAccount, removeAccount } = await import('../server/accounts.js');
+  await saveAccount('douyin', 'sessionid=mock-sid; sessionid_ss=mock-sid-ss');
+  t.after(() => removeAccount('douyin'));
+
+  const seenCookies = [];
+  const { open } = await mockDouyin(t, (_n, opts) => {
+    seenCookies.push(opts.headers.Cookie || '');
+    return live();
+  }, () => new Response('', { headers: { 'Set-Cookie': 'ttwid=anon-fresh' } }));
+
+  const first = await open({ metadataOnly: true });
+  assert.equal(first.live, true);
+  const full = await open({ metadataOnly: false });
+  assert.equal(full.live, true);
+  const second = await open({ metadataOnly: true });
+  assert.equal(second.live, true);
+
+  assert.doesNotMatch(seenCookies[0], /sessionid/);
+  assert.match(seenCookies[0], /ttwid=anon-fresh/);
+  assert.match(seenCookies[1], /sessionid=mock-sid/);
+  assert.match(seenCookies[1], /ttwid=anon-fresh/);
+  assert.doesNotMatch(seenCookies[2], /sessionid/);
+  assert.match(seenCookies[2], /ttwid=anon-fresh/);
+});

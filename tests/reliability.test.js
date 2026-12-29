@@ -33,7 +33,7 @@ for (const platform of platforms) {
       };
       return Response.json(data[platform], signedIn || opts.headers.Cookie ? { headers: { 'Set-Cookie': 'device=fixture' } } : {});
     });
-    const open = () => resolveRoom(platform, '42', { metadataOnly: true });
+    const open = () => resolveRoom(platform, '42', { metadataOnly: platform !== 'douyin' });
     await accounts.saveAccount(platform, 'first=fixture');
     await open();
     assert.match(seen.at(-1), /first=/);
