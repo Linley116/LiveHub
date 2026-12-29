@@ -5,50 +5,54 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="theme-color" content="#101216" />
   <title>LiveHub · 主播库</title>
-  <link rel="stylesheet" href="/hub.css?v=31" />
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'><rect width='512' height='512' rx='112' fill='%23171B1F'/><path d='M166 156H280M332 156H346Q382 156 382 192V320Q382 356 346 356H166Q130 356 130 320V192Q130 156 166 156' fill='none' stroke='%23F3F5EF' stroke-width='16' stroke-linecap='round' stroke-linejoin='round'/><path d='M224 215Q224 209 230 213L292 251Q300 256 292 261L230 299Q224 303 224 297Z' fill='%23C1EF8A'/><circle cx='306' cy='156' r='18' fill='%23FF7868' stroke='%23171B1F' stroke-width='12'/></svg>" />
+  <link rel="stylesheet" href="/hub.css?v=48" />
+  <link rel="stylesheet" href="/layout.css?v=48" />
+  <link rel="icon" href="/livehub.svg" />
 </head>
 <body>
   <div class="hub-shell">
-    <aside class="roster">
-      <!-- 隐藏式标题栏下，窗口拖拽靠这条 46px 的空白带（红绿灯浮在它上面） -->
-      <div class="window-bar" aria-hidden="true"></div>
-      <div class="roster-head">
-        <a class="brand" href="/" aria-label="LiveHub 首页">
-          <span class="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
-              <rect width="512" height="512" rx="112" fill="#171B1F" />
-              <path d="M166 156 H280 M332 156 H346 Q382 156 382 192 V320 Q382 356 346 356 H166 Q130 356 130 320 V192 Q130 156 166 156" fill="none" stroke="#F3F5EF" stroke-width="16" stroke-linecap="round" stroke-linejoin="round" />
-              <path d="M224 215 Q224 209 230 213 L292 251 Q300 256 292 261 L230 299 Q224 303 224 297 Z" fill="#C1EF8A" />
-              <circle cx="306" cy="156" r="18" fill="#FF7868" stroke="#171B1F" stroke-width="12" />
-            </svg>
-          </span>
-          <span class="brand-copy"><strong><span class="brand-live">Live</span><span class="brand-hub">Hub</span></strong><small>跨平台主播库</small></span>
-        </a>
+    <header class="app-bar">
+      <a class="brand" href="#/" aria-label="LiveHub 首页"><img src="/livehub.svg" width="32" height="32" alt="">LiveHub</a>
+      <div class="lookup">
+        <label class="search-box">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-4-4"></path></svg>
+          <input id="searchInput" type="search" placeholder="搜索主播或房间" aria-label="搜索主播或房间" />
+        </label>
+        <div id="searchResults" hidden></div>
       </div>
-      <!-- 折叠按钮：贴侧栏右边缘垂直居中，两态位置一致 -->
-      <button class="rail-toggle" id="railToggle" type="button" aria-label="收起侧栏" title="收起侧栏">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6" /></svg>
+      <button id="openImport" aria-label="添加直播间" title="添加直播间" aria-haspopup="dialog"><svg viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg><span>添加直播间</span></button>
+      <button class="account-pill" id="openAccounts" type="button" title="平台账号" aria-label="平台账号与管理">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="9" r="3"/><path d="M5 18q7-8 14 0"/></svg>
+        <span class="account-dot" id="accountDot" aria-hidden="true"></span>
+        <span id="accountLabel">平台账号</span>
+        <span class="account-pill-count" id="accountCount"></span>
       </button>
-      <!-- 折叠后悬停头像时的名字气泡（单例，跟着鼠标走） -->
-      <div class="rail-tip" id="railTip" hidden></div>
-
+    </header>
+    <dialog id="importDialog" aria-label="添加直播间">
+      <button id="closeImport" aria-label="关闭">✕</button>
       <form class="import-form" id="addForm" autocomplete="off">
         <label for="addInput">导入直播间</label>
         <div class="import-input">
-          <input id="addInput" placeholder="粘贴链接或输入 平台 房间号" aria-label="直播间链接或平台房间号" spellcheck="false" />
+          <input id="addInput" autofocus placeholder="粘贴链接或输入 平台 房间号" aria-label="直播间链接或平台房间号" spellcheck="false" />
           <button type="submit" aria-label="导入主播" title="导入主播">+</button>
         </div>
         <small>例如：bilibili 12345 · huya 660000</small>
-        <div class="form-error" id="addError" role="status"></div>
+        <div class="form-error" id="addError" aria-live="polite" role="status"></div>
       </form>
 
-      <div class="roster-heading"><span>我的主播</span><span id="creatorCount">0</span></div>
+    </dialog>
+    <div class="drawer-shade"></div>
+    <button class="rail-toggle" id="railToggle" type="button" aria-controls="roster" aria-label="收起侧栏">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
+    </button>
+    <aside class="roster" id="roster" aria-label="主播侧栏">
+      <!-- 折叠后悬停头像时的名字气泡（单例，跟着鼠标走） -->
+      <div class="rail-tip" id="railTip" hidden></div>
 
       <!-- 特别关注：独立于下面的滚动列表，投放槽始终可见（滚到底也能拖上来） -->
       <section class="fav-block" id="favBlock" aria-label="特别关注">
-        <button class="fav-head" id="favToggle" type="button" aria-expanded="true" hidden>
-          <span class="fav-title">特别关注</span>
+        <button class="fav-head" id="favToggle" aria-controls="favItems" aria-label="特别关注" type="button" aria-expanded="true" hidden>
+          <span aria-hidden="true" class="star">★</span><span class="fav-title">特别关注</span>
           <span class="fav-count" id="favCount"></span>
           <svg class="fav-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6.5l4 4 4-4" /></svg>
         </button>
@@ -57,10 +61,16 @@
       </section>
       <div class="fav-sep" id="favSep" hidden></div>
 
+      <button class="fav-head" id="creatorToggle" type="button" aria-label="我的主播" aria-controls="streamerList" aria-expanded="true">
+        <svg class="creator-symbol" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2 20v-1a7 5 0 0 1 14 0v1M16 5a3.5 3.5 0 0 1 0 6.5M18 14q4 1 4 6"/></svg>
+        <span class="fav-title">我的主播</span><span class="fav-count" id="creatorCount">0 位</span>
+        <svg class="fav-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6.5l4 4 4-4" /></svg>
+      </button>
+
       <nav class="creator-list" id="streamerList" aria-label="主播导航"></nav>
 
       <footer class="roster-footer">
-        <!-- 外观：展开/折叠都在同一位置（账号入口上方），图标随模式变 -->
+        <!-- 外观入口在两种状态下保持同一高度 -->
         <div class="theme-slot">
           <button class="theme-btn" id="themeBtn" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="外观：跟随系统" title="外观">
             <span class="theme-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="12" rx="2" /><path d="M9 20h6M12 16.5V20" /></svg></span>
@@ -74,24 +84,13 @@
             <button type="button" role="menuitemradio" data-theme-mode="dark"><span>夜间</span><i class="k"></i></button>
           </div>
         </div>
-        <div class="footer-row">
-          <span><b id="roomCount">0</b> 个房间</span>
-          <a class="diagnostics-export" href="/api/diagnostics/export" download="livehub-diagnostics.json" title="下载脱敏的首帧耗时与播放事件统计（JSON）">导出诊断</a>
-          <button class="text-action" id="clearAll" type="button">清空房间库</button>
-        </div>
       </footer>
     </aside>
 
     <main class="catalog" id="catalog">
-      <!-- 账号入口：固定窗口右上角。放在 .catalog 里，进观看页时随目录一起隐藏 -->
-      <button class="account-pill" id="openAccounts" type="button" title="平台账号">
-        <span class="account-dot" id="accountDot" aria-hidden="true"></span>
-        <span id="accountLabel">平台账号</span>
-        <span class="account-pill-count" id="accountCount"></span>
-      </button>
       <header class="catalog-header">
         <div class="catalog-title-wrap">
-          <div class="eyebrow">直播收藏</div>
+
           <h1 id="catalogTitle">全部主播</h1>
           <p id="catalogSubtitle">导入你常看的主播，点击房间卡片进入 LiveHub 内的观看页。</p>
         </div>
@@ -99,16 +98,15 @@
 
       <section class="catalog-tools" aria-label="房间筛选">
         <div class="platform-filters" id="platformFilters"></div>
-        <label class="search-box">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-4-4"></path></svg>
-          <input id="searchInput" type="search" placeholder="搜索主播或房间" aria-label="搜索主播或房间" />
-        </label>
-        <select id="sortSelect" aria-label="房间排序">
-          <option value="live">开播优先</option>
-          <option value="online">人气优先</option>
-          <option value="added">最近导入</option>
-          <option value="name">主播名称</option>
-        </select>
+        <div class="sort-picker">
+          <select id="sortSelect" aria-label="房间排序">
+            <option value="live">开播优先</option>
+            <option value="online">人气优先</option>
+            <option value="added">最近导入</option>
+            <option value="name">主播名称</option>
+          </select>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 6 5 5 5-5"/></svg>
+        </div>
         <button class="refresh-status" id="refreshRooms" type="button" title="重新检查所有房间的开播状态">
           <span class="refresh-ico" aria-hidden="true">
             <svg class="ico-sync" viewBox="0 0 16 16"><path d="M12.9 6.5A5.3 5.3 0 1 0 13.2 9.3" /><path d="M13.3 2.9v3.7h-3.7" /></svg>
@@ -124,106 +122,108 @@
       <section class="catalog-empty" id="catalogEmpty" hidden>
         <div class="empty-icon">✦</div>
         <h2 id="emptyTitle">先导入你喜欢的主播</h2>
-        <p id="emptyCopy">粘贴直播间链接，主播会出现在左侧导航和这里的房间卡片中。</p>
+        <p id="emptyCopy">粘贴直播间链接，主播会出现在侧栏和这里的房间卡片中。</p>
       </section>
     </main>
 
     <main class="watch-page" id="watchPage" hidden>
-      <!-- 直播间封面做的模糊底：播放器按视频真实比例摆放后，周围会留出一些空间，
-           有这层底色就不会显得空，比单纯的背景色更有观看氛围 -->
-      <div class="watch-backdrop" id="watchBackdrop" aria-hidden="true"></div>
-      <header class="watch-header">
-        <button class="back-button" id="backToCatalog" type="button"><span>←</span> 主播目录</button>
-        <div class="watch-breadcrumb"><span id="watchLiveState">准备中</span></div>
-      </header>
       <div class="watch-content">
         <div class="watch-room-heading" id="watchRoomHeading">
+          <button class="back-button" id="backToCatalog" title="返回主播目录" aria-label="返回主播目录"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
           <div class="watch-room-avatar" id="watchAvatar"><span class="watch-avatar-fallback" id="watchAvatarFallback">L</span></div>
           <div class="watch-room-copy"><h1 id="watchTitle">正在加载直播间</h1><p id="watchAnchor"></p></div>
           <div class="heading-tags">
             <span class="tag is-platform" id="watchPlatformTag"></span>
             <span class="tag" id="watchOnlineTag" hidden></span>
           </div>
+          <button id="pinWatching" aria-pressed="false" title="特别关注"><span aria-hidden="true">★</span> <span>特别关注</span></button>
         </div>
         <div class="watch-layout" id="watchLayout">
           <section class="player-column" aria-label="直播播放器">
             <div class="watch-player" id="watchPlayer">
               <!-- 不用原生 controls：MSE 直播流的 video.duration 会一直增长，
                    原生进度条按百分比渲染，分母不停变大就会持续抖动重算 -->
+              <span id="watchLiveState"></span>
               <video id="watchVideo" playsinline autoplay muted></video>
               <div class="danmaku-overlay" id="danmakuOverlay" aria-hidden="true"></div>
               <div class="player-message" id="playerMessage"><span class="loading-mark"></span><span id="playerMessageText">正在连接直播间…</span></div>
               <p class="quality-hint" id="qualityHint" hidden></p>
-              <!--
-                控制条一律用图标，只有清晰度保留文字（档位本身就是文字）。
-                这样控件总宽约 360px，播放器再窄也不会把右边的按钮挤出容器。
-              -->
-              <div class="player-bar" id="playerBar">
-                <button class="player-icon" id="togglePlay" type="button" title="暂停" aria-label="暂停">
-                  <svg class="ico ico-pause" viewBox="0 0 24 24" fill="currentColor"><path d="M7 5h3.6v14H7zM13.4 5H17v14h-3.6z" /></svg>
-                  <svg class="ico ico-play" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.2v13.6L18.5 12z" /></svg>
-                </button>
-                <button class="player-icon" id="reloadPlayer" type="button" title="重新连接" aria-label="重新连接">
-                  <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20.4 12a8.4 8.4 0 1 1-2.46-5.94" /><path d="M20.4 4.4v4.2h-4.2" /></svg>
-                </button>
-                <div class="player-sound">
-                  <button class="player-icon" id="toggleSound" type="button" title="静音" aria-label="静音">
-                    <svg class="ico ico-sound" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5.4 6.6 9H3.6v6h3L11 18.6z" fill="currentColor" stroke="none" /><path d="M14.8 9.6a3.4 3.4 0 0 1 0 4.8" /><path d="M17.4 7.2a7 7 0 0 1 0 9.6" /></svg>
-                    <!-- 静音：实心喇叭 + 叉。18px 下斜杠会和喇叭边缘挤在一起（像重影/缺笔画），叉号是通行画法 -->
-                    <svg class="ico ico-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5.4 6.6 9H3.6v6h3L11 18.6z" fill="currentColor" stroke="none" /><path d="M14.6 9.2 20 14.8M20 9.2 14.6 14.8" stroke-width="2.1" /></svg>
+              <div class="player-bar is-paused" id="playerBar">
+                <div class="play-tools">
+                  <button class="player-icon" id="togglePlay" type="button" title="播放" aria-label="播放">
+                    <svg class="ico ico-pause" viewBox="0 0 24 24" fill="currentColor"><path d="M7 5h3.6v14H7zM13.4 5H17v14h-3.6z" /></svg>
+                    <svg class="ico ico-play" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.2v13.6L18.5 12z" /></svg>
                   </button>
-                  <input class="player-volume" id="volumeRange" type="range" min="0" max="1" step="0.05" value="1" aria-label="音量" />
+                  <button class="player-icon" id="reloadPlayer" type="button" title="重新连接" aria-label="重新连接">
+                    <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20.4 12a8.4 8.4 0 1 1-2.46-5.94" /><path d="M20.4 4.4v4.2h-4.2" /></svg>
+                  </button>
+                  <div class="player-sound">
+                    <button class="player-icon" id="toggleSound" type="button" title="静音" aria-label="静音">
+                      <svg class="ico ico-sound" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5.4 6.6 9H3.6v6h3L11 18.6z" fill="currentColor" stroke="none" /><path d="M14.8 9.6a3.4 3.4 0 0 1 0 4.8" /><path d="M17.4 7.2a7 7 0 0 1 0 9.6" /></svg>
+                      <!-- 静音：实心喇叭 + 叉。18px 下斜杠会和喇叭边缘挤在一起（像重影/缺笔画），叉号是通行画法 -->
+                      <svg class="ico ico-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5.4 6.6 9H3.6v6h3L11 18.6z" fill="currentColor" stroke="none" /><path d="M14.6 9.2 20 14.8M20 9.2 14.6 14.8" stroke-width="2.1" /></svg>
+                    </button>
+                    <input class="player-volume" id="volumeRange" type="range" min="0" max="1" step="0.01" value="1" aria-label="音量" />
+                    <span id="volumeValue" aria-hidden="true">100%</span>
+                  </div>
+
                 </div>
-                <div class="player-live-state" title="直播状态"><i></i><span id="playerStatus">连接中</span></div>
-                <span class="player-latency" id="playerLatency" hidden></span>
+                <div class="player-live-state" role="status"><i></i><span id="playerStatus">连接中</span></div>
                 <!-- 输入框就放在控制条中间的空白里，不再单独占一行挡画面 -->
                 <form class="player-composer" id="danmakuForm">
                   <input id="danmakuInput" maxlength="30" placeholder="发个弹幕…" aria-label="发送弹幕" disabled />
                   <button type="submit" disabled>发送</button>
                 </form>
 
-                <div class="player-menu" id="qualityMenu">
-                  <button class="player-text" id="qualityBtn" type="button" aria-haspopup="true" aria-expanded="false">自动</button>
-                  <div class="player-pop" id="qualityPop" hidden>
-                    <p class="pop-title">清晰度</p>
-                    <div class="pop-list" id="qualityOptions"></div>
-                    <p class="pop-title" id="lineTitle" hidden>线路</p>
-                    <div class="pop-list" id="lineOptions"></div>
+                <div class="view-tools">
+                  <div class="player-menu" id="qualityMenu">
+                    <button class="player-text" id="qualityBtn" type="button" aria-haspopup="true" aria-expanded="false">自动</button>
+                    <div class="player-pop" id="qualityPop" hidden>
+                      <p class="pop-title">清晰度</p>
+                      <div class="pop-list" id="qualityOptions"></div>
+                      <p class="pop-title" id="lineTitle" hidden>线路</p>
+                      <div class="pop-list" id="lineOptions"></div>
+                      <p id="bufferInfo" hidden></p>
+                    </div>
                   </div>
-                </div>
 
-                <button class="player-icon" id="togglePip" type="button" title="小窗模式" aria-label="小窗模式">
-                  <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="3.2" y="5" width="17.6" height="14" rx="2.4" /><rect x="12.4" y="11.4" width="7" height="6" rx="1.2" fill="currentColor" stroke="none" /></svg>
-                </button>
+                  <button class="player-icon" id="toggleOverlay" aria-pressed="false" type="button" title="悬浮弹幕" aria-label="悬浮弹幕" disabled>弹</button>
 
-                <button class="player-icon is-danmaku" id="toggleOverlay" type="button" title="悬浮弹幕" aria-label="悬浮弹幕" disabled><span class="ico-dan">弹</span></button>
-
-                <div class="player-menu" id="danmakuMenu">
-                  <button class="player-icon is-settings" id="openDanmakuSettings" type="button" title="弹幕设置" aria-label="弹幕设置" aria-haspopup="true" aria-expanded="false">
-                    <span class="ico-dan">弹</span>
-                    <svg class="ico-gear" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd" aria-hidden="true">
-                      <path d="M13.1 2h-2.2l-.3 2.1a7.4 7.4 0 0 0-1.86 1.03L6.1 4.24 4.24 6.1l.89 1.65a7.4 7.4 0 0 0-1.02 1.85L2 9.9v2.2l2.1.3a7.4 7.4 0 0 0 1.03 1.86l-.9 1.64 1.87 1.87 1.64-.89a7.4 7.4 0 0 0 1.86 1.03l.3 2.09h2.2l.3-2.1a7.4 7.4 0 0 0 1.85-1.02l1.65.89 1.87-1.87-.89-1.64a7.4 7.4 0 0 0 1.03-1.86l2.1-.3V9.9l-2.1-.3a7.4 7.4 0 0 0-1.03-1.85l.89-1.65-1.87-1.87-1.64.89A7.4 7.4 0 0 0 12.9 6.1L13.1 2zm-1.1 5.4a4.8 4.8 0 1 0 0 9.6 4.8 4.8 0 0 0 0-9.6zm0 2.6a2.2 2.2 0 1 1 0 4.4 2.2 2.2 0 0 1 0-4.4z" />
-                    </svg>
-                  </button>
-                  <div class="player-pop is-panel" id="danmakuPop" hidden>
-                    <p class="pop-title">悬浮弹幕</p>
-                    <label class="pop-row"><span>透明度</span><input type="range" id="dmOpacity" min="25" max="100" step="5" /><em id="dmOpacityVal"></em></label>
-                    <label class="pop-row"><span>字号</span><input type="range" id="dmFontSize" min="11" max="26" step="1" /><em id="dmFontSizeVal"></em></label>
-                    <label class="pop-row"><span>速度</span><input type="range" id="dmSpeed" min="5" max="20" step="1" /><em id="dmSpeedVal"></em></label>
-                    <div class="pop-row"><span>区域</span>
-                      <div class="pop-seg" id="dmArea">
-                        <button type="button" data-area="top">顶部</button>
-                        <button type="button" data-area="half">半屏</button>
-                        <button type="button" data-area="full">全部</button>
+                  <div class="player-menu" id="danmakuMenu">
+                    <button class="player-icon is-settings" id="openDanmakuSettings" type="button" title="弹幕设置" aria-label="弹幕设置" aria-haspopup="true" aria-expanded="false">
+                      <svg class="ico" viewBox="0 0 24 24"><path d="M3 5h3m4 0h11M3 12h11m4 0h3M3 19h5m4 0h9"/><circle cx="8" cy="5" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="10" cy="19" r="2"/></svg>
+                    </button>
+                    <div class="player-pop is-panel" id="danmakuPop" hidden>
+                      <div class="pop-heading">弹幕设置<button type="button" id="resetDanmaku">恢复默认</button></div>
+                      <label class="pop-row"><span>不透明度</span><input type="range" id="dmOpacity" min="25" max="100" step="5" /><em id="dmOpacityVal"></em></label>
+                      <label class="pop-row"><span>字号</span><input type="range" id="dmFontSize" min="11" max="26" step="1" /><em id="dmFontSizeVal"></em></label>
+                      <label class="pop-row"><span>速度</span><input type="range" id="dmSpeed" min="5" max="20" step="1" /><em id="dmSpeedVal"></em></label>
+                      <div class="pop-row"><span>显示区域</span>
+                        <div class="pop-seg" id="dmArea">
+                          <button type="button" data-area="top">顶部</button>
+                          <button type="button" data-area="half">半屏</button>
+                          <button type="button" data-area="full">全屏</button>
+                        </div>
                       </div>
                     </div>
                   </div>
+                  <div class="player-menu" id="fitMenu">
+                    <button class="player-icon" type="button" id="fitVideo" aria-haspopup="true" aria-expanded="false" aria-label="画面显示">
+                      <svg class="ico" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M8 10l-2 2 2 2m8-4 2 2-2 2"/></svg>
+                      <span id="fitLabel">完整</span>
+                    </button>
+                    <div class="player-pop" id="fitPop" hidden>
+                      <div class="pop-heading">画面显示</div>
+                      <button type="button" data-fit="contain">完整<small>默认显示全部画面，边缘可能留黑</small></button>
+                      <button type="button" data-fit="auto">智能裁剪<small>最多裁掉 8%，超过时保留完整画面</small></button>
+                      <button type="button" data-fit="cover">铺满<small>填满窗口，可能裁掉画面边缘</small></button>
+                    </div>
+                  </div>
+                  <button class="player-icon" id="toggleFullscreen" type="button" title="全屏" aria-label="全屏">
+                    <svg class="ico ico-expand" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5V4.5h5M20 9.5V4.5h-5M4 14.5v5h5M20 14.5v5h-5" /></svg>
+                    <svg class="ico ico-shrink" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v6H3m12-6v6h6M3 15h6v6m6 0v-6h6"/></svg>
+                  </button>
                 </div>
-
-                <button class="player-icon" id="toggleFullscreen" type="button" title="全屏" aria-label="全屏">
-                  <svg class="ico ico-expand" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5V4.5h5M20 9.5V4.5h-5M4 14.5v5h5M20 14.5v5h-5" /></svg>
-                  <svg class="ico ico-shrink" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v6H3m12-6v6h6M3 15h6v6m6 0v-6h6"/></svg>
-                </button>
               </div>
 
             </div>
@@ -243,6 +243,11 @@
         </div>
         <button class="account-close" id="closeAccounts" type="button" aria-label="关闭">✕</button>
       </header>
+        <div class="footer-row">
+          <span><b id="roomCount">0</b> 个房间</span>
+          <a class="diagnostics-export" href="/api/diagnostics/export" download="livehub-diagnostics.json" title="下载脱敏的首帧耗时与播放事件统计（JSON）">导出诊断</a>
+          <button class="text-action" id="clearAll" type="button">清空房间库</button>
+        </div>
       <div class="account-list" id="accountList"></div>
       <footer class="account-foot">
         <span id="accountFootNote">Cookie 只保存在本机 data/accounts.json，不会上传。</span>
@@ -264,8 +269,8 @@
     </div>
   </div>
 
-  <script src="/motion.js?v=31"></script>
+  <script src="/motion.js?v=48"></script>
   <script src="/playback-session.js?v=40"></script>
-  <script src="/app.js?v=41"></script>
+  <script src="/app.js?v=48"></script>
 </body>
 </html>

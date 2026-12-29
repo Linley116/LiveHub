@@ -980,7 +980,9 @@ B 站 1080p HLS 另做两次 42 秒短测，使用同一套计时方法。一次
 
 ## 46.3.1 新签名首次运行与重复启动排查（2026-12-29）
 
-以 `e7b6cab` 为基准，在 macOS 27.3.1 arm64 上将 `LiveHub.app` 构建到隔离临时目录（未触碰 `/Applications/LiveHub.app`），通过 `cp -cR` 克隆副本并注入仅用于测时的主进程首行探针，每次启动分配空 `userData` 目录。产物保留 ad-hoc 签名与 hardened runtime（含 `allow-jit`、`allow-unsigned-executable-memory`、`disable-library-validation`），通过 `node scripts/mac-bundle.mjs` 与 `codesign --verify --deep --strict`。
+以 `e7b6cab` 为基准，在 macOS 27.3.1 arm64 上将 `LiveHub.app` 构建到隔离临时目录（未触碰 `/Applications/LiveHub.app`），通过 `cp -cR` 克隆副本并注入仅用于测时的主进程首行探针，每次启动分配空 `userData` 目录。未插桩基准包保留 ad-hoc 签名与 hardened runtime（含 `allow-jit`、`allow-unsigned-executable-memory`、`disable-library-validation`），通过 `node scripts/mac-bundle.mjs` 与 `codesign --verify --deep --strict`。
+
+下表为 AGY 逐次测量。起点取父进程调用 `spawn` 前的时间，`process.uptime()` 单列。`ready-to-show` 记录窗口准备显示的时刻，不能直接与 46.3 的首次交互反馈比较。
 
 | 场景（隔离副本） | 进程启动 → `main.cjs` (ms) | `main.cjs` `process.uptime()` (ms) | 进程启动 → `whenReady` (ms) | 进程启动 → `ready-to-show` (ms) |
 | --- | ---: | ---: | ---: | ---: |
@@ -994,8 +996,9 @@ B 站 1080p HLS 另做两次 42 秒短测，使用同一套计时方法。一次
 | `cp -cR` 复制（新 inode，新路径，同 CDHash），第 1 次 | 1791 | 13.5 | 1840 | 2009 |
 | `cp -cR` 复制（新 inode，新路径，同 CDHash），第 2 次 | 98 | 6.8 | 143 | 312 |
 
-- **原因确认**：另一次新路径 5 轮测量为 1948 / 125 / 124 / 119 / 122 ms（`uptime` 仅 12.7 → 6.7–7.1 ms），说明约 1.5～1.8 秒耗时发生在进入 `main.cjs` 之前。统一日志显示，首次执行新副本时 `kernel`/`amfid` 报告 ad-hoc 签名（`AppleMobileFileIntegrityError Code=-423`），随即 `syspolicyd` 执行 `GK performScan`（`11:02:56.453` → `11:02:57.976`，约 1.52 秒，期间出现 11 条 `GatekeeperPolicyScanError Code=-67018`），完成并写入 provenance 记录（`Putting executable into provenance`）后才继续加载内嵌框架（约 12 ms）。
-- **结论与边界**：该延迟属于 macOS 对 ad-hoc 签名新 inode/路径或内嵌框架 CDHash 变化时的首次 Gatekeeper/provenance 扫描缓存未命中，不是 LiveHub 启动脚本回归，重复启动稳定回落至约 87～125 ms。现有 `scripts/sync-app.mjs` 仅重签外层 bundle、不加 `--deep`，已避免破坏内嵌框架 CDHash（实测原地外层重签后首启仅 88 ms，而 `--deep` 重签后首启 1116 ms），因此无需改动运行时或签名代码。未测重启系统后缓存失效与正式公证签名对照。
+- **复测结果**　另一组新路径连续 5 次启动至主进程脚本分别为 1948、125、124、119、122 ms，脚本入口的 `process.uptime()` 从 12.7 ms 回落到 6.7～7.1 ms。额外等待主要发生在进入 `main.cjs` 之前。单纯重命名未复现同等延迟。
+- **日志复核**　同一时间段内，`syspolicyd` 从记录 `GK performScan` 到 `Putting executable into provenance` 相隔约 1.52 秒（11:02:56.453～11:02:57.976），期间有 11 条 `GatekeeperPolicyScanError Code=-67018`。时间与首次启动额外等待吻合，系统安全扫描是最可能的解释。日志路径已脱敏，无法把该区间全部归因于 LiveHub，也未证实 inode、路径或内嵌框架 CDHash 各自对缓存的影响。
+- **处置与边界**　保留运行时和 `scripts/sync-app.mjs` 仅重签外层应用的做法。原地外层重签与深度重签的首次样本分别为 88 和 1116 ms，不能据此推算每次更新的收益。未测系统重启后首次运行及 Developer ID 签名与公证对照。本项完成排查，无业务代码变更。
 
 ## 46.4 固定候选版本与 Mac 构建可复现性（2026-12-29）
 

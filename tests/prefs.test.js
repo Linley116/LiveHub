@@ -89,3 +89,12 @@ test('偏好接口在读写异常后返回错误，文件恢复后仍能处理�
   assert.equal(Object.keys(saved).length, 10);
   assert.deepEqual(saved, JSON.parse(await fs.readFile(file, 'utf8')));
 });
+
+test('按房间保存画面模式，拒绝未知值', async t => {
+  const { prefs, reload } = await fixture(t);
+  for (const fit of ['auto', 'cover', 'contain']) {
+    await prefs.patchPrefs('test:' + fit, { fit });
+    await prefs.patchPrefs('test:' + fit, { fit: 'invalid' });
+    assert.equal((await (await reload()).listPrefs())['test:' + fit].fit, fit);
+  }
+});

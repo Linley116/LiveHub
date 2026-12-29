@@ -151,3 +151,35 @@ test('增量刷新复用未变卡片，开播重排、修改人气和移除房�
   assert.equal(children[2], a);
   assert.equal(a.badge.firstChild.textContent, '20');
 });
+
+test('自动刷新先展示快房间，按钮不转圈，迟到结果不能覆盖进房后的更新', async () => {
+  const room = { key: 'demo', live: false, lastChecked: 1 };
+  const slow = { key: 'slow', live: false, lastChecked: 1 };
+  let feed;
+  const stream = new ReadableStream({ start(controller) { feed = controller; } });
+  const send = data => feed.enqueue(new TextEncoder().encode(JSON.stringify(data) + '\n'));
+  const painted = Promise.withResolvers();
+  const { refreshRooms, state } = runInNewContext(source + `
+    state.rooms = initial;
+    updateRefreshUi = () => {};
+    updateCatalog = notify;
+    ({refreshRooms, state})
+  `, {
+    window: { matchMedia: () => ({}) }, initial: [room, slow],
+    notify: () => painted.resolve(), TextDecoderStream, setTimeout, clearTimeout,
+    fetch: async () => new Response(stream, { headers: { 'Content-Type': 'application/x-ndjson' } }),
+  });
+  const done = refreshRooms();
+  const first = { ...room, live: true, lastChecked: 2 };
+  send({ room: first });
+  await painted.promise;
+  assert.equal(state.refreshSpinning, false);
+  assert.equal(state.rooms[0].live, true);
+  assert.equal(state.rooms[1].live, false);
+  Object.assign(state.rooms[0], { live: false, lastChecked: 3 });
+  send({ rooms: [first, { ...slow, live: true, lastChecked: 2 }] });
+  feed.close();
+  await done;
+  assert.equal(state.rooms[0].lastChecked, 3);
+  assert.equal(state.rooms[1].live, true);
+});

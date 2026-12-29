@@ -1062,3 +1062,86 @@ test('虎牙等首个刷新期间用户暂停或离开，不被迟到的媒体�
     assert.equal(f.video.autoplay, true);
   }
 });
+
+test('手动暂停同步状态与侧栏，恢复要等实际播放，拆流与晚到的 playing 不覆盖断网状态', () => {
+  const f = createFixture();
+  f.env.bindPlaybackIndicators();
+  f.state.currentRoom = { key: 'huya:1', platform: 'huya' };
+  const state = () => f.getNode('#watchLiveState').textContent;
+  const active = () => f.getNode('#roster').classList.contains('playing');
+  const toggle = () => f.getNode('#togglePlay').dispatchEvent(new Event('click'));
+  f.video.dispatchEvent(new Event('playing'));
+  assert.equal(active(), true);
+  toggle();
+  f.video.dispatchEvent(new Event('pause'));
+  assert.equal(state(), '已暂停');
+  assert.equal(f.getNode('#playerStatus').textContent, '已暂停');
+  assert.equal(active(), false);
+  toggle();
+  f.video.dispatchEvent(new Event('play'));
+  assert.equal(active(), false);
+  f.video.dispatchEvent(new Event('playing'));
+  assert.equal(state(), '正在直播');
+  assert.equal(active(), true);
+  f.player.networkOffline = true;
+  f.getNode('#watchLiveState').textContent = '网络断开';
+  f.video.dispatchEvent(new Event('pause'));
+  f.video.dispatchEvent(new Event('playing'));
+  assert.equal(state(), '网络断开');
+  assert.equal(active(), false);
+});
+
+test('智能铺满仅裁切不超过 8%，竖屏、未知尺寸和手动选择独立处理', () => {
+  const { shouldFill } = createFixture().env;
+  assert.equal(shouldFill('auto', 1, 0.92), true);
+  assert.equal(shouldFill('auto', 0.91, 1), false);
+  assert.equal(shouldFill('auto', 9 / 16, 16 / 9), false);
+  assert.equal(shouldFill('auto', NaN, 16 / 9), false);
+  assert.equal(shouldFill('cover', 9 / 16, 16 / 9), true);
+  assert.equal(shouldFill('contain', 16 / 9, 16 / 9), false);
+});
+
+test('代理中断没有 online 事件，播放中也修复侧栏和目录，健康视频不被打断', async () => {
+  let refreshes = 0;
+  const rooms = ['huya','bilibili','douyin','douyu'].map((platform,i) =>
+    ({ platform, key: platform + ':1', roomId: '1', status: i % 2 ? 'offline' : 'live', live: !(i % 2) }));
+  const f = createFixture({ onFetch: async (url, options) => {
+    assert.equal(url, '/api/rooms/refresh');
+    assert.ok(JSON.parse(options.body).recovery);
+    refreshes++;
+    return jsonResponse({ rooms });
+  } });
+  let sidebar = 0;
+  f.env.renderSidebar = () => sidebar++;
+  f.state.rooms = rooms.map(r => ({ ...r, status: 'unknown', failure: 'connection' }));
+  f.state.currentRoom = f.state.rooms[0];
+  f.player.phase = 'playing';
+  f.env.refreshDueRooms();
+  f.env.refreshDueRooms();
+  await f.advanceBy(3501);
+  assert.equal(refreshes, 1);
+  assert.equal(sidebar, 1);
+  assert.deepEqual(Array.from(f.state.rooms, r => r.status), ['live','offline','live','offline']);
+  await f.advanceBy(60000);
+  assert.equal(refreshes, 1);
+  assert.equal(f.resolveCalls().length, 0);
+});
+
+test('已确认网络恢复时提前取流，同房间只唤醒一次，暂停和手动验证除外', async () => {
+  for (const phase of ['retry', 'manual', 'paused', 'exhausted']) {
+    const room = { key: 'huya:1', platform: 'huya', roomId: '1', failure: 'dns', status: 'unknown' };
+    const f = createFixture({ onFetch: async url => {
+      if (url === '/api/rooms/refresh') return jsonResponse({ rooms: [{ ...room, status: 'live', failure: null }] });
+      if (url === '/api/prefs') return jsonResponse({});
+      return jsonResponse({ live: false });
+    } });
+    f.env.renderSidebar = () => {};
+    f.state.rooms = [room];
+    f.state.currentRoom = room;
+    f.player.phase = phase === 'paused' ? 'retry' : phase;
+    f.player.userPaused = phase === 'paused';
+    f.env.scheduleCatalogRecovery(true);
+    await f.advanceBy(50);
+    assert.equal(f.resolveCalls().length, ['retry','exhausted'].includes(phase) ? 1 : 0, phase);
+  }
+});

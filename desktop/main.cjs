@@ -61,17 +61,25 @@ const loginWindows = new Map();
  */
 const DESKTOP_PORTS = Array.from({ length: 10 }, (_, i) => 8756 + i);
 
-/** 把 Express 起在固定端口；偶发占用则顺延，实在不行才随机 */
-async function bootServer() {
-  const entry = pathToFileURL(path.join(__dirname, '..', 'server', 'index.js')).href;
-  const mod = await import(entry);
-  const douyinShadow = {
+function desktopPlaybackBridge(shadow) {
+  return {
+    preparePlayback: shadow.preparePlayback,
+    liveWaitMs: shadow.liveWaitMs,
+    recentLive: shadow.recentLive,
+    watchLive: shadow.watchLive,
     getPlayback: shadow.getPlayback,
     playbackSession: shadow.playbackSession,
     playbackState: shadow.playbackState,
     isBlocked: shadow.isBlocked,
     fetchPicture: (url, options) => session.defaultSession.fetch(url, { ...options, credentials: 'omit' }),
   };
+}
+
+/** 把 Express 起在固定端口；偶发占用则顺延，实在不行才随机 */
+async function bootServer() {
+  const entry = pathToFileURL(path.join(__dirname, '..', 'server', 'index.js')).href;
+  const mod = await import(entry);
+  const douyinShadow = desktopPlaybackBridge(shadow);
   let conflictError = null;
   for (const port of DESKTOP_PORTS) {
     try {

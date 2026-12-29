@@ -127,3 +127,67 @@ test('本地 API 合并重复刷新与解析，区分画质、强制重连，卡
   await api('diagnostics', { kind: 'waiting' });
   assert.deepEqual(external, []);
 });
+
+test('恢复刷新绕过普通冷却，只核实网络异常和旧版未知状态，保护验证、限流和正常房间', async t => {
+  const { refreshCatalog, failurePatch, networkFailure } = await import('../server/room-service.js');
+  const failure = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET', detail: 'private' } });
+  assert.equal(networkFailure(failure), 'connection');
+  assert.equal(networkFailure({ cause: { code: 'ENOTFOUND' } }), 'dns');
+  assert.equal(networkFailure({ code: 'ERR_TLS_CERT_ALTNAME_INVALID' }), 'tls');
+  assert.equal(networkFailure({ name: 'TimeoutError' }), 'timeout');
+  assert.equal(networkFailure({ code: 'DOUYIN_VERIFICATION', retryable: false }), null);
+  assert.doesNotMatch(JSON.stringify(failurePatch(failure)), /private|ECONNRESET/);
+  const checked = Date.now() - 4000;
+  const catalog = [
+    failurePatch(failure), { status: 'unknown' }, { status: 'restricted' },
+    { status: 'live' }, { status: 'unknown', failure: 'manual' }, { status: 'no_stream' },
+  ];
+  for (const [i, fields] of catalog.entries()) {
+    await store.addRoom({ platform: 'huya', roomId: String(5000 + i), ...fields, lastChecked: checked });
+  }
+  const seen = [];
+  t.mock.method(PLATFORMS.huya, 'resolve', async (roomId, opts) => {
+    seen.push(roomId);
+    assert.equal(opts.metadataOnly, true);
+    return { roomId, live: roomId === '5000', streams: [] };
+  });
+  await refreshCatalog(false, true);
+  assert.deepEqual(seen.sort(), ['5000', '5001']);
+  assert.equal((await store.getRoom('huya:5000')).status, 'live');
+  assert.equal((await store.getRoom('huya:5000')).failure, null);
+  assert.equal((await store.getRoom('huya:5001')).status, 'offline');
+  assert.equal((await refreshCatalog(false, true)).refreshed, 0);
+});
+
+test('目录先推送已完成的房间，慢房间结束后返回完整结果', async t => {
+  const { startServer } = await import('../server/index.js');
+  const { server, port } = await startServer({ port: 0 });
+  t.after(() => server.close());
+  const gate = Promise.withResolvers();
+  t.mock.method(PLATFORMS.huya, 'resolve', async roomId => {
+    if (roomId === '7771') await gate.promise;
+    return { roomId, live: true, streams: [] };
+  });
+  for (const roomId of ['7771', '7772']) await store.addRoom({ platform: 'huya', roomId, lastChecked: null });
+  try {
+    const res = await fetch('http://127.0.0.1:' + port + '/api/rooms/refresh', {
+      method: 'POST', headers: { Accept: 'application/x-ndjson' }, signal: AbortSignal.timeout(5000),
+    });
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let text = '';
+    while (!text.includes('"7772"')) {
+      const part = await reader.read();
+      assert.ok(!part.done);
+      text += part.value;
+    }
+    assert.ok(!text.includes('"7771"'));
+    gate.resolve();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += value;
+    }
+    const last = JSON.parse(text.trim().split('\n').at(-1));
+    assert.ok(last.rooms.some(r => r.roomId === '7771' && r.live));
+  } finally { gate.resolve(); }
+});

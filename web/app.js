@@ -18,10 +18,12 @@ const state = {
   adding: false,
   currentRoom: null,
   refreshing: false,
+  manualRefresh: false,
+  refreshSpinning: false,
   lastRefreshAt: 0,
   accounts: [],
   theme: 'follow',   // follow | light | dark
-  rail: false,       // 侧栏折叠成 80px 头像轨
+  rail: false,       // 侧栏折叠成 64px 头像轨
   favCollapsed: false, // 特别关注区是否收起
 };
 
@@ -116,6 +118,7 @@ async function api(path, options) {
     error.status = response.status;
     // 带上错误码，前端要据此区分「发言受限」和其他失败
     if (data.code) error.code = data.code;
+    if (networkKinds.has(data.failure)) error.failure = data.failure;
     if (data.roomStatus) error.roomStatus = data.roomStatus;
     if (data.retryable === false) error.retryable = false;
     throw error;
@@ -133,8 +136,59 @@ const cardSignature = room => JSON.stringify([
   room.customTitle, room.pinned, room.status, !!room.lastError, room.pending || room.lastChecked === null,
 ]);
 
+// 系统的 online 只说明网络接口可用。代理断流时它可能一直为 true，
+// 因此只在有待核实房间时，用真实目录结果确认恢复，不常驻探测外部地址。
+const networkKinds = new Set(['dns', 'timeout', 'connection', 'tls']);
+const needsRecheck = room => room.status === 'unknown' && (!room.failure || networkKinds.has(room.failure));
+let recoveryTimer = null;
+let recoveryRound = 0;
+let networkNotice = false;
+
+function scheduleCatalogRecovery(immediate = false) {
+  const pending = state.rooms.some(needsRecheck);
+  if (!pending || isDocumentHidden() || isBrowserOffline() || immediate) {
+    if (recoveryTimer !== null) clearTimeout(recoveryTimer);
+    recoveryTimer = null;
+  }
+  if (!pending) {
+    recoveryRound = 0;
+    networkNotice = false;
+    return;
+  }
+  if (isDocumentHidden() || isBrowserOffline() || recoveryTimer !== null || state.refreshing) return;
+  const delay = immediate ? 0 : [3500, 6500, 15000, 30000][recoveryRound] ?? 60000;
+  recoveryTimer = setTimeout(() => {
+    recoveryTimer = null;
+    if (isDocumentHidden() || isBrowserOffline() || !state.rooms.some(needsRecheck)) return;
+    recoveryRound++;
+    refreshRooms({ recovery: true });
+  }, delay);
+}
+
+function reconcileNetwork(previous) {
+  const platforms = new Set(state.rooms.filter(r => networkKinds.has(r.failure)).map(r => r.platform));
+  if (platforms.size >= 2 && !networkNotice && !state.currentRoom) {
+    networkNotice = true;
+    toast('网络连接异常，直播状态将在恢复后自动更新');
+  }
+  const confirmed = new Set(state.rooms.filter(r => r.status === 'live' || r.status === 'offline').map(r => r.key));
+  const recovered = previous.filter(r => needsRecheck(r) && confirmed.has(r.key));
+  if (!recovered.length) return;
+  recoveryRound = 0;
+  // 仅唤醒仍在等待网络的同一房间，不打断健康播放、手动暂停或平台验证。
+  if (recovered.some(r => r.key === state.currentRoom?.key && networkKinds.has(r.failure)) &&
+      ['retry', 'exhausted'].includes(player.phase) && !player.userPaused && !isBrowserOffline() && !isDocumentHidden()) {
+    // 目录可达并不保证视频接口可达，提前唤醒同样计入重试预算。
+    if (player.phase === 'exhausted' && player.recoveryWakeUsed) return;
+    if (player.phase === 'exhausted') player.recoveryWakeUsed = true;
+    player.reconnectAttempt++;
+    reconnectLiveStream('网络已恢复，正在重新连接…', { fromRetry: true });
+  }
+}
+
 function refreshDueRooms() {
-  if (document.hidden || state.currentRoom) return;
+  if (state.rooms.some(needsRecheck)) scheduleCatalogRecovery();
+  if (isDocumentHidden() || state.currentRoom || isBrowserOffline()) return;
   const now = Date.now();
   if (state.rooms.some(room => !room.lastChecked || now - room.lastChecked > 60_000)) {
     return refreshRooms({ silent: true });
@@ -172,33 +226,83 @@ function renderHeaderNote() {
 function updateRefreshUi() {
   const button = $('#refreshRooms');
   if (!button) return;
-  button.disabled = state.refreshing || state.rooms.length === 0;
-  button.classList.toggle('is-busy', state.refreshing);
-  updateText($('#refreshLabel'), state.refreshing ? '刷新中' : '刷新');
+  button.disabled = state.manualRefresh || state.rooms.length === 0;
+  button.classList.toggle('is-busy', state.refreshSpinning);
+  updateText($('#refreshLabel'), state.refreshSpinning ? '刷新中' : '刷新');
   renderHeaderNote();
 }
 
-async function refreshRooms({ force = false, silent = true } = {}) {
-  if (state.refreshing || !state.rooms.length) return;
-  state.refreshing = true;
-  const initial = new Map(state.rooms.map(room => [room.key, room.lastChecked]));
-  updateRefreshUi();
-  try {
-    const result = await api('/api/rooms/refresh', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ force }),
-    });
+async function fetchCatalogBatch(force, recovery, onRoom) {
+  const response = await fetch('/api/rooms/refresh', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
+    body: JSON.stringify({ force, recovery }),
+    signal: typeof AbortSignal !== 'undefined' ? AbortSignal.timeout(60000) : undefined,
+  });
+  if (!response.ok) throw new Error('暂时无法刷新');
+  if (!response.headers.get('content-type')?.includes('application/x-ndjson')) return response.json();
+  let pending = '';
+  for await (const text of response.body.pipeThrough(new TextDecoderStream())) {
+    const lines = (pending + text).split('\n');
+    pending = lines.pop();
+    for (const line of lines) {
+      if (!line) continue;
+      const event = JSON.parse(line);
+      if (event.rooms) return event;
+      if (event.room) onRoom(event.room);
+    }
+  }
+  throw new Error('刷新未完成');
+}
+
+async function refreshRooms({ force = false, silent = true, recovery = false } = {}) {
+  if (!state.rooms.length || state.manualRefresh) return;
+  if (state.refreshing && !force) return;
+  let spinTimer;
+  if (!silent) {
+    state.manualRefresh = state.refreshSpinning = true;
+    spinTimer = setTimeout(() => {
+      state.refreshSpinning = false;
+      updateRefreshUi();
+      toast('部分房间响应较慢，正在后台更新');
+    }, 4000);
+    updateRefreshUi();
+  }
+  const initial = new Map();
+  const pending = new Map();
+  let paintTimer;
+  function merge(batch, final) {
     const previous = state.rooms;
-    // 刷新期间用户可能已进房、删除或新增房间，不能用旧批次覆盖这些操作。
-    const refreshed = new Map(result.rooms.map(room => [room.key, room]));
-    state.rooms = previous.map(room => initial.has(room.key) && initial.get(room.key) === room.lastChecked
-      ? refreshed.get(room.key) ?? room : room);
-    state.lastRefreshAt = Date.now();
-    // 手动刷新也重建加载失败后已被移除的图片，即使房间字段完全没有变化。
-    if (force) render();
+    state.rooms = previous.map(room => {
+      const before = initial.get(room.key);
+      const next = batch.get(room.key);
+      if (!next || !before || room.lastChecked !== before.lastChecked || room.addedAt !== before.addedAt) return room;
+      const merged = { ...next, pinned: room.pinned, order: room.order, customTitle: room.customTitle };
+      initial.set(room.key, { lastChecked: merged.lastChecked, addedAt: merged.addedAt });
+      return merged;
+    });
+    if (final && force) render();
     else updateCatalog(previous);
-    if (!silent) {
+    reconcileNetwork(previous);
+  }
+  try {
+    if (state.refreshing) {
+      await state.refreshing;
+    }
+    for (const room of state.rooms) initial.set(room.key, { lastChecked: room.lastChecked, addedAt: room.addedAt });
+    const request = fetchCatalogBatch(force, recovery, room => {
+      pending.set(room.key, room);
+      if (paintTimer == null) paintTimer = setTimeout(() => {
+        paintTimer = null;
+        merge(pending, false);
+        pending.clear();
+      }, 120);
+    });
+    state.refreshing = request.catch(() => {});
+    const result = await request;
+    state.lastRefreshAt = Date.now();
+    merge(new Map(result.rooms.map(room => [room.key, room])), true);
+    if (!silent && !networkNotice) {
       toast(
         result.failed
           ? `已刷新 ${result.refreshed} 个房间，${result.failed} 个暂时取不到状态`
@@ -208,10 +312,14 @@ async function refreshRooms({ force = false, silent = true } = {}) {
       );
     }
   } catch (error) {
-    if (!silent) toast(error.message);
+    if (!silent) toast('刷新未完成，请稍后重试');
   } finally {
+    if (paintTimer != null) clearTimeout(paintTimer);
+    if (spinTimer != null) clearTimeout(spinTimer);
+    if (!silent) state.manualRefresh = state.refreshSpinning = false;
     state.refreshing = false;
     updateRefreshUi();
+    scheduleCatalogRecovery();
   }
 }
 
@@ -241,16 +349,16 @@ function getCreators() {
 
 function renderSidebar() {
   const creators = getCreators();
-  updateText($('#creatorCount'), creators.length);
   updateText($('#roomCount'), state.rooms.length);
 
   const pinned = creators.filter((creator) => creator.pinned);
   const rest = creators.filter((creator) => !creator.pinned);
+  updateText($('#creatorCount'), `${rest.length} 位`);
   const liveCreators = rest.filter((creator) => creator.live);
   const offlineCreators = rest.filter((creator) => !creator.live);
 
-  // compact = 特别关注里的一行版：只留头像 + 名字，不占第二行
-  const itemHTML = (creator, compact = false) => {
+  syncPinButton();
+  const itemHTML = (creator, favorite = false) => {
     const p = platform(creator.platform);
     const img = creator.avatar
       ? `<img class="creator-avatar-img" src="${escapeHTML(creator.avatar)}" alt="" loading="lazy" decoding="async" onerror="this.classList.add('is-broken')">`
@@ -261,16 +369,16 @@ function renderSidebar() {
       ? '<span class="nav-dot is-pending" title="开播状态待确认" aria-label="开播状态待确认"></span>'
       : `<span class="nav-dot ${creator.live ? 'is-on' : 'is-off'}" title="${creator.live ? '直播中' : '未开播'}" aria-label="${creator.live ? '直播中' : '未开播'}"></span>`;
     const watchingThis = state.currentRoom && creatorKey(state.currentRoom) === creator.key;
-    return `<button class="creator-nav ${compact ? 'is-pinned' : ''} ${watchingThis ? 'is-selected' : ''} ${creator.live ? 'is-live' : ''}" data-creator="${escapeHTML(creator.key)}" draggable="true">
+    return `<button class="creator-nav ${favorite ? 'is-pinned' : ''} ${watchingThis ? 'is-selected' : ''} ${creator.live ? 'is-live' : ''}" aria-label="${escapeHTML(creator.name)}" data-creator="${escapeHTML(creator.key)}" draggable="true">
       <span class="creator-avatar" style="--platform-color:${p.color}">
         ${img}
         <span class="creator-avatar-fallback" aria-hidden="true">${escapeHTML(creator.name.slice(0, 1))}</span>
       </span>
       <span class="nav-body">
         <span class="nav-name" title="${escapeHTML(creator.name)}">${escapeHTML(creator.name)}</span>
-        ${compact ? '' : `<span class="nav-title${creator.live ? '' : ' is-off'}" title="${escapeHTML(title)}">${escapeHTML(title)}</span>`}
+        <span class="nav-title${creator.live ? '' : ' is-off'}" title="${escapeHTML(title)}">${escapeHTML(title)}</span>
       </span>
-      ${dot}
+      ${dot}<span class="now-playing" aria-hidden="true"><i></i><i></i><i></i></span>
     </button>`;
   };
 
@@ -523,25 +631,23 @@ function applyRail(animate = false) {
   const shell = $('.hub-shell');
   const button = $('#railToggle');
   if (!shell || !button) return;
-  // 窄屏保留偏好，但使用上下布局，不能把头像轨挤到目录旁。
+  setDrawer(false);
   const rail = state.rail && !compactLayout.matches;
   const changed = shell.classList.contains('is-rail') !== rail;
-  const label = rail ? '展开侧栏' : '收起侧栏';
+  const label = rail || compactLayout.matches ? '展开侧栏' : '收起侧栏';
   button.setAttribute('aria-label', label);
-  button.setAttribute('aria-expanded', String(!rail));
+  button.setAttribute('aria-expanded', String(!rail && !compactLayout.matches));
   button.title = label;
   if (!changed) return;
   hideRailTip();
   toggleThemeMenu(false);
-  const settle = animate && !state.currentRoom && window.hubMotion?.cards($('#roomGrid'));
-  const finish = animate && window.hubMotion?.capture([
-    button, $('.brand-mark'), $('#favItems'), $('#streamerList'), $('.theme-ico'),
-    ...(state.currentRoom ? [$('#backToCatalog'), $('.watch-room-avatar'), $('.watch-room-copy'), $('#watchPlayer')] :
-      [$('.catalog-header'), $('#platformFilters'), $('.search-box'), $('#sortSelect'), $('#refreshRooms')]),
-  ]);
+  const finish = animate && window.hubMotion?.capture(state.currentRoom
+    ? [$('#watchRoomHeading'), $('#watchPlayer')]
+    : [$('.catalog-header'), $('.catalog-tools'), $('#roomGrid')]);
   shell.classList.toggle('is-rail', rail);
+  // 自动模式可能跨过裁切阈值。动画测量前先确定最终比例，避免下一帧二次改尺寸。
+  if (state.currentRoom && finish) syncPlayerAspect();
   if (finish) finish();
-  if (settle) settle();
 }
 
 function hideRailTip() {
@@ -597,10 +703,7 @@ function getVisibleRooms() {
   const rooms = state.rooms.filter((room) => {
     const matchesPlatform = state.platform === 'all' || room.platform === state.platform;
     if (!matchesPlatform) return false;
-    if (!query) return true;
-    const text = [creatorName(room), roomName(room), room.area, room.roomId, platform(room.platform).name]
-      .join(' ').toLocaleLowerCase();
-    return text.includes(query);
+    return matchesRoom(room, query);
   });
 
   const order = (a, b) => (a.order ?? 0) - (b.order ?? 0);
@@ -782,7 +885,7 @@ function drawCards(grid, rooms) {
 
 function renderRooms(delta) {
   const rooms = getVisibleRooms();
-  $('#catalogTitle').textContent = '全部主播';
+  $('#catalogTitle').textContent = '主播目录';
   const liveCount = rooms.filter((room) => room.live && !uncertainLive(room)).length;
   const uncertain = rooms.filter(uncertainLive).length;
   updateText($('#catalogSubtitle'), `${rooms.length} 个房间 · ${liveCount} 个正在直播${uncertain ? ` · ${uncertain} 个待确认` : ''}`);
@@ -937,6 +1040,7 @@ function cancelWatchRequests() {
   player.degrading = false;
   player.degradeTask = null;
   player.phase = 'idle';
+  player.recoveryWakeUsed = false;
   player.awaitingHealthyPlay = false;
   player.autoplayBlocked = false;
   player.stallRetry = false;
@@ -967,7 +1071,7 @@ function stopWatchRoom() {
   player.qualityMode = 'remote';
   state.currentRoom = null;
   $('#danmakuOverlay').replaceChildren();
-  setWatchBackdrop(null);
+  $('#searchInput').value = state.query;
   $('#catalog').hidden = false;
   $('#watchPage').hidden = true;
   render();
@@ -1020,15 +1124,6 @@ function setWatchAvatar(room) {
   }
 }
 
-/** 观看页底图：用直播间封面做模糊铺底，纯背景色太寡 */
-function setWatchBackdrop(room) {
-  const node = $('#watchBackdrop');
-  if (!node) return;
-  const cover = room?.cover ? String(room.cover).replace(/["'()]/g, '') : '';
-  node.style.backgroundImage = cover ? `url("${cover}")` : '';
-  node.classList.toggle('is-on', Boolean(cover));
-}
-
 async function enterWatchRoom(room, routeMeta = null) {
   if (!room) {
     clearPendingRoomSelect();
@@ -1045,6 +1140,9 @@ async function enterWatchRoom(room, routeMeta = null) {
   releaseWatchResources();
   playback.enter(room, startMeta);
   state.currentRoom = room;
+  $('#searchInput').value = '';
+  syncPinButton();
+  setFitMode('contain');
   // 切台只改高亮，保留现有头像、滚动位置和事件绑定。
   const activeCreator = creatorKey(room);
   document.querySelectorAll('#favItems [data-creator], #streamerList [data-creator]').forEach(button => {
@@ -1059,6 +1157,8 @@ async function enterWatchRoom(room, routeMeta = null) {
   $('#danmakuOverlay').replaceChildren();
   $('#danmakuOverlay').classList.remove('is-visible');
   $('#toggleOverlay').disabled = true;
+  setDanmakuOverlay(false);
+  $('#roster').classList.remove('playing');
   $('#watchLayout').hidden = false;
   danmaku.canSend = false;
   danmaku.lastStatus = null;
@@ -1069,8 +1169,10 @@ async function enterWatchRoom(room, routeMeta = null) {
   $('#danmakuForm button').textContent = '发送';
   // 换房间先把上一次算出的尺寸清掉，免得留在这儿
   resetPlayerSize();
-  setWatchBackdrop(room); // 封面可能是这里刚从服务端刷新出来的
+
   $('#qualityBtn').textContent = '自动';
+  $('#qualityBtn').title = '清晰度';
+  $('#qualityBtn').ariaLabel = '清晰度 · 自动';
   $('#qualityBtn').disabled = true;
   $('#qualityOptions').innerHTML = '';
   $('#lineOptions').innerHTML = '';
@@ -1100,7 +1202,6 @@ async function enterWatchRoom(room, routeMeta = null) {
   $('#playerMessage').classList.remove('is-hidden', 'is-error');
   updateText($('#playerMessageText'), '正在连接直播间…');
   updateText($('#playerStatus'), '连接中');
-  document.querySelector('.catalog').scrollTop = 0;
   $('#watchPage').scrollTop = 0;
   startDanmaku(room);
   startBufferController();
@@ -1570,6 +1671,7 @@ const clampVolume = (value) => {
  */
 function applyRoomPrefs(room) {
   const prefs = readRoomPrefs(room.key) || {};
+  setFitMode(prefs.fit);
   const video = $('#watchVideo');
 
   // 弹幕样式：本房间的优先，没调过的房间用出厂默认值，
@@ -1777,7 +1879,9 @@ function renderQualityControls() {
   const lines = currentQualityStreams();
   if (lines.length > 1) btn.disabled = false;
   if (!Number.isInteger(player.line) || player.line < 0 || player.line >= lines.length) player.line = 0;
-  $('#lineTitle').hidden = lines.length < 2;
+  $('#lineTitle').hidden = lineList.hidden = lines.length < 2;
+  btn.title = lines.length > 1 ? '清晰度与线路 · ' + lineLabel(lines[player.line], player.line) : '清晰度';
+  btn.ariaLabel = btn.title + ' · ' + btn.textContent;
   lineList.innerHTML = lines
     .map(
       (stream, index) =>
@@ -1811,6 +1915,7 @@ async function loadWatchRoom(room, options = {}) {
   player.phase = 'resolving';
   if (options.quality != null) player.quality = options.quality;
   if (!options.isReconnect && !options.fromOfflineRetry) {
+    player.recoveryWakeUsed = false;
     player.reconnectAttempt = 0;
     player.awaitingHealthyPlay = false;
     lastReconnectAt = 0;
@@ -1848,7 +1953,7 @@ async function loadWatchRoom(room, options = {}) {
       cover: data.cover || room.cover,
       coverAlt: data.cover ? data.coverAlt : room.coverAlt,
       area: data.area || room.area,
-      status: data.live ? 'live' : 'offline',
+      failure: null, status: data.live ? 'live' : 'offline',
       live: !!data.live,
       online: data.live ? Number(data.online) || room.online || 0 : 0,
       lastChecked: Date.now(),
@@ -1860,9 +1965,10 @@ async function loadWatchRoom(room, options = {}) {
     if (cachedRoom) Object.assign(cachedRoom, {
       title: room.title, anchor: room.anchor, cover: room.cover, coverAlt: room.coverAlt, area: room.area,
       avatar: room.avatar, pending: false, lastError: room.lastError,
-      status: room.status, live: room.live, online: room.online, lastChecked: room.lastChecked,
+      failure: null, status: room.status, live: room.live, online: room.online, lastChecked: room.lastChecked,
     });
     if (sidebarChanged) renderSidebar();
+    if (recoveryTimer !== null || state.rooms.some(needsRecheck)) scheduleCatalogRecovery(true);
     if (!data.live) {
       clearFirstFrameSession();
       player.phase = 'waiting-live';
@@ -1930,14 +2036,24 @@ async function loadWatchRoom(room, options = {}) {
     }
   } catch (error) {
     if (requestId !== player.requestId || controller.signal.aborted || error?.name === 'AbortError') return;
-    const message = (error.message || '直播流连接失败').slice(0, 80);
+    const network = networkKinds.has(error.failure);
+    const message = network ? '网络连接异常，正在自动重连…' : (error.message || '直播流连接失败').slice(0, 80);
+    if (network) {
+      const cached = state.rooms.find(item => item.key === room.key);
+      if (cached) {
+        const changed = !uncertainLive(cached);
+        Object.assign(cached, { status: 'unknown', failure: error.failure, lastChecked: Date.now() });
+        if (changed) renderSidebar();
+        scheduleCatalogRecovery();
+      }
+    }
     showPlayerMessage(message, 'error');
     updateText($('#watchLiveState'), '连接失败');
     // 服务端已尝试恢复，或平台要求用户操作。停止重连和未开播轮询，保留手动入口。
     if (error.retryable === false) {
       const cached = state.rooms.find(item => item.key === room.key);
       if (cached && error.roomStatus && !['ROOM_CHANGED', 'ROOM_MISMATCH', 'SESSION_CHANGED'].includes(error.code)) {
-        Object.assign(cached, { status: error.roomStatus, lastError: message, lastChecked: Date.now() });
+        Object.assign(cached, { status: error.roomStatus, failure: 'manual', lastError: message, lastChecked: Date.now() });
         renderSidebar();
       }
       clearFirstFrameSession();
@@ -1958,7 +2074,7 @@ async function loadWatchRoom(room, options = {}) {
     }
     if (isRetryableResolveError(error)) {
       attempt.retrying();
-      const retryReason = room.platform === 'huya' ? '虎牙直播流暂不可用，正在自动重试…' : '网络连接异常，正在自动重试…';
+      const retryReason = network ? '正在重新连接' : room.platform === 'huya' ? '虎牙直播流暂不可用，正在自动重试…' : '网络连接异常，正在自动重试…';
       scheduleReconnectRetry(retryReason);
     } else {
       clearFirstFrameSession();
@@ -2149,7 +2265,9 @@ function scheduleReconnectRetry(reason, { delay, minDelay = 0, fromStall = false
 
 function handleNetworkOffline() {
   player.lowBufferSince = 0;
+  if (!player.networkOffline && !state.currentRoom) toast('网络已断开，恢复后将自动更新直播状态');
   player.networkOffline = true;
+  scheduleCatalogRecovery();
   // 进房初始化结束后会再次检查网络。在此之前不能让 online 抢走进房请求。
   if (player.phase === 'preparing') return;
   if (!state.currentRoom || $('#watchPage')?.hidden || player.hostOffline || player.manualRetryRequired) return;
@@ -2166,6 +2284,10 @@ function handleNetworkOffline() {
 function handleNetworkOnline() {
   const wasOffline = player.networkOffline;
   player.networkOffline = false;
+  if (wasOffline) {
+    if (state.rooms.some(needsRecheck)) scheduleCatalogRecovery(true);
+    else if (!state.currentRoom) refreshDueRooms();
+  }
   // 只消费一次离线到在线的转换，重复 online 不能绕过失败退避。
   if (!wasOffline || !player.needsReconnect || player.hostOffline || player.manualRetryRequired) return;
   if (danmaku.shadowRoom && state.currentRoom?.platform === 'douyin' &&
@@ -2230,6 +2352,7 @@ function bindPlaybackRecovery() {
     trackMinimizedPlayback(minimized);
     handlePlaybackVisibility();
     if (minimized) flushAllRoomPrefs();
+    scheduleCatalogRecovery(true);
   });
   window.addEventListener('offline', handleNetworkOffline);
   window.addEventListener('online', handleNetworkOnline);
@@ -2580,7 +2703,6 @@ function startStallProbe() {
 
 function resumeVisualProbes() {
   if (diagTimer != null || isDocumentHidden()) return;
-  startLatencyProbe();
   diagTimer = setInterval(samplePlayback, DIAG_SAMPLE_MS);
   startFrameProbe();
   // 每 60 秒记一条「一切正常」的快照：万一用户说卡但我们没抓到事件，
@@ -2624,8 +2746,6 @@ function startFrameProbe() {
 }
 
 function pauseVisualProbes() {
-  clearInterval(latencyTimer);
-  latencyTimer = null;
   clearInterval(diagTimer);
   clearInterval(diagPeriodic);
   diagTimer = null;
@@ -2676,6 +2796,7 @@ function samplePlayback() {
   const ranges = video.buffered;
   const edge = ranges && ranges.length ? ranges.end(ranges.length - 1) : 0;
   const depth = edge - video.currentTime;
+  if ($('#qualityPop')?.hidden === false) updateBufferInfo(ranges, video.currentTime);
   const quality = playbackQualitySnapshot(video);
   const row = {
     t: +video.currentTime.toFixed(2),
@@ -3181,6 +3302,7 @@ function attachStream(stream, video, signal) {
   video.addEventListener('playing', () => {
     if (signal.aborted || player.userPaused || player.needsReconnect) return;
     player.phase = 'playing';
+    player.recoveryWakeUsed = false;
     player.playedInRoom = true;
     player.autoplayBlocked = false;
     const hasFrameApi = Boolean(player.stallState?.hasFrameApi);
@@ -3286,8 +3408,7 @@ function attachStream(stream, video, signal) {
 function setDanmakuOverlay(enabled) {
   player.overlay = enabled;
   $('#danmakuOverlay').classList.toggle('is-visible', enabled);
-  // 「弹」字按钮：开启时高亮，关闭时压一道斜杠（样式在 CSS 里）
-  $('#toggleOverlay').classList.toggle('is-on', enabled);
+  $('#toggleOverlay').setAttribute('aria-pressed', String(enabled));
   $('#toggleOverlay').title = enabled ? '关闭悬浮弹幕' : '开启悬浮弹幕';
   if (!enabled) $('#danmakuOverlay').replaceChildren();
 }
@@ -3314,42 +3435,12 @@ function togglePlayerPopover(menuId) {
   menu.classList.toggle('is-open', opening);
   const pop = menu.querySelector('.player-pop');
   if (pop) pop.hidden = !opening;
+  if (opening && menuId === 'qualityMenu') {
+    const video = $('#watchVideo');
+    updateBufferInfo(video.buffered, video.currentTime);
+  }
   const trigger = menu.querySelector('[aria-haspopup]');
   if (trigger) trigger.setAttribute('aria-expanded', String(opening));
-}
-
-/* ---------------- 小窗模式（画中画） ---------------- */
-
-/**
- * 浏览器要求 requestPictureInPicture 必须由用户手势触发，
- * 所以只能在点击回调里调；脚本直接调会报 NotAllowedError。
- */
-async function togglePictureInPicture() {
-  const video = $('#watchVideo');
-  try {
-    if (document.pictureInPictureElement === video) await document.exitPictureInPicture();
-    else await video.requestPictureInPicture();
-  } catch (error) {
-    toast(error.message || '当前环境不支持小窗模式');
-  }
-}
-
-function bindPictureInPicture() {
-  const video = $('#watchVideo');
-  const button = $('#togglePip');
-  if (!document.pictureInPictureEnabled) {
-    button.disabled = true;
-    button.title = '当前环境不支持小窗模式';
-    return;
-  }
-  const sync = () => {
-    const active = document.pictureInPictureElement === video;
-    button.classList.toggle('is-active', active);
-    button.title = active ? '退出小窗' : '小窗模式';
-    if (active) player.deferredRetry?.();
-  };
-  video.addEventListener('enterpictureinpicture', sync);
-  video.addEventListener('leavepictureinpicture', sync);
 }
 
 /* ---------------- 全屏 ----------------
@@ -3384,6 +3475,7 @@ function syncFullscreenButton() {
  */
 function hijackVideoFullscreen() {
   document.addEventListener('fullscreenchange', () => {
+    syncPlayerAspect();
     const video = $('#watchVideo');
     const stage = $('#watchPlayer');
     if (document.fullscreenElement === video && stage) {
@@ -3409,11 +3501,13 @@ function syncSoundUI() {
   $('#toggleSound').title = silent ? '开启声音' : '静音';
   $('#toggleSound').setAttribute('aria-label', silent ? '开启声音' : '静音');
   $('#volumeRange').value = String(video.muted ? 0 : video.volume);
+  const percent = Math.round(Number($('#volumeRange').value) * 100) + '%';
+  $('#volumeValue').textContent = percent;
+  $('#volumeRange').ariaValueText = percent;
   paintRange($('#volumeRange'));
 }
 
-// 宽度跟随列布局，只有可用高度和视频比例决定上限。侧栏切换无需读回
-// 刚修改的列宽、写入两个像素尺寸，再让动效测量第二次布局。
+// 切换媒体后按新视频尺寸重新计算显示模式。
 function resetPlayerSize() {
   const stage = $('#watchPlayer');
   if (!stage) return;
@@ -3429,11 +3523,44 @@ function syncPlayerAspect() {
   const { videoWidth: w, videoHeight: h } = video;
   const ratio = w && h ? Math.min(Math.max(w / h, 0.5), 2.8) : 16 / 9;
   const height = stage.parentElement?.clientHeight;
+  const portrait = w > 0 && h > w;
+  stage.classList.toggle('is-portrait', portrait);
+  // 弹幕使用未经布局限幅的原始比例。容器变化时由 CSS 同步实际画面边界。
+  stage.style.setProperty('--source-ratio', String(w && h ? w / h : 16 / 9));
+  if (portrait) {
+    stage.style.maxWidth = '';
+    stage.style.aspectRatio = '';
+    stage.classList.toggle('is-fill', shouldFill(fitMode, w / h, stage.clientWidth / stage.clientHeight));
+    return;
+  }
+  // 按未裁切前的容器计算，避免铺满后反过来改变判定依据。
+  const target = document.fullscreenElement === stage ? window.innerWidth / window.innerHeight :
+    window.innerWidth > 900 ? stage.parentElement?.clientWidth / height : 16 / 9;
+  stage.classList.toggle('is-fill', shouldFill(fitMode, w / h, target));
   // 窄屏列高度由内容撑起，不能再用它限制宽度，否则旋转后播放器无法放大。
   const limit = height && window.innerWidth > 900 ? Math.round(height * ratio) + 'px' : '';
   if (stage.style.maxWidth !== limit) stage.style.maxWidth = limit;
   const aspect = w && h ? (ratio === w / h ? w + ' / ' + h : String(ratio)) : '';
   if (stage.style.aspectRatio !== aspect) stage.style.aspectRatio = aspect;
+}
+
+// 主动暂停和拆流都会触发 pause。只有前者应覆盖房间的连接状态。
+function bindPlaybackIndicators() {
+  const video = $('#watchVideo');
+  for (const event of ['playing', 'pause', 'waiting', 'emptied', 'ended']) {
+    video.addEventListener(event, () => {
+      const playing = event === 'playing' && !!state.currentRoom && !video.paused &&
+        !player.userPaused && !player.networkOffline;
+      $('#roster').classList.toggle('playing', playing);
+      if (playing) {
+        updateText($('#watchLiveState'), '正在直播');
+        updateText($('#playerStatus'), '正在播放');
+      } else if (event === 'pause' && state.currentRoom && player.userPaused && !player.networkOffline) {
+        updateText($('#watchLiveState'), '已暂停');
+        updateText($('#playerStatus'), '已暂停');
+      }
+    });
+  }
 }
 
 /** 播放/暂停图标跟着实际状态走 */
@@ -3465,38 +3592,35 @@ function bumpPlayerBar() {
 function setupPlayerBarAutoHide() {
   const stage = $('#watchPlayer');
   if (!stage) return;
-  stage.addEventListener('pointermove', bumpPlayerBar);
-  stage.addEventListener('pointerleave', () => {
+  stage.addEventListener('pointermove', event => {
+    if (event.pointerType !== 'touch') bumpPlayerBar();
+  });
+  stage.addEventListener('click', event => {
+    if (event.pointerType !== 'touch' || event.target.closest('.player-bar') ||
+        stage.querySelector('.is-open') || $('#watchVideo').paused) return;
+    stage.classList.toggle('is-idle');
+  });
+  stage.addEventListener('pointerleave', event => {
+    if (event.pointerType === 'touch') return;
     if (!$('#watchVideo').paused) stage.classList.add('is-idle');
   });
   bumpPlayerBar();
 }
 
-/**
- * 直播没有「进度」可言：MSE 流的 video.duration 一直在增长，
- * 画成进度条就会不停重算百分比持续抖动。改成显示缓冲深度（≈直播延迟），
- * 1 秒更新一次、等宽数字，读数是稳的。
- */
-let latencyTimer;
-function startLatencyProbe() {
-  clearInterval(latencyTimer);
-  latencyTimer = setInterval(() => {
-    const video = $('#watchVideo');
-    const node = $('#playerLatency');
-    if (!video || !node) return;
-    const buffered = video.buffered;
-    if (!buffered || !buffered.length || !Number.isFinite(video.currentTime)) {
-      node.hidden = true;
-      return;
-    }
-    const lag = buffered.end(buffered.length - 1) - video.currentTime;
-    if (!Number.isFinite(lag) || lag < 0 || lag > 120) {
-      node.hidden = true;
-      return;
-    }
-    node.hidden = false;
-    node.textContent = `延迟 ${lag.toFixed(1)}s`;
-  }, 1000);
+// 只显示当前播放点所在的连续缓冲区，不把分片间隙算进去。
+function updateBufferInfo(ranges, time) {
+  const node = $('#bufferInfo');
+  let depth = NaN;
+  for (let i = (ranges?.length || 0) - 1; i >= 0; i--) {
+    if (ranges.start(i) > time) continue;
+    depth = ranges.end(i) - time;
+    break;
+  }
+  node.hidden = !Number.isFinite(depth) || depth < 0;
+  if (!node.hidden) {
+    const text = `已缓冲 ${depth.toFixed(1)} 秒`;
+    if (node.textContent !== text) node.textContent = text;
+  }
 }
 
 let toastTimer;
@@ -3684,6 +3808,7 @@ async function addRoom(input) {
     $('#searchInput').value = '';
     state.platform = 'all';
     $('#addInput').value = '';
+    $('#importDialog').close?.();
     render();
     if (room.pending || missingProfile(room)) {
       toast(room.added ? '房间已保存，资料待更新' : '房间已存在，资料暂未更新');
@@ -3698,7 +3823,140 @@ async function addRoom(input) {
   }
 }
 
+function matchesRoom(room, query) {
+  return !query || [creatorName(room), roomName(room), room.area, room.roomId, platform(room.platform).name]
+    .join(' ').toLocaleLowerCase().includes(query);
+}
+
+function setDrawer(open) {
+  $('.hub-shell').classList.toggle('drawer-open', open);
+  $('#catalog').inert = $('#watchPage').inert = open;
+  $('#roster').inert = compactLayout.matches && !open;
+  if (compactLayout.matches) {
+    $('#railToggle').setAttribute('aria-expanded', String(open));
+    $('#railToggle').title = open ? '收起侧栏' : '展开侧栏';
+    $('#railToggle').setAttribute('aria-label', $('#railToggle').title);
+  }
+}
+
+function syncPinButton() {
+  if (!state.currentRoom) return;
+  const key = creatorKey(state.currentRoom);
+  const pinned = state.rooms.some(room => creatorKey(room) === key && room.pinned);
+  const button = $('#pinWatching');
+  button.setAttribute('aria-pressed', String(pinned));
+  button.title = pinned ? '取消特别关注' : '特别关注';
+  updateText(button.lastElementChild, pinned ? '已特别关注' : '特别关注');
+}
+
+const fitLabels = { contain: '完整', auto: '智能裁剪', cover: '铺满' };
+let fitMode = 'contain';
+
+function shouldFill(mode, source, target) {
+  return mode === 'cover' || (mode === 'auto' && Math.min(source / target, target / source) >= 0.92);
+}
+
+function setFitMode(mode) {
+  fitMode = Object.hasOwn(fitLabels, mode) ? mode : 'contain';
+  const label = fitLabels[fitMode];
+  $('#fitLabel').textContent = label;
+  const button = $('#fitVideo');
+  button.title = '画面显示 · ' + label;
+  button.setAttribute('aria-label', button.title);
+  for (const option of document.querySelectorAll('[data-fit]')) {
+    option.setAttribute('aria-pressed', String(option.dataset.fit === fitMode));
+  }
+  syncPlayerAspect();
+}
+
+function setupToolbar() {
+  if (IS_DESKTOP && /Mac/.test(navigator.platform)) document.documentElement.classList.add('mac');
+  const modal = $('#importDialog');
+  const input = $('#searchInput');
+  const results = $('#searchResults');
+  $('#openImport').addEventListener('click', () => {
+    setDrawer(false);
+    modal.showModal();
+  });
+  $('#closeImport').addEventListener('click', () => modal.close());
+  modal.addEventListener('click', event => {
+    if (event.target === modal) modal.close();
+  });
+  $('.drawer-shade').addEventListener('click', () => setDrawer(false));
+  $('#roster').addEventListener('click', event => {
+    if (compactLayout.matches && event.target.closest('[data-creator]')) setDrawer(false);
+  });
+  $('#fitVideo').addEventListener('click', () => togglePlayerPopover('fitMenu'));
+  $('#fitPop').addEventListener('click', event => {
+    const option = event.target.closest('[data-fit]');
+    if (!option) return;
+    closePlayerPopovers();
+    setFitMode(option.dataset.fit);
+    patchRoomPrefs(currentRoomKey(), { fit: fitMode });
+    $('#fitVideo').focus({ preventScroll: true });
+  });
+  $('#pinWatching').addEventListener('click', async event => {
+    if (!state.currentRoom) return;
+    const button = event.currentTarget;
+    button.disabled = true;
+    try { await setCreatorPinned(creatorKey(state.currentRoom), button.getAttribute('aria-pressed') !== 'true'); }
+    finally { button.disabled = false; }
+  });
+  // 播放时单独搜索整个房间库，返回目录时恢复原筛选。
+  input.addEventListener('input', () => {
+    if (!state.currentRoom) {
+      state.query = input.value;
+      renderRooms();
+      return;
+    }
+    const query = input.value.trim().toLocaleLowerCase();
+    results.hidden = !query;
+    if (!query) return;
+    const links = state.rooms.filter(room => matchesRoom(room, query)).map(room => {
+      const link = document.createElement('a');
+      link.href = '#/room/' + encodeURIComponent(room.key);
+      link.textContent = creatorName(room) + ' · ' + platform(room.platform).name + ' · ' + roomName(room);
+      return link;
+    });
+    results.replaceChildren(...links);
+    if (!links.length) results.textContent = '没有匹配的房间';
+  });
+  input.addEventListener('keydown', event => {
+    if (!event.isComposing && event.key === 'Enter' && !results.hidden) results.firstElementChild?.click();
+  });
+  const dismiss = () => { results.hidden = true; };
+  $('.brand').addEventListener('click', () => setDrawer(false));
+  $('#openAccounts').addEventListener('click', () => setDrawer(false));
+  window.addEventListener('hashchange', dismiss);
+  input.addEventListener('focus', () => {
+    if (compactLayout.matches) setDrawer(false);
+    if (state.currentRoom && input.value.trim()) input.dispatchEvent(new Event('input'));
+  });
+  $('.lookup').addEventListener('focusout', event => {
+    if (!event.currentTarget.contains(event.relatedTarget)) dismiss();
+  });
+  document.addEventListener('click', event => {
+    if (!event.target.closest('.search-box')) dismiss();
+  });
+  document.addEventListener('keydown', event => {
+    if (modal.open || !$('#accountMask').hidden) return;
+    if (event.key === 'Escape') {
+      closePlayerPopovers();
+      dismiss();
+      setDrawer(false);
+    }
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      setDrawer(false);
+      input.focus();
+      input.select();
+    }
+  });
+}
+
 async function init() {
+  setupToolbar();
+  syncPlayUI();
   window.addEventListener('hashchange', handleRoute);
 
   // ---- 外观与侧栏：先按存储恢复，再绑交互 ----
@@ -3727,6 +3985,7 @@ async function init() {
     if (event.key === 'Escape') toggleThemeMenu(false);
   });
   $('#railToggle').addEventListener('click', () => {
+    if (compactLayout.matches) return setDrawer(!$('.hub-shell').classList.contains('drawer-open'));
     state.rail = !state.rail;
     try { localStorage.setItem(RAIL_KEY, state.rail ? '1' : '0'); } catch { /* 忽略 */ }
     applyRail(true);
@@ -3735,6 +3994,20 @@ async function init() {
 
   // ---- 特别关注：收起状态 + 拖拽投放 ----
   try { state.favCollapsed = localStorage.getItem(FAV_KEY) === '1'; } catch { state.favCollapsed = false; }
+  const creatorToggle = $('#creatorToggle');
+  const setCreatorsCollapsed = collapsed => {
+    creatorToggle.setAttribute('aria-expanded', String(!collapsed));
+    $('#streamerList').inert = collapsed;
+    hideRailTip();
+  };
+  const creatorsKey = 'livehub:creatorsCollapsed';
+  try { setCreatorsCollapsed(localStorage.getItem(creatorsKey) === '1'); }
+  catch { setCreatorsCollapsed(false); }
+  creatorToggle.addEventListener('click', () => {
+    const collapsed = creatorToggle.getAttribute('aria-expanded') === 'true';
+    setCreatorsCollapsed(collapsed);
+    try { localStorage.setItem(creatorsKey, collapsed ? '1' : '0'); } catch { /* 存储不可用 */ }
+  });
   bindSidebarDnd();
   $('#favToggle').addEventListener('click', () => {
     state.favCollapsed = !state.favCollapsed;
@@ -3747,16 +4020,9 @@ async function init() {
     finish?.();
     syncFavOverflow();
   });
-  // 仅跟踪高度变化，宽度已由 CSS 约束。
   const playerColumn = $('.player-column');
   if (playerColumn && typeof ResizeObserver === 'function') {
-    let lastHeight;
-    const observer = new ResizeObserver(([entry]) => {
-      const height = entry.contentRect.height;
-      if (height === lastHeight) return;
-      lastHeight = height;
-      syncPlayerAspect();
-    });
+    const observer = new ResizeObserver(syncPlayerAspect);
     observer.observe(playerColumn);
   }
   $('#addForm').addEventListener('submit', (event) => {
@@ -3766,10 +4032,6 @@ async function init() {
   });
   $('#roomGrid').addEventListener('click', handleRoomGridClick);
   $('#roomGrid').addEventListener('focusin', e => fillCard(e.target.closest('.is-deferred')));
-  $('#searchInput').addEventListener('input', (event) => {
-    state.query = event.target.value;
-    renderRooms();
-  });
   $('#sortSelect').addEventListener('change', (event) => {
     state.sort = event.target.value;
     renderRooms();
@@ -3804,8 +4066,8 @@ async function init() {
     renderQualityControls();
     playStream(stream);
   });
-  $('#togglePip').addEventListener('click', togglePictureInPicture);
   // 弹幕设置面板
+  $('#resetDanmaku').addEventListener('click', () => saveDanmakuStyle({ ...DANMAKU_STYLE_DEFAULT }));
   $('#openDanmakuSettings').addEventListener('click', () => togglePlayerPopover('danmakuMenu'));
   $('#dmOpacity').addEventListener('input', (event) => saveDanmakuStyle({ opacity: Number(event.target.value) }));
   $('#dmFontSize').addEventListener('input', (event) => saveDanmakuStyle({ fontSize: Number(event.target.value) }));
@@ -3860,6 +4122,7 @@ async function init() {
     syncSoundUI();
   });
   bindPlaybackRecovery();
+  bindPlaybackIndicators();
   for (const event of ['play', 'pause']) {
     $('#watchVideo').addEventListener(event, () => {
       syncPlayUI();
@@ -3885,7 +4148,6 @@ async function init() {
   loadDanmakuStyle();
   applyDanmakuStyle();
   syncDanmakuSettingsUI();
-  bindPictureInPicture();
   $('#toggleOverlay').addEventListener('click', () => {
     setDanmakuOverlay(!player.overlay);
     patchRoomPrefs(currentRoomKey(), { overlay: player.overlay });
@@ -3919,6 +4181,7 @@ async function init() {
     try {
       await Promise.all(state.rooms.map((room) => api(`/api/rooms/${encodeURIComponent(room.key)}`, { method: 'DELETE' })));
       state.rooms = [];
+      if (state.currentRoom) location.hash = '#/';
       state.platform = 'all';
       render();
       toast('已清空房间库');
@@ -3941,7 +4204,10 @@ async function init() {
   // 进页面先把过期的开播状态拉一遍；之后每 3 分钟轮询（页面可见且不在观看页时）
   refreshDueRooms();
   setInterval(refreshDueRooms, REFRESH_INTERVAL_MS);
-  document.addEventListener('visibilitychange', refreshDueRooms);
+  document.addEventListener('visibilitychange', () => {
+    if (state.rooms.some(needsRecheck)) scheduleCatalogRecovery(true);
+    else refreshDueRooms();
+  });
 
   // 关闭 App / 切到后台前，把还没发出去的观看偏好补发掉
   window.addEventListener('pagehide', flushAllRoomPrefs);

@@ -15,6 +15,7 @@ const ALLOW = [
   /(^|\.)bilivideo\.com$/, /(^|\.)bilivideo\.cn$/, /(^|\.)hdslb\.com$/, /(^|\.)bilibili\.com$/,
   /(^|\.)huya\.com$/, /(^|\.)huyacdn\.com$/, /(^|\.)msstatic\.com$/, /(^|\.)huya\.cc$/,
   /(^|\.)douyucdn\.cn$/, /(^|\.)douyucdn2\.cn$/, /(^|\.)douyucdn\.com$/, /(^|\.)douyu\.com$/,
+  /(^|\.)douyinliving\.com$/,
   /(^|\.)douyin\.com$/, /(^|\.)douyinvod\.com$/, /(^|\.)douyincdn\.com$/, /(^|\.)douyinpic\.com$/,
   /(^|\.)volccdn\.com$/, /(^|\.)ibytedtos\.com$/, /(^|\.)zjcdn\.com$/, /(^|\.)byteimg\.com$/,
   /(^|\.)bytecdn\.cn$/, /(^|\.)douyinstatic\.com$/, /(^|\.)amemv\.com$/, /(^|\.)bytednsdoc\.com$/,

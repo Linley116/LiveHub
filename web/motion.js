@@ -56,7 +56,9 @@ window.hubMotion = (() => {
         if (node.id === 'watchPlayer' && a.height && b.height) {
           const x = a.left - b.left + (a.width - b.width) / 2;
           const y = a.top - b.top + (a.height - b.height) / 2;
-          play(node, { translate: x + 'px ' + y + 'px', scale: a.width / b.width + ' ' + a.height / b.height }, layout);
+          const scale = Math.min(a.width / b.width, a.height / b.height);
+          if (Math.abs(x) + Math.abs(y) < 1 && Math.abs(scale - 1) < .001) return;
+          play(node, { translate: x + 'px ' + y + 'px', scale: scale + ' ' + scale }, layout);
           return;
         }
         const dx = a.left - b.left, dy = a.top - b.top;

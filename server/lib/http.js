@@ -112,7 +112,7 @@ export async function getJSON(url, opts = {}) {
     text = await res.text();
   } catch (err) {
     // 上游连接中途断开（undici 的 terminated）在这里收口，别让它冒成未捕获异常
-    throw new HttpError(`读取响应失败：${err.message}`, res.status, '');
+    throw Object.assign(new HttpError('读取响应失败', res.status, ''), { cause: err });
   }
   currentSignal();
   if (!res.ok) {
@@ -131,7 +131,7 @@ export async function getText(url, opts = {}) {
   try {
     text = await res.text();
   } catch (err) {
-    throw new HttpError(`读取响应失败：${err.message}`, res.status, '');
+    throw Object.assign(new HttpError('读取响应失败', res.status, ''), { cause: err });
   }
   currentSignal();
   if (!res.ok || (opts.expectedStatus != null && res.status !== opts.expectedStatus)) {

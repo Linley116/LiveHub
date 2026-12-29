@@ -53,7 +53,7 @@ function mediaMap(input) {
     try {
       const u = new URL(value);
       if (!/^https?:$/.test(u.protocol) || u.username || u.password || u.port) continue;
-      if (/(^|\.)(douyincdn\.com|douyinvod\.com|volccdn\.com|zjcdn\.com)$/.test(u.hostname)) {
+      if (/(^|\.)(douyincdn\.com|douyinliving\.com|douyinvod\.com|volccdn\.com|zjcdn\.com)$/.test(u.hostname)) {
         result[key] = u.href;
       }
     } catch { /* 忽略无效地址 */ }

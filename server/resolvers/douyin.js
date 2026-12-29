@@ -3,7 +3,7 @@ import { extractStreams } from './douyin-streams.js';
 import { assertRoom } from '../lib/room-identity.js';
 import { CookieJar, getText, request } from '../lib/http.js';
 import { onSessionChange } from '../lib/session.js';
-import { applyAccount } from '../accounts.js';
+import { applyAccount, getCookie } from '../accounts.js';
 
 let jar = new CookieJar();
 onSessionChange(platform => {
@@ -15,6 +15,8 @@ let sessionReady = null;
 let sessionAt = 0;
 // ttwid 会过期，而且首次拿不到页面时不能把失败结果一直缓存着——
 // 否则一次网络抖动会让之后所有解析都走空会话，表现就是「抖音时好时坏」。
+// 仅在刚刚成功握手的桌面会话中复用公开 Cookie。过期或未拿到 Cookie 时仍重建。
+const PUBLIC_RETRY_TTL = 60_000;
 const SESSION_TTL = 30 * 60 * 1000;
 
 export const meta = { id: 'douyin', name: '抖音', color: '#00f2ea' };
@@ -164,6 +166,7 @@ export async function resolve(roomId, opts = {}) {
   await ensureSession(rid);
   opts.checkAccess?.();
 
+  const initialSession = sessionReady;
   let res = await fetchEnter(rid, includeAccount);
   const firstEmpty = res.empty;
   if (!res.room) {
@@ -181,10 +184,16 @@ export async function resolve(roomId, opts = {}) {
     await waitForRetry(page);
     const ready = readLive();
     if (ready) return ready;
-    await ensureSession(rid, { force: true });
+    // 登录请求明确返回空正文时，原有唯一一次重试已切换到公开会话。
+    // 公开 jar 和登录请求隔离，若本轮初始化仍有效，不必再串行加载一次房间页。
+    const age = Date.now() - sessionAt;
+    const reusePublic = page && initialSession && sessionReady === initialSession &&
+      age >= 0 && age < PUBLIC_RETRY_TTL && getCookie('douyin') && jar.header('https://live.douyin.com/');
+    if (!reusePublic) await ensureSession(rid, { force: true });
     const late = readLive();
     if (late) return late;
-    res = await fetchEnter(rid, includeAccount);
+    // 登录态可能让公开房间返回空正文。仅在此时用公开会话完成原有重试。
+    res = await fetchEnter(rid, includeAccount && !firstEmpty);
   }
   if (firstEmpty && res.empty) fail('DOUYIN_EMPTY_RESPONSE', '抖音未返回房间信息，请稍后手动重试');
   if (!res.room) fail('DOUYIN_ROOM_MISSING', '未找到抖音房间信息，请检查房间链接后重试');

@@ -1125,7 +1125,7 @@ test('后台到期的重试不取流、不消耗次数，恢复只执行一次�
   assert.equal(f.frames.size, 0);
 });
 
-test('隐藏时停止诊断、延迟显示和弹幕绘制，恢复不重复注册或误判停滞', async () => {
+test('隐藏时停止诊断和弹幕绘制，恢复不重复注册或误判停滞', async () => {
   const f = createFixture({ onFetch: async url => jsonResponse(url.startsWith('/api/resolve')
     ? { live: true, streams: [{ type: 'flv', url: '/mock.flv' }] } : {}) });
   installFakeFlv(f.env);
@@ -1136,7 +1136,8 @@ test('隐藏时停止诊断、延迟显示和弹幕绘制，恢复不重复注�
   const intervals = () => [...f.timers.values()].filter(t => t.interval).length;
   const initial = intervals();
   setHidden(f, true);
-  assert.equal(intervals(), initial - 3);
+  assert.equal(initial, 3); // 缓冲控制、诊断采样、定期报告。菜单复用诊断采样。
+  assert.equal(intervals(), 1);
   assert.equal(f.frames.size, 0);
   assert.equal(f.env.pushDanmaku({ content: 'hidden' }), null);
   const before = f.diagCalls().length;

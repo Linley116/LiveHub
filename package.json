@@ -46,7 +46,7 @@
     "files": [
       "desktop/*.cjs",
       "server/**/*.{js,cjs}",
-      "web/*.{js,html,css}",
+      "web/*.{js,html,css,svg}",
       "package.json",
       "!desktop/_e2e.cjs",
       "!server/danmaku/probe.js"
