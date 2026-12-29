@@ -4,7 +4,7 @@
 const path = require('node:path');
 const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
-const { app, BrowserWindow, ipcMain, shell, session, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, session, nativeImage, screen } = require('electron');
 const shadow = require('./shadow.cjs');
 
 /** 数据目录：打包后指到 userData，开发时是仓库里的 data/ */
@@ -445,13 +445,19 @@ function closeRoomWindows() {
   sender.closeAllSenders();
 }
 
-async function createWindow(port) {
+// macOS 在显示窗口时会把超出工作区的高度压回屏幕内。先按工作区排版，
+// 避免第一帧之后底部控件上移，导致已瞄准的第一次点击落空。
+function initialWindowSize() {
+  const area = process.platform === 'darwin' ? screen.getPrimaryDisplay().workAreaSize : null;
+  const width = Math.min(1460, area?.width ?? 1460);
+  const height = Math.min(940, area?.height ?? 940);
+  return { width, height, minWidth: Math.min(1120, width), minHeight: Math.min(720, height) };
+}
+
+function buildWindow() {
   const iconPath = appIconPath();
   mainWindow = new BrowserWindow({
-    width: 1460,
-    height: 940,
-    minWidth: 1120,
-    minHeight: 720,
+    ...initialWindowSize(),
     backgroundColor: '#0f1115',
     title: 'LiveHub',
     // Windows / Linux 任务栏图标；macOS 的 Dock 图标走下面的 app.dock.setIcon
@@ -473,14 +479,6 @@ async function createWindow(port) {
   });
 
   require('./minimized-playback.cjs').bindMinimizedPlayback(mainWindow);
-  mainWindow.once('ready-to-show', () => mainWindow.show());
-
-  // 站外链接交给系统浏览器，不在应用里乱开窗
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (!url.startsWith(`http://127.0.0.1:${port}`)) shell.openExternal(url);
-    return { action: 'deny' };
-  });
-
   // 主文档重载或崩溃后，旧页面无法再请求关闭后台窗口。页内路由不触发 did-navigate。
   mainWindow.webContents.on('did-navigate', closeRoomWindows);
   mainWindow.webContents.on('render-process-gone', closeRoomWindows);
@@ -489,7 +487,20 @@ async function createWindow(port) {
     mainWindow = null;
   });
 
-  await mainWindow.loadURL(`http://127.0.0.1:${port}/`);
+  return mainWindow;
+}
+
+async function createWindow(port, win = buildWindow()) {
+  if (win.isDestroyed()) return;
+  win.once('ready-to-show', () => { if (!win.isDestroyed()) win.show(); });
+
+  // 站外链接交给系统浏览器，不在应用里乱开窗
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (!url.startsWith(`http://127.0.0.1:${port}`)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
+
+  await win.loadURL(`http://127.0.0.1:${port}/`);
 }
 
 /**
@@ -536,6 +547,8 @@ app.whenReady().then(async () => {
   }
 
   try {
+    // 先启动隐藏窗口的渲染进程，与本地服务加载重叠。IPC 就绪后再导航。
+    const initialWindow = buildWindow();
     serverPort = await bootServer();
     shadow.setServerPort(serverPort);
     sender.setServerPort(serverPort);
@@ -554,7 +567,7 @@ app.whenReady().then(async () => {
     });
     const { ingestPush } = await import('../server/danmaku/douyin.js');
     registerIpc(ingestPush);
-    await createWindow(serverPort);
+    await createWindow(serverPort, initialWindow);
     // 上次登录留下的 cookie 再推一次，保证服务端和 session 一致
     syncAllAccounts().catch(() => {});
   } catch (err) {

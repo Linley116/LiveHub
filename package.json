@@ -19,16 +19,17 @@
     "dist:all": "electron-builder --mac --win --linux",
     "sync:app": "node scripts/sync-app.mjs",
     "sync:app:diff": "node scripts/sync-app.mjs --diff",
-    "typecheck": "tsc -p tsconfig.json"
+    "typecheck": "tsc -p tsconfig.json",
+    "check:mac": "node scripts/mac-bundle.mjs"
   },
   "dependencies": {
     "express": "^4.21.2",
-    "hls.js": "^1.5.20",
+    "hls.js": "^1.7.5",
     "mpegts.js": "^1.8.0",
-    "ws": "^8.22.0"
+    "ws": "^8.23.4"
   },
   "devDependencies": {
-    "electron": "^45.0.0",
+    "electron": "^45.8.2",
     "electron-builder": "^26.18.0",
     "typescript": "5.9.3"
   },
@@ -43,16 +44,12 @@
       "buildResources": "build"
     },
     "files": [
-      "desktop/**/*",
-      "server/**/*",
-      "web/**/*",
+      "desktop/*.cjs",
+      "server/**/*.{js,cjs}",
+      "web/*.{js,html,css}",
       "package.json",
-      "!data/**",
-      "!dist/**",
-      "!build/**",
-      "!.workbuddy/**",
-      "!**/*.md",
-      "seed/**/*"
+      "!desktop/_e2e.cjs",
+      "!server/danmaku/probe.js"
     ],
     "mac": {
       "category": "public.app-category.entertainment",
@@ -65,7 +62,18 @@
           ]
         }
       ],
-      "identity": null
+      "identity": "-",
+      "files": [
+        "package.json",
+        "!node_modules/{hls.js,mpegts.js}/{src,types}/**",
+        "!node_modules/hls.js/dist/!(hls.min.js)",
+        "!node_modules/mpegts.js/dist/!(mpegts.js|mpegts.js.LICENSE.txt)",
+        "!node_modules/mpegts.js/{tsconfig.json,webpack.config.js}",
+        "!node_modules/**/*.map",
+        "!node_modules/**/{HISTORY,History,CHANGELOG,README_*}.md",
+        "!node_modules/**/.airtap.yml"
+      ],
+      "notarize": false
     },
     "dmg": {
       "title": "LiveHub",
@@ -92,6 +100,9 @@
             "x64"
           ]
         }
+      ],
+      "files": [
+        "seed/rooms.json"
       ]
     },
     "linux": {
@@ -110,8 +121,19 @@
           ]
         }
       ],
-      "category": "Video"
+      "category": "Video",
+      "files": [
+        "seed/rooms.json"
+      ]
     }
   },
-  "author": "LiveHub"
+  "author": "LiveHub",
+  "overrides": {
+    "minimatch@9": "11.0.28",
+    "minimatch@10": "11.0.28",
+    "tar@7": "8.2.2",
+    "app-builder-lib": {
+      "semver@~7.7.3": "7.8.6"
+    }
+  }
 }

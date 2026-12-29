@@ -208,6 +208,8 @@ sendMode = 'desktop'  → 其余三家：桌面端在真实页面里「输入 + 
 
 ## 7. 通用踩坑清单
 
+**构建依赖的版本约束（46.1）**　构建工具仍要求旧版 `tar`、`minimatch` 和 `semver`。根目录 `package.json` 用 `overrides` 限定受影响的版本范围，保留使用旧接口的 `minimatch` 3 和 5。升级 electron-builder 或 node-gyp 时逐项尝试移除约束。用干净的 `npm ci`、`npm ls --all`、`npm audit`、类型检查和离线回归核对依赖树，再在临时目录执行 `npm run dist:dir -- --publish never` 验证 Mac 构建。Electron 属于开发依赖，但随桌面应用运行，需单独复核运行时更新。
+
 给以后改这块的人（也可能是三个月后的自己）：
 
 1. **`webContents.insertText` 对 `contenteditable` 无效。** 必须走 CDP：

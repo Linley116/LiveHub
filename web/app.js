@@ -3118,6 +3118,47 @@ function alignHuyaStart(video, signal, ready) {
   };
 }
 
+// B 站 HLS 常用 1 秒分片。首片刚可播时给下一片留少量余量，
+// 只计算播放头所在的连续缓冲，不跨越时间轴缺口。
+function startHlsPlayback(hls, video, signal, ready) {
+  if (!IS_DESKTOP || state.currentRoom?.platform !== 'bilibili') {
+    hls.on(Hls.Events.MANIFEST_PARSED, ready);
+    return;
+  }
+  const autoplay = video.autoplay;
+  video.autoplay = false;
+  let timer;
+  function cleanup() {
+    clearTimeout(timer);
+    hls.off(Hls.Events.FRAG_BUFFERED, check);
+    video.removeEventListener('canplay', check);
+    video.removeEventListener('play', cleanup);
+  }
+  function start() {
+    cleanup();
+    if (!signal.aborted && video.paused) ready();
+  }
+  function check() {
+    if (signal.aborted || !video.paused) return;
+    const ranges = video.buffered;
+    const time = video.currentTime;
+    for (let i = 0; i < ranges.length; i++) {
+      // fMP4 首段音视频起点可能差数十毫秒，暂停时播放头仍为零。
+      const startAt = ranges.start(i);
+      if (startAt > time && !(i === 0 && time === 0 && startAt <= 0.1)) break;
+      if (ranges.end(i) - Math.max(startAt, time) >= 1.5) return start();
+    }
+    timer ??= setTimeout(start, 750);
+  }
+  signal.addEventListener('abort', () => {
+    cleanup();
+    video.autoplay = autoplay;
+  }, { once: true });
+  video.addEventListener('play', cleanup, { once: true });
+  video.addEventListener('canplay', check);
+  hls.on(Hls.Events.FRAG_BUFFERED, check);
+}
+
 function attachStream(stream, video, signal) {
   const ready = () => {
     if (signal.aborted || player.userPaused || player.needsReconnect) return;
@@ -3168,7 +3209,7 @@ function attachStream(stream, video, signal) {
         maxMaxBufferLength: 60,
       });
       player.hls = hls;
-      hls.on(Hls.Events.MANIFEST_PARSED, ready);
+      startHlsPlayback(hls, video, signal, ready);
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (signal.aborted || player.userPaused) return;
         if (!data?.fatal) return void console.warn('[hls]', data?.details, data?.reason || '');

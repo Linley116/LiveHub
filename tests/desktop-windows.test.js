@@ -9,25 +9,28 @@ const source = readFileSync(new URL('../desktop/main.cjs', import.meta.url), 'ut
 const require = createRequire(import.meta.url);
 
 // 运行主进程的窗口逻辑。模拟 Electron 生命周期，让 CI 无需图形环境或真实账号。
-function fixture() {
+function fixture({ platform = 'darwin', workAreaSize = { width: 1440, height: 843 } } = {}) {
   const windows = [], timers = new Map(), releases = [];
   const app = Object.assign(new EventEmitter(), { whenReady: () => new Promise(() => {}) });
   class Window extends EventEmitter {
-    constructor() {
+    constructor(options) {
       super();
+      this.options = options;
       this.webContents = Object.assign(new EventEmitter(), { ipc: new EventEmitter(), setWindowOpenHandler() {} });
       windows.push(this);
     }
     destroy() { this.close(); }
     isDestroyed() { return !!this.closed; }
     close() { this.closed = true; this.emit('closed'); }
-    async loadURL() {
+    show() { this.shows = (this.shows || 0) + 1; }
+    async loadURL(url) {
+      this.url = url;
       assert.ok(!this.closed);
       this.loads = (this.loads || 0) + 1;
     }
   }
   const deps = {
-    electron: { app, BrowserWindow: Window, session: { fromPartition: partition => ({
+    electron: { app, screen: { getPrimaryDisplay: () => ({ workAreaSize }) }, BrowserWindow: Window, session: { fromPartition: partition => ({
       clearStorageData: async () => releases.push(partition),
       clearCache: async () => releases.push('cache'),
     }) } },
@@ -38,16 +41,54 @@ function fixture() {
   const schedule = (fn, ms) => { timers.set(fn, ms); return fn; };
   const cancel = id => timers.delete(id);
   const env = {
-    AbortController, __dirname: '.', require: name => deps[name] ?? require(name),
+    process: { platform }, AbortController, __dirname: '.', require: name => deps[name] ?? require(name),
     setTimeout: schedule, clearTimeout: cancel, setInterval: schedule, clearInterval: cancel,
   };
-  const api = runInNewContext(source + '\n({ createWindow, openLogin, loginWindows, logout, sync: syncAccount, start: () => serverPort = 1 })', env);
+  const api = runInNewContext(source + '\n({ buildWindow, createWindow, openLogin, loginWindows, logout, sync: syncAccount, start: () => serverPort = 1 })', env);
   let syncs = 0;
   env.hasAuthCookie = async () => false;
   env.syncAccount = async () => { syncs++; return { ok: true }; };
   const poll = () => [...timers].find(([, ms]) => ms === 1200)?.[0];
   return { ...api, env, windows, timers, releases, poll, syncs: () => syncs };
 }
+
+test('预建窗口只在服务就绪后导航，首绘只显示一次，关闭后可以重开', async () => {
+  const { buildWindow, createWindow, windows } = fixture();
+  const win = buildWindow();
+  assert.equal(win.options.show, false);
+  assert.equal(win.loads, undefined);
+  await createWindow(1234, win);
+  assert.equal(windows.length, 1);
+  assert.equal(win.url, 'http://127.0.0.1:1234/');
+  assert.equal(win.shows, undefined);
+  win.emit('ready-to-show');
+  win.emit('ready-to-show');
+  assert.equal(win.shows, 1);
+  win.close();
+  await createWindow(1234);
+  assert.equal(windows[1].url, win.url);
+});
+
+test('服务启动前已关闭的预建窗口不再导航', async () => {
+  const { buildWindow, createWindow } = fixture();
+  const win = buildWindow();
+  win.close();
+  await createWindow(1234, win);
+  assert.equal(win.loads, undefined);
+});
+
+test('macOS 首次排版不超出工作区，大屏和其他系统保留默认尺寸', () => {
+  for (const [platform, w, h, expected] of [
+    ['darwin', 1440, 843, [1440, 843, 1120, 720]],
+    ['darwin', 1024, 700, [1024, 700, 1024, 700]],
+    ['darwin', 2560, 1440, [1460, 940, 1120, 720]],
+    ['linux', 1366, 768, [1460, 940, 1120, 720]],
+  ]) {
+    const { buildWindow } = fixture({ platform, workAreaSize: { width: w, height: h } });
+    const { width, height, minWidth, minHeight } = buildWindow().options;
+    assert.deepEqual([width, height, minWidth, minHeight], expected);
+  }
+});
 
 test('主文档重载、渲染进程退出和关窗均回收后台窗口，页内导航不受影响', async () => {
   const { createWindow, windows, releases } = fixture();

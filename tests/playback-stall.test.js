@@ -70,7 +70,7 @@ function installFakeFlv(env) {
 function installFakeHls(env) {
   const instances = [];
   class FakeHls {
-    static Events = { ERROR: 'error', MANIFEST_PARSED: 'manifest_parsed' };
+    static Events = { ERROR: 'error', MANIFEST_PARSED: 'manifest_parsed', FRAG_BUFFERED: 'frag_buffered' };
     static isSupported() { return true; }
     constructor(config) {
       this.config = config;
@@ -81,6 +81,7 @@ function installFakeHls(env) {
     loadSource() {}
     attachMedia() {}
     on(event, fn) { this.handlers.set(event, fn); }
+    off(event, fn) { if (this.handlers.get(event) === fn) this.handlers.delete(event); }
     emit(event, ...args) { this.handlers.get(event)?.(...args); }
     destroy() { this.destroyed = true; }
   }
@@ -399,6 +400,90 @@ test('HLS 起播和换线重建时都只保留约 30 秒已播缓冲', async () 
     assert.equal(config.maxMaxBufferLength, 60);
   }
   f.stopWatchRoom();
+});
+
+async function prepareHlsStart(platform = 'bilibili', desktop = true) {
+  const f = createFixture({ livehub: { isDesktop: desktop } });
+  f.state.currentRoom = makeRoom(platform);
+  f.video.autoplay = true;
+  const engines = installFakeHls(f.env);
+  await f.playStream({ type: 'hls', url: '/test.m3u8' });
+  engines[0].emit('manifest_parsed');
+  return { ...f, engine: engines[0] };
+}
+
+test('B 站桌面 HLS 等待连续短分片，容忍 fMP4 首帧偏移，第二片到达立即播放', async () => {
+  const f = await prepareHlsStart();
+  assert.equal(f.video.autoplay, false);
+  let end = 1;
+  f.video.buffered = { length: 1, start: () => 0.067, end: () => end };
+  f.engine.emit('frag_buffered');
+  await f.advanceBy(80);
+  assert.equal(f.video.playCalls, 0);
+  end = 2;
+  f.engine.emit('frag_buffered');
+  assert.equal(f.video.playCalls, 1);
+  assert.equal(f.engine.handlers.has('frag_buffered'), false);
+  await f.advanceBy(800);
+  assert.equal(f.video.playCalls, 1);
+  f.stopWatchRoom();
+  assert.equal(f.video.autoplay, true);
+});
+
+test('B 站 HLS 不跨缓冲空洞，不因重复通知延长等待', async () => {
+  const f = await prepareHlsStart();
+  f.video.buffered = { length: 2, start: i => [0, 2][i], end: i => [1, 5][i] };
+  f.video.dispatchEvent(new Event('canplay'));
+  await f.advanceBy(749);
+  f.engine.emit('frag_buffered');
+  assert.equal(f.video.playCalls, 0);
+  await f.advanceBy(1);
+  assert.equal(f.video.playCalls, 1);
+  f.stopWatchRoom();
+});
+
+test('B 站 HLS 预缓冲期间手动暂停或退出后不再自动播放', async () => {
+  for (const exit of [false, true]) {
+    const f = await prepareHlsStart();
+    f.engine.emit('frag_buffered');
+    if (exit) f.stopWatchRoom();
+    else f.player.userPaused = true;
+    await f.advanceBy(800);
+    assert.equal(f.video.playCalls, 0);
+    assert.equal(f.engine.handlers.has('frag_buffered'), false);
+    assert.equal(getEventListeners(f.video, 'canplay').length, 0);
+    if (!exit) f.stopWatchRoom();
+  }
+});
+
+test('其他平台和浏览器 HLS 仍在解析清单后立即起播', async () => {
+  for (const [platform, desktop] of [['douyin', true], ['bilibili', false]]) {
+    const f = await prepareHlsStart(platform, desktop);
+    assert.equal(f.video.playCalls, 1);
+    assert.equal(f.video.autoplay, true);
+    f.stopWatchRoom();
+  }
+});
+
+test('B 站 HLS 预缓冲中切台取消旧回调，手动播放后不再触发定时起播', async () => {
+  const f = await prepareHlsStart();
+  f.engine.emit('frag_buffered');
+  const oldCheck = f.engine.handlers.get('frag_buffered');
+  f.state.currentRoom = makeRoom('bilibili', '101');
+  await f.playStream({ type: 'hls', url: '/next.m3u8' });
+  assert.equal(f.engine.destroyed, true);
+  oldCheck();
+  await f.advanceBy(800);
+  assert.equal(f.video.playCalls, 0);
+  f.video.dispatchEvent(new Event('canplay'));
+  await f.video.play();
+  f.video.dispatchEvent(new Event('play'));
+  f.video.pause();
+  await f.advanceBy(800);
+  assert.equal(f.video.playCalls, 1);
+  assert.equal(f.video.paused, true);
+  f.stopWatchRoom();
+  assert.equal(f.video.autoplay, true);
 });
 
 test('HLS 起播后持续卡死（currentTime 和帧均停止），自动重连并恢复成功', async () => {
