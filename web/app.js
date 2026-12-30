@@ -1203,6 +1203,11 @@ async function enterWatchRoom(room, routeMeta = null) {
   updateText($('#playerMessageText'), '正在连接直播间…');
   updateText($('#playerStatus'), '连接中');
   $('#watchPage').scrollTop = 0;
+  // 抖音桌面端通常首选 FLV。本地引擎与取流并行，不提前连接媒体。
+  // 预读失败会清除缓存，由 playStream 按实际协议重新加载并处理错误。
+  if (window.livehub && room.platform === 'douyin' && !isBrowserOffline()) {
+    void loadEngine('flv').catch(() => {});
+  }
   startDanmaku(room);
   startBufferController();
   startStallProbe();
@@ -1613,18 +1618,24 @@ let roomPrefsLoading = null;
 const roomPrefsTimer = new Map();
 const roomPrefsPending = new Map(); // key -> 累积待发送的 patch
 
-async function loadRoomPrefs({ force = false } = {}) {
+async function loadRoomPrefs({ force = false, preload = false } = {}) {
   if (roomPrefsCache && !force) return roomPrefsCache;
-  if (roomPrefsLoading && !force) return roomPrefsLoading;
+  if (roomPrefsLoading && !force) {
+    const pending = await roomPrefsLoading;
+    if (pending || preload) return pending;
+    return loadRoomPrefs();
+  }
   roomPrefsLoading = (async () => {
     try {
       const data = await api('/api/prefs');
       roomPrefsCache = data && typeof data === 'object' ? data : {};
     } catch {
+      if (preload) return null;
       // 拉不到就当成还没有偏好，本次会话内仍然记得住
       roomPrefsCache = roomPrefsCache || {};
+    } finally {
+      roomPrefsLoading = null;
     }
-    roomPrefsLoading = null;
     return roomPrefsCache;
   })();
   return roomPrefsLoading;
@@ -1957,7 +1968,7 @@ async function loadWatchRoom(room, options = {}) {
 
     const url = resolveUrl(room, preferred);
     attempt.resolving();
-    const data = await api(url + (options.fresh ? '&fresh=1' : ''), { signal: controller.signal });
+    const data = await api(url + (options.fresh ? '&fresh=1' : ''), { signal: controller.signal, priority: 'high' });
     if (requestId !== player.requestId) return;
     // 取流计时止于目标线路数据返回。更新房间资料和绘制界面属于后续阶段。
     let linesReadyAt = monotonicNow();
@@ -3093,12 +3104,13 @@ function stopPlayWatchdog() {
   player.watchdog = null;
 }
 
-// 目录页不加载播放器。首次播放只取当前格式对应的本地脚本，切台共用加载任务。
+// 目录页不加载播放器。同一格式的预读、播放和切台共用一个本地脚本加载任务。
 const engineScripts = new Map();
 function loadEngine(type) {
   if (engineScripts.has(type)) return engineScripts.get(type);
   const task = new Promise((resolve, reject) => {
     const script = document.createElement('script');
+    script.fetchPriority = 'high';
     script.src = type === 'hls' ? '/vendor/hls.js/hls.min.js' : '/vendor/mpegts.js/mpegts.js';
     script.onload = resolve;
     script.onerror = () => {
@@ -3172,7 +3184,7 @@ function flvLoaderFor(engineSignal, onProcessingError) {
       let processing = false;
       try {
         const { url, headers } = this.seekHandler.getConfig(source.url, range);
-        const res = await fetch(url, { headers, signal });
+        const res = await fetch(url, { headers, signal, priority: 'high' });
         if (signal.aborted) return;
         if (!res.ok || !res.body) {
           controller.abort();
@@ -3470,14 +3482,48 @@ function togglePlayerPopover(menuId) {
  * 元素全屏时只有它自己进入浏览器的 top layer，兄弟节点（弹幕浮层）渲染不出来。
  * 所以自己的按钮直接全屏容器；同时兜住「用户点了原生控制条的全屏按钮」这种情况。
  */
+// macOS 退出 HTML 全屏时先恢复页面，再恢复窗口。保持底层目录和播放器列
+// 的原始布局，避免用全屏宽高排一帧窗口布局。顶层播放器仍按视口尺寸显示。
+let restoreWindowLayout = null;
+function holdWindowLayout() {
+  if (window.livehub?.platform !== 'darwin') return;
+  restoreWindowLayout?.(true);
+  const shell = $('.hub-shell');
+  if (!shell) return;
+  const w = window.innerWidth, h = window.innerHeight;
+  shell.style.width = w + 'px';
+  shell.style.height = h + 'px';
+  let timer;
+  const release = () => {
+    window.removeEventListener('resize', release);
+    clearTimeout(timer);
+    shell.style.width = '';
+    shell.style.height = '';
+    restoreWindowLayout = null;
+  };
+  restoreWindowLayout = (force = false) => {
+    if (force || (window.innerWidth === w && window.innerHeight === h)) return release();
+    window.addEventListener('resize', release, { once: true });
+    timer = setTimeout(release, 800);
+  };
+}
+
 function enterFullscreen() {
   const stage = $('#watchPlayer');
   if (document.fullscreenElement) {
     document.exitFullscreen().catch(() => {});
     return;
   }
-  stage.requestFullscreen?.().catch(() => {
-    // 容器全屏被拒时至少还能用视频自己的全屏，只是弹幕浮层会丢失
+  if (!stage.requestFullscreen) return;
+  holdWindowLayout();
+  stage.requestFullscreen().catch(() => {
+    restoreWindowLayout?.(true);
+    // 桌面端仅请求一次。切换到 video 再重进容器会连续触发三次全屏变化。
+    if (window.livehub?.isDesktop) {
+      if (!document.fullscreenElement) toast('暂时无法全屏，请重试');
+      return;
+    }
+    // 浏览器可退回原生视频全屏。
     $('#watchVideo').requestFullscreen?.().catch(() => {});
   });
 }
@@ -3497,6 +3543,7 @@ function syncFullscreenButton() {
  */
 function hijackVideoFullscreen() {
   document.addEventListener('fullscreenchange', () => {
+    if (!document.fullscreenElement) restoreWindowLayout?.();
     syncPlayerAspect();
     const video = $('#watchVideo');
     const stage = $('#watchPlayer');
@@ -3962,7 +4009,11 @@ function setupToolbar() {
   });
   document.addEventListener('keydown', event => {
     if (modal.open || !$('#accountMask').hidden) return;
-    if (event.key === 'Escape') {
+    if (event.key === 'Escape' && !event.isComposing) {
+      if (window.livehub?.isDesktop && !event.repeat && document.fullscreenElement === $('#watchPlayer')) {
+        event.preventDefault();
+        document.exitFullscreen().catch(() => {});
+      }
       closePlayerPopovers();
       dismiss();
       setDrawer(false);
@@ -4220,6 +4271,8 @@ async function init() {
     $('#emptyTitle').textContent = '无法读取本地主播库';
     $('#emptyCopy').textContent = error.message;
   }
+  // 在首批封面占用本地连接前读取偏好。首次进房复用同一请求，不阻塞目录。
+  if (window.livehub && state.rooms.length) void loadRoomPrefs({ preload: true });
   render();
   handleRoute();
 

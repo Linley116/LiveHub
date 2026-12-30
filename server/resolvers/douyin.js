@@ -3,7 +3,7 @@ import { extractStreams } from './douyin-streams.js';
 import { assertRoom } from '../lib/room-identity.js';
 import { CookieJar, getText, request } from '../lib/http.js';
 import { onSessionChange } from '../lib/session.js';
-import { applyAccount, getCookie } from '../accounts.js';
+import { applyAccount, getCookie, isLoggedIn, cookieValue } from '../accounts.js';
 
 let jar = new CookieJar();
 onSessionChange(platform => {
@@ -17,6 +17,7 @@ let sessionAt = 0;
 // 否则一次网络抖动会让之后所有解析都走空会话，表现就是「抖音时好时坏」。
 // 仅在刚刚成功握手的桌面会话中复用公开 Cookie。过期或未拿到 Cookie 时仍重建。
 const PUBLIC_RETRY_TTL = 60_000;
+const PUBLIC_PAGE_BUDGET_MS = 1700;
 const SESSION_TTL = 30 * 60 * 1000;
 
 export const meta = { id: 'douyin', name: '抖音', color: '#00f2ea' };
@@ -145,15 +146,16 @@ async function fetchEnter(rid, includeAccount = true) {
 }
 
 // 空白和缺字段共用一次重试预算。页面就绪、窗口失效或计时结束均清理监听。
-async function waitForRetry(page) {
+async function waitForRetry(page, pageBudget, renew) {
   let unsubscribe;
   let timer;
   try {
-    await new Promise(resolve => {
+    const delay = new Promise(resolve => {
       const backoff = 700 + Math.random() * 600;
-      timer = setTimeout(resolve, Math.max(backoff, page?.waitMs ?? 0));
+      timer = setTimeout(resolve, Math.max(backoff, pageBudget));
       unsubscribe = page?.watch(resolve);
     });
+    await Promise.all([delay, renew?.()]);
   } finally {
     clearTimeout(timer);
     unsubscribe?.();
@@ -162,13 +164,19 @@ async function waitForRetry(page) {
 
 export async function resolve(roomId, opts = {}) {
   const rid = String(roomId).trim();
+  const startedAt = Date.now();
   const includeAccount = !opts.metadataOnly;
-  await ensureSession(rid);
+  // 桌面登录态已含设备 Cookie 时，首次请求无需先取公开 Cookie。
+  // 有在途握手仍等待结果，避免漏掉验证、限流或换号。
+  const completeLogin = includeAccount && opts.desktopLive && isLoggedIn('douyin') &&
+    Boolean(cookieValue('douyin', 'ttwid'));
+  if (sessionReady || !completeLogin) await ensureSession(rid);
   opts.checkAccess?.();
 
   const initialSession = sessionReady;
   let res = await fetchEnter(rid, includeAccount);
   const firstEmpty = res.empty;
+  let readAfterRetry;
   if (!res.room) {
     // 只在首次明确空正文时采纳同房间页面。缺字段、下播和访问限制不能走捷径。
     const page = firstEmpty && !opts.metadataOnly ? opts.desktopLive : null;
@@ -181,19 +189,35 @@ export async function resolve(roomId, opts = {}) {
       const live = readLive();
       if (live) return live;
     }
-    await waitForRetry(page);
+    // 登录请求空正文且已有公开会话时，沿用正常退避并监听同房页面，
+    // 无需串行等完整个页面预算。等待后重新核验，避免使用过期或已替换的会话。
+    const hasPublicSession = () => Boolean(page && initialSession && sessionReady === initialSession &&
+      getCookie('douyin') && jar.header('https://live.douyin.com/'));
+    const canReusePublic = () => {
+      const age = Date.now() - sessionAt;
+      return hasPublicSession() && age >= 0 && age < PUBLIC_RETRY_TTL;
+    };
+    // 给官方页的常见返回时间留出窗口，初始化和首次请求已计入预算。
+    const remaining = page?.waitMs ?? 0;
+    const elapsed = Date.now() - startedAt;
+    const budget = (hasPublicSession() || (page && completeLogin)) && elapsed >= 0
+      ? Math.min(remaining, Math.max(0, PUBLIC_PAGE_BUDGET_MS - elapsed)) : remaining;
+    // 仅首个登录请求明确空白后，才把必要的公开握手与退避重叠。
+    // 即使页面先就绪，也等握手通过访问校验。其他请求已开始握手时共用它。
+    const renew = page && completeLogin && !canReusePublic()
+      ? () => ensureSession(rid, { force: !!initialSession && sessionReady === initialSession })
+      : null;
+    await waitForRetry(page, budget, renew);
     const ready = readLive();
     if (ready) return ready;
     // 登录请求明确返回空正文时，原有唯一一次重试已切换到公开会话。
     // 公开 jar 和登录请求隔离，若本轮初始化仍有效，不必再串行加载一次房间页。
-    const age = Date.now() - sessionAt;
-    const reusePublic = page && initialSession && sessionReady === initialSession &&
-      age >= 0 && age < PUBLIC_RETRY_TTL && getCookie('douyin') && jar.header('https://live.douyin.com/');
-    if (!reusePublic) await ensureSession(rid, { force: true });
+    if (!renew && !canReusePublic()) await ensureSession(rid, { force: true });
     const late = readLive();
     if (late) return late;
     // 登录态可能让公开房间返回空正文。仅在此时用公开会话完成原有重试。
     res = await fetchEnter(rid, includeAccount && !firstEmpty);
+    if (page) readAfterRetry = readLive;
   }
   if (firstEmpty && res.empty) fail('DOUYIN_EMPTY_RESPONSE', '抖音未返回房间信息，请稍后手动重试');
   if (!res.room) fail('DOUYIN_ROOM_MISSING', '未找到抖音房间信息，请检查房间链接后重试');
@@ -220,7 +244,8 @@ export async function resolve(roomId, opts = {}) {
   if (!result.streams.length) {
     fail('DOUYIN_NO_STREAM', '抖音正在直播但未返回播放地址，请在官方页面检查观看权限');
   }
-  return withQualities(result);
+  // 重试期间页面可能已就绪，先确认接口允许播放且有可用地址。
+  return readAfterRetry?.() ?? withQualities(result);
 }
 
 export function checkDesktopAccess(shadow, roomId) {

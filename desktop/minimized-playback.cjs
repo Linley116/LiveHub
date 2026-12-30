@@ -8,15 +8,33 @@ function bindMinimizedPlayback(win) {
   let silentPlayback = false;
   let exempt = false;
 
+  // macOS 切换 Space 会短暂遮挡主窗口。只在进出 HTML 全屏的过渡期
+  // 保持前台调度，结束后按最新可见性归还。真正最小化始终优先。
+  let transition = null;
+  function switchingSpace() {
+    clearTimeout(transition);
+    transition = setTimeout(() => {
+      transition = null;
+      updateVisibility();
+      sync();
+    }, 800);
+    sync();
+  }
+  if (process.platform === 'darwin') {
+    win.on('enter-html-full-screen', switchingSpace);
+    win.on('leave-html-full-screen', switchingSpace);
+    win.once('closed', () => clearTimeout(transition));
+  }
+
   function sync() {
-    const next = background && silentPlayback;
+    const next = (transition !== null && !minimized) || (background && silentPlayback);
     if (next === exempt || wc.isDestroyed()) return;
     wc.setBackgroundThrottling(!next);
     exempt = next;
   }
 
   function updateVisibility() {
-    const next = minimized || hidden;
+    const next = minimized || (hidden && transition === null);
     if (background === next) return;
     background = next;
     // 解除节流会让 document.hidden 变回 false。先通知页面继续暂停可视探针。
@@ -36,7 +54,10 @@ function bindMinimizedPlayback(win) {
     sync();
   });
   function reset() {
+    clearTimeout(transition);
+    transition = null;
     silentPlayback = false;
+    updateVisibility();
     sync();
   }
   wc.on('did-navigate', reset);

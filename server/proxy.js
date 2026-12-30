@@ -586,8 +586,14 @@ export class HuyaFrameClock {
 }
 
 // 有些 CDN 首次会集中下发数秒历史数据。只有从关键帧起音视频均已连续
-// 到达 4 秒时才提前发出前 3 秒，余下数据仍按原到达时间排队。
+// 到达阈值时才提前发出首段，余下数据仍按原到达时间排队。
+// 抖音首批常不足 4 秒。连续 2 秒才释放前 1.5 秒，覆盖稳态 800 ms 的等待。
 export class FlvStartup {
+  constructor(platform) {
+    this.requiredMs = platform === 'douyin' ? 2000 : 4000;
+    this.prefixMs = platform === 'douyin' ? 1500 : 3000;
+  }
+
   audioConfig = false;
   videoConfig = false;
   key = null;
@@ -620,8 +626,8 @@ export class FlvStartup {
     if (ts < previous || ts - previous > 250) return -1;
     if (video) this.video = ts;
     else this.audio = ts;
-    if (ts - this.key <= 3000) this.prefix = length;
-    if (this.audio === null || Math.min(this.video, this.audio) - this.key < 4000) return 0;
+    if (ts - this.key <= this.prefixMs) this.prefix = length;
+    if (this.audio === null || Math.min(this.video, this.audio) - this.key < this.requiredMs) return 0;
     return this.prefix;
   }
 }
@@ -641,7 +647,7 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
 
   // ---- 输出侧：抖动队列 ----
   const queue = [];
-  let startup = FLV_JITTER_MS === DEFAULT_FLV_JITTER_MS ? new FlvStartup() : null;
+  let startup = FLV_JITTER_MS === DEFAULT_FLV_JITTER_MS ? new FlvStartup(platform) : null;
   let early = 0;
   let queuedBytes = 0;
   let closed = signal.aborted;

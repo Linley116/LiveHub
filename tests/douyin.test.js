@@ -19,7 +19,7 @@ const live = () => reply({
 });
 
 let sequence = 0;
-async function mockDouyin(t, enter, page = () => new Response('')) {
+async function mockDouyin(t, enter, page = () => new Response(''), delays = null) {
   // 每个用例独立会话。只跳过重握手等待，保留请求次序和真实的响应解析。
   const { resolve } = await import(`../server/resolvers/douyin.js?test=${sequence++}`);
   const calls = [];
@@ -36,7 +36,8 @@ async function mockDouyin(t, enter, page = () => new Response('')) {
     return enter(++enters, opts);
   });
   t.mock.method(globalThis, 'setTimeout', (fn, delay) => {
-    assert.ok(delay >= 700 && delay <= 1300);
+    if (delays) delays.push(delay);
+    else assert.ok(delay >= 700 && delay <= 1300);
     calls.push('delay');
     queueMicrotask(fn);
   });
@@ -332,4 +333,90 @@ test('桌面登录取流空正文时复用刚建立的公开会话，不重复�
   assert.deepEqual(calls.slice(4), ['enter', 'delay', 'page', 'enter']);
   assert.match(cookies[2], /sessionid=fixture/);
   assert.equal(cookies[3], 'ttwid=public-2');
+});
+
+test('桌面登录空响应将握手和接口计入等待预算，重试前复核会话年龄', async t => {
+  const { saveAccount, removeAccount } = await import('../server/accounts.js');
+  await saveAccount('douyin', 'sessionid=fixture');
+  t.after(() => removeAccount('douyin'));
+  let now = 100000;
+  t.mock.method(Date, 'now', () => now);
+  const waits = [];
+  const { calls, open } = await mockDouyin(t, n => {
+    now += 200;
+    return n % 2 ? new Response('') : live();
+  }, () => {
+    now += 100;
+    return new Response('', { headers: { 'Set-Cookie': 'ttwid=fixture' } });
+  }, waits);
+  const desktopLive = { waitMs: 2100, read: () => null, watch() { now += 1400; } };
+  await open({ desktopLive });
+  assert.deepEqual(waits, [1400]);
+  assert.deepEqual(calls, ['page', 'enter', 'delay', 'enter']);
+  now = 159000;
+  await open({ desktopLive });
+  assert.deepEqual(calls.slice(4), ['enter', 'delay', 'page', 'enter']);
+  now += 61000;
+  await open({ desktopLive });
+  assert.deepEqual(waits, [1400, 1500, 1500]);
+  assert.deepEqual(calls.slice(8), ['enter', 'delay', 'page', 'enter']);
+});
+
+for (const [name, response, expected] of [
+  ['开播', live, 'page'],
+  ['无播放地址', () => reply({ status: 2 }), 'DOUYIN_NO_STREAM'],
+  ['下播', () => reply({ status: 4 }), 'offline'],
+  ['限流', () => new Response('', { status: 429 }), 'DOUYIN_RATE_LIMIT'],
+  ['身份不符', () => reply({ status: 2, web_rid: 'other' }), 'ROOM_MISMATCH'],
+]) {
+  test('重试期间同房页面就绪，优先核对接口结果 · ' + name, async t => {
+    let ready = false;
+    const { calls, open } = await mockDouyin(t, n => {
+      if (n === 1) return new Response('');
+      ready = true;
+      return response();
+    });
+    const task = open({ desktopLive: { read: () => ready ? pageStream : null, watch() {} } });
+    if (expected === 'page') assert.equal((await task).streams[0].url, pageStream.flv_pull_url.HD1);
+    else if (expected === 'offline') assert.equal((await task).live, false);
+    else await assert.rejects(task, { code: expected });
+    assert.deepEqual(calls, retried);
+  });
+}
+
+test('桌面完整登录态首次直接请求，空白后在退避期间完成隔离握手', async t => {
+  const { saveAccount, removeAccount } = await import('../server/accounts.js');
+  await saveAccount('douyin', 'sessionid=fixture; ttwid=account');
+  t.after(() => removeAccount('douyin'));
+  const cookies = [];
+  let watching = false;
+  const { calls, open } = await mockDouyin(t, (n, opts) => {
+    cookies.push(opts.headers.Cookie);
+    return n === 1 ? new Response('') : live();
+  }, () => {
+    assert.ok(watching);
+    return new Response('', { headers: { 'Set-Cookie': 'ttwid=public' } });
+  });
+  const desktopLive = { read: () => null, watch() { watching = true; return () => { watching = false; }; } };
+  assert.ok((await open({ desktopLive })).live);
+  assert.deepEqual(calls, ['enter', 'delay', 'page', 'enter']);
+  assert.equal(watching, false);
+  assert.match(cookies[0], /ttwid=account/);
+  assert.equal(cookies[1], 'ttwid=public');
+});
+
+test('登录请求空白且页面在退避中就绪，握手返回限流仍停止并移除监听', async t => {
+  const { saveAccount, removeAccount } = await import('../server/accounts.js');
+  await saveAccount('douyin', 'sessionid=fixture; ttwid=account');
+  t.after(() => removeAccount('douyin'));
+  let ready = false, removed = false;
+  const { calls, open } = await mockDouyin(t, () => new Response(''), () => new Response('', { status: 429 }));
+  const desktopLive = { read: () => ready ? pageStream : null, watch(wake) {
+    ready = true;
+    wake();
+    return () => { removed = true; };
+  } };
+  await assert.rejects(open({ desktopLive }), { code: 'DOUYIN_RATE_LIMIT' });
+  assert.equal(removed, true);
+  assert.deepEqual(calls, ['enter', 'delay', 'page']);
 });
