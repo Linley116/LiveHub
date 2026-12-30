@@ -282,10 +282,12 @@ test('主窗口完全遮挡与最小化可交叠，失焦、暂停和有声播�
 test('预加载仅传递主视频静音播放的状态变化，零音量、结束和错误也处理', () => {
   const events = new EventEmitter();
   const reports = [];
+  const deferred = [];
   const ipcRenderer = { send: (...args) => reports.push(args) };
   const contextBridge = { exposeInMainWorld() {} };
   runInNewContext(readFileSync(new URL('../desktop/preload.cjs', import.meta.url), 'utf8'), {
     require: () => ({ ipcRenderer, contextBridge }), process,
+    setTimeout: fn => deferred.push(fn),
     document: { addEventListener: (type, fn, capture) => {
       assert.equal(capture, true);
       events.on(type, fn);
@@ -294,7 +296,7 @@ test('预加载仅传递主视频静音播放的状态变化，零音量、结�
   const target = { id: 'other', muted: true, volume: 1, paused: false };
   function emit(type, patch) {
     Object.assign(target, patch);
-    events.emit(type, { target });
+    events.emit(type, { type, target });
   }
   emit('play', {});
   emit('volumechange', { id: 'watchVideo', paused: true });
@@ -303,7 +305,14 @@ test('预加载仅传递主视频静音播放的状态变化，零音量、结�
   emit('volumechange', { volume: 0, muted: false });
   emit('volumechange', { volume: 0.5 });
   emit('volumechange', { volume: 0 });
+  // 最小化引发系统暂停，页面在同一事件内恢复，不应切换两次调度。
   emit('pause', { paused: true });
+  emit('play', { paused: false });
+  deferred.shift()();
+  assert.equal(reports.length, 3);
+  emit('pause', { paused: true });
+  deferred.shift()();
+  assert.equal(reports.at(-1)[1], false);
   emit('play', { paused: false });
   emit('ended', { ended: true });
   emit('play', { ended: false });

@@ -991,53 +991,55 @@ test('暂停、后台、手动切换、跨段缓冲、HLS 和离线不触发恢�
   }
 });
 
-test('虎牙桌面静音起播等可播后对齐一次刷新，超时或切台不重复播放', async () => {
-  for (const mode of ['frame', 'timeout', 'abort', 'no-canplay']) {
-    const f = createFixture({ isDesktop: true });
-    const { video, state, env } = f;
-    state.currentRoom = { platform: 'huya' };
-    const ctrl = new AbortController();
-    let callback, starts = 0;
-    env.requestAnimationFrame = fn => { callback = fn; return 1; };
-    env.cancelAnimationFrame = () => {};
-    Object.assign(video, { autoplay: true, paused: true, readyState: 0 });
-    const info = env.alignHuyaStart(video, ctrl.signal, () => starts++);
-    assert.equal(video.autoplay, false);
-    info();
-    if (mode !== 'no-canplay') {
-      video.readyState = 3;
-      video.dispatchEvent(new Event('canplay'));
+for (const platform of ['huya', 'bilibili']) {
+  test(`${platform} 桌面 FLV 静音起播等可播后对齐一次刷新，超时或切台不重复播放`, async () => {
+    for (const mode of ['frame', 'timeout', 'abort', 'no-canplay']) {
+      const f = createFixture({ isDesktop: true });
+      const { video, state, env } = f;
+      state.currentRoom = { platform };
+      const ctrl = new AbortController();
+      let callback, starts = 0;
+      env.requestAnimationFrame = fn => { callback = fn; return 1; };
+      env.cancelAnimationFrame = () => {};
+      Object.assign(video, { autoplay: true, paused: true, readyState: 0 });
+      const info = env.alignDesktopFlvStart(video, ctrl.signal, () => starts++);
+      assert.equal(video.autoplay, false);
       info();
-    }
-    assert.equal(starts, 0);
-    if (mode === 'abort') ctrl.abort();
-    if (mode === 'frame') {
-      callback();
-      assert.equal(starts, 1);
-    } else {
-      await f.advanceBy(mode === 'no-canplay' ? 500 : 50);
+      if (mode !== 'no-canplay') {
+        video.readyState = 3;
+        video.dispatchEvent(new Event('canplay'));
+        info();
+      }
+      assert.equal(starts, 0);
+      if (mode === 'abort') ctrl.abort();
+      if (mode === 'frame') {
+        callback();
+        assert.equal(starts, 1);
+      } else {
+        await f.advanceBy(mode === 'no-canplay' ? 500 : 50);
+        assert.equal(starts, mode === 'abort' ? 0 : 1);
+      }
+      callback?.();
+      video.dispatchEvent(new Event('canplay'));
+      await f.advanceBy(1000);
       assert.equal(starts, mode === 'abort' ? 0 : 1);
+      ctrl.abort();
+      assert.equal(video.autoplay, true);
     }
-    callback?.();
-    video.dispatchEvent(new Event('canplay'));
-    await f.advanceBy(1000);
-    assert.equal(starts, mode === 'abort' ? 0 : 1);
-    ctrl.abort();
-    assert.equal(video.autoplay, true);
-  }
-});
+  });
 
-test('非桌面、其他平台、有声或后台起播沿用原路径', () => {
-  for (const mode of ['web', 'other', 'sound', 'hidden']) {
-    const f = createFixture({ isDesktop: mode !== 'web' });
-    f.state.currentRoom = { platform: mode === 'other' ? 'douyu' : 'huya' };
-    f.video.muted = mode !== 'sound';
-    f.env.document.hidden = mode === 'hidden';
-    f.env.cancelAnimationFrame = () => {};
-    const ready = () => {};
-    assert.equal(f.env.alignHuyaStart(f.video, new AbortController().signal, ready), ready);
-  }
-});
+  test(`${platform} 非桌面、其他平台、有声或后台起播沿用原路径`, () => {
+    for (const mode of ['web', 'other', 'sound', 'hidden']) {
+      const f = createFixture({ isDesktop: mode !== 'web' });
+      f.state.currentRoom = { platform: mode === 'other' ? 'douyu' : platform };
+      f.video.muted = mode !== 'sound';
+      f.env.document.hidden = mode === 'hidden';
+      f.env.cancelAnimationFrame = () => {};
+      const ready = () => {};
+      assert.equal(f.env.alignDesktopFlvStart(f.video, new AbortController().signal, ready), ready);
+    }
+  });
+}
 
 test('虎牙等首个刷新期间用户暂停或离开，不被迟到的媒体事件拉起', async () => {
   for (const leave of [false, true]) {
@@ -1144,4 +1146,80 @@ test('已确认网络恢复时提前取流，同房间只唤醒一次，暂停�
     await f.advanceBy(50);
     assert.equal(f.resolveCalls().length, ['retry','exhausted'].includes(phase) ? 1 : 0, phase);
   }
+});
+
+test('长时间观看时两次分散短停顿造成持续积压，稳定后只追回实际损失', async () => {
+  const f = lagFixture();
+  await f.wait(1000);
+  f.depth = 6;
+  await f.play(82);
+  assert.equal(f.video.currentTime, 92);
+  await f.wait(1000);
+  f.depth = 7;
+  await f.play(15);
+  assert.equal(f.video.currentTime, 109);
+  f.depth = 5;
+  await f.play(20);
+  assert.equal(f.video.currentTime, 129);
+});
+
+test('第一次短停顿后多余缓冲已耗尽，后一次不补追之前的时间', async () => {
+  const f = lagFixture();
+  await f.wait(1000);
+  f.depth = 6;
+  await f.play(70);
+  f.depth = 5;
+  await f.play(12);
+  await f.wait(1000);
+  f.depth = 7;
+  await f.play(15);
+  assert.equal(f.video.currentTime, 107);
+});
+
+test('暂停、切台、隐藏、时钟断层和过期都会清除短等待，HLS 不参与', async () => {
+  for (const interrupt of [
+    f => { f.player.userPaused = true; f.env.tunePlaybackRate(); f.player.userPaused = false; },
+    f => { f.player.playSeq++; },
+    f => { f.env.document.hidden = true; f.env.handlePlaybackVisibility(); f.env.document.hidden = false; },
+    f => { f.env.checkPlaybackStall(f.video, 90000); },
+    f => { f.player.hls = {}; f.env.tunePlaybackRate(); f.player.hls = null; },
+    f => f.advanceBy(300001),
+  ]) {
+    const f = lagFixture();
+    await f.wait(1000);
+    f.depth = 6;
+    await f.play(20);
+    assert.equal(f.player.stallState.partialWait.seconds, 1);
+    await interrupt(f);
+    await f.play(16);
+    assert.equal(f.player.stallState.partialWait, null);
+    await f.wait(1000);
+    f.depth = 7;
+    await f.play(18);
+    assert.equal(f.video.currentTime, 64);
+  }
+});
+
+test('长时稳定播放的自然预载波动不触发追帧', async () => {
+  const f = lagFixture();
+  for (let i = 0; i < 7200; i++) {
+    f.depth = 6 + 2 * Math.sin(i / 8);
+    await f.play(1);
+  }
+  assert.equal(f.video.currentTime, 7210);
+  assert.equal(f.player.stallState.depths.length, 15);
+});
+
+test('斗鱼短停顿恢复时恰逢缓冲低谷，后续连续余量仍能佐证实际损失', async () => {
+  const f = lagFixture(3.6);
+  await f.wait(1026);
+  f.depth = 4.47;
+  await f.play(20);
+  f.depth = 4.72;
+  await f.play(62);
+  await f.wait(970);
+  f.depth = 5.68;
+  await f.play(15);
+  // 真实损失约 2 秒，四秒保护线只允许前移 1.68 秒。
+  assert.ok(Math.abs(f.video.currentTime - 108.68) < 0.001);
 });
