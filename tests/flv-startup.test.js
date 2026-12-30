@@ -57,7 +57,7 @@ test('配置不全、非关键帧起播、时间跳变、编码改变均放弃�
   ]) assert.equal(prefix(tags), -1);
 });
 
-async function exercise(t, run) {
+async function exercise(t, run, platform = 'huya') {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 100000 });
   const writes = [];
   let feed, cancelled = false;
@@ -69,7 +69,7 @@ async function exercise(t, run) {
     get() {}, set() {}, status() {}, end() {},
     write(b) { writes.push(b); return !this.block; },
   });
-  const req = { headers: {}, query: { p: 'huya', u: 'https://test.huya.com/demo.flv' } };
+  const req = { headers: {}, query: { p: platform, u: 'https://test.huya.com/demo.flv' } };
   const task = proxyHandler(req, res);
   const tick = async ms => {
     await new Promise(resolve => setImmediate(resolve));
@@ -135,4 +135,20 @@ test('退出时仍有未到期的尾部，取消上游且不在后台补写', as
     assert.equal(writes.length, size);
     assert.equal(res.listenerCount('drain'), 0);
   });
+});
+
+test('抖音双轨满两秒才放行前 1.5 秒，其余仍等满 800 ms', async t => {
+  await exercise(t, async ({ tick, writes, send }) => {
+    const input = [...config, ...media.slice(0, 102)];
+    send(input.slice(0, -1));
+    await tick(50);
+    assert.equal(writes.length, 0);
+    send(input.slice(-1));
+    await tick(25);
+    assert.deepEqual(writes, input.slice(0, config.length + 38 * 2));
+    await tick(725);
+    assert.deepEqual(writes, input.slice(0, -1));
+    await tick(50);
+    assert.deepEqual(writes, input);
+  }, 'douyin');
 });

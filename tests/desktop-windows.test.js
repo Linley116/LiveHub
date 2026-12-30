@@ -320,3 +320,50 @@ test('桌面服务桥接同房间的早到播放结果、监听和失效检查',
   const bridge = env.desktopPlaybackBridge(shadow);
   for (const name of names) assert.equal(bridge[name], shadow[name], name);
 });
+
+test('macOS 全屏过渡忽略瞬时遮挡，真实最小化优先，恢复正常后台调度', () => {
+  const code = readFileSync(new URL('../desktop/minimized-playback.cjs', import.meta.url), 'utf8');
+  const timers = new Set();
+  const attach = runInNewContext(code + '\nbindMinimizedPlayback', {
+    process: { platform: 'darwin' }, module: {},
+    setTimeout(fn) { timers.add(fn); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
+  });
+  const win = new EventEmitter();
+  const notices = [], throttle = [];
+  const wc = win.webContents = Object.assign(new EventEmitter(), {
+    ipc: new EventEmitter(), isDestroyed: () => false,
+    send: (_, value) => notices.push(value),
+    setBackgroundThrottling: value => throttle.push(value),
+  });
+  attach(win);
+  const expire = () => {
+    assert.equal(timers.size, 1);
+    const [fn] = timers;
+    timers.delete(fn);
+    fn();
+  };
+  win.emit('enter-html-full-screen');
+  win.emit('hide');
+  win.emit('show');
+  win.emit('leave-html-full-screen');
+  expire();
+  assert.deepEqual(notices, []);
+  assert.deepEqual(throttle, [false, true]);
+  win.emit('enter-html-full-screen');
+  win.emit('hide');
+  expire();
+  assert.deepEqual(notices, [true]);
+  win.emit('show');
+  win.emit('leave-html-full-screen');
+  win.emit('minimize');
+  assert.deepEqual(notices, [true, false, true]);
+  assert.equal(throttle.at(-1), true);
+  wc.emit('did-navigate');
+  assert.equal(timers.size, 0);
+  win.emit('restore');
+  win.emit('enter-html-full-screen');
+  wc.emit('render-process-gone');
+  assert.equal(timers.size, 0);
+  assert.equal(throttle.at(-1), true);
+});

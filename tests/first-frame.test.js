@@ -1096,3 +1096,71 @@ test('分段掉帧包括起播瞬间，合并回调单列，换源和不可用�
   assert.equal(report(1400).qualityWindow, null);
   f.stopStallProbe();
 });
+
+test('Mac 退出全屏在窗口恢复后解除原布局，缺少 resize 时也会恢复', async () => {
+  const f = createFixture();
+  const { window, document } = f.env;
+  Object.assign(window, { innerWidth: 1250, innerHeight: 760, livehub: { platform: 'darwin' } });
+  const events = new EventTarget();
+  document.addEventListener = events.addEventListener.bind(events);
+  const shell = f.getNode('.hub-shell');
+  const stage = f.getNode('#watchPlayer');
+  stage.requestFullscreen = async () => { document.fullscreenElement = stage; };
+  f.env.hijackVideoFullscreen();
+  for (const resize of [true, false]) {
+    window.innerWidth = 1250;
+    f.env.enterFullscreen();
+    window.innerWidth = 1470;
+    events.dispatchEvent(new Event('fullscreenchange'));
+    assert.equal(shell.style.width, '1250px');
+    document.fullscreenElement = null;
+    events.dispatchEvent(new Event('fullscreenchange'));
+    assert.equal(shell.style.height, '760px');
+    if (resize) {
+      window.innerWidth = 1250;
+      window.dispatchEvent(new Event('resize'));
+    } else await f.advanceBy(900);
+    assert.equal(shell.style.width, '');
+    assert.equal(shell.style.height, '');
+  }
+});
+
+test('播放偏好预读和首次进房共用一次请求，预读失败后仍能取回用户偏好', async () => {
+  for (const fail of [false, true]) {
+    const { env } = createFixture();
+    let calls = 0;
+    env.fetch = async url => {
+      assert.equal(url, '/api/prefs');
+      if (++calls === 1 && fail) throw new Error('offline');
+      return Response.json({ sample: { volume: 0.2 } });
+    };
+    const preload = env.loadRoomPrefs({ preload: true });
+    const [first, second] = await Promise.all([env.loadRoomPrefs(), env.loadRoomPrefs()]);
+    assert.equal(first.sample.volume, 0.2);
+    assert.equal(first, second);
+    assert.equal(await preload, fail ? null : first);
+    assert.equal(calls, fail ? 2 : 1);
+  }
+});
+
+test('桌面抖音进房先启动本地 FLV 引擎，预读失败不阻塞取流或实际 HLS 播放', async () => {
+  const calls = [];
+  const f = createFixture({
+    onFetch: async () => {
+      calls.push('resolve');
+      return jsonResponse({ live: true, streams: [{ type: 'hls', url: '/room.m3u8' }] });
+    },
+  });
+  f.win.livehub = {};
+  f.env.loadEngine = async type => {
+    calls.push(type);
+    if (type === 'flv') throw new Error('preload failed');
+  };
+  const players = installFakeHls(f.env);
+  const room = { platform: 'douyin', roomId: '42', key: 'douyin:42', live: true };
+  f.setRooms([room]);
+  await f.enterWatchRoom(room);
+  await f.flush();
+  assert.deepEqual(calls, ['flv', 'resolve', 'hls']);
+  assert.equal(players.length, 1);
+});
