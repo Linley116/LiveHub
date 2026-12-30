@@ -3,8 +3,14 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 // 只上报主播放器的静音播放状态，不向页面开放调度控制权限。
 let silentPlayback = false;
-function syncSilentPlayback({ target: video }) {
+function syncSilentPlayback({ target: video, type }) {
   if (video.id !== 'watchVideo') return;
+  // 捕获阶段早于页面的暂停处理。等本次事件分发结束，避免瞬时续播时
+  // 先收回后台调度再立刻启用，导致 Chromium 重复暂停。
+  if (type === 'pause' && silentPlayback && video.paused) {
+    setTimeout(() => syncSilentPlayback({ target: video }), 0);
+    return;
+  }
   const active = !video.paused && !video.ended && !video.error &&
     (video.muted || video.volume === 0);
   if (active === silentPlayback) return;

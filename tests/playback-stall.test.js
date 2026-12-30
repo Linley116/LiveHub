@@ -1025,7 +1025,7 @@ test('13.3 旧房间与已退出房间的延迟 NotAllowedError 不会影响新�
   assert.equal(f.player.autoplayBlocked, false);
 });
 
-async function createRecoveryFixture(hasRvfc) {
+async function createRecoveryFixture(hasRvfc, platform = 'huya') {
   const f = createFixture({
     hasRvfc,
     onFetch: async url => url.startsWith('/api/resolve')
@@ -1033,7 +1033,7 @@ async function createRecoveryFixture(hasRvfc) {
       : jsonResponse({}),
   });
   installFakeFlv(f.env);
-  await f.enterWatchRoom(makeRoom());
+  await f.enterWatchRoom(makeRoom(platform));
   await f.flush();
   return f;
 }
@@ -1280,4 +1280,125 @@ test('全屏短暂遮挡同时触发桌面和网页隐藏时保留弹幕，长�
   assert.equal(cleared, 2);
   await f.advanceBy(2000);
   assert.equal(cleared, 2);
+});
+
+test('桌面静音最小化的系统暂停立即续播，每次隐藏最多尝试一次，尊重用户暂停', async () => {
+  for (const mode of ['pause-first', 'hide-first', 'user', 'blocked', 'seeking', 'sound', 'offline', 'ended']) {
+    let minimize;
+    const f = createFixture({
+      livehub: { onMinimized(fn) { minimize = fn; } },
+      onFetch: async url => jsonResponse(url.startsWith('/api/resolve')
+        ? { live: true, streams: [{ type: 'flv', url: '/mock.flv' }] } : {}),
+    });
+    installFakeFlv(f.env);
+    await f.enterWatchRoom(makeRoom());
+    await f.flush();
+    f.emitFrame();
+    await f.advanceBy(500);
+    f.player.phase = 'playing';
+    const v = f.video;
+    Object.assign(v, { paused: false, muted: mode !== 'sound', readyState: 4, currentTime: 12 });
+    const calls = v.playCalls;
+    if (mode === 'user') f.player.userPaused = true;
+    if (mode === 'blocked') f.player.autoplayBlocked = true;
+    if (mode === 'offline') f.nav.onLine = false;
+    if (mode === 'seeking') v.seeking = true;
+    if (mode === 'ended') v.ended = true;
+    if (mode !== 'pause-first') minimize(true);
+    v.paused = true;
+    v.dispatchEvent(new Event('pause'));
+    if (mode === 'pause-first') minimize(true);
+    const resume = mode.endsWith('first');
+    assert.equal(v.playCalls, calls + Number(resume), mode);
+    v.paused = true;
+    v.dispatchEvent(new Event('pause'));
+    assert.equal(v.playCalls, calls + Number(resume), mode);
+    f.stopWatchRoom();
+  }
+});
+
+test('抖音低帧率恢复后，持续出帧且播放时间同步推进才清除退避', async () => {
+  for (const mode of ['stable', 'skipped', 'frozen', 'gaps', 'jump', 'short', 'waiting', 'other', 'long']) {
+    const f = await createRecoveryFixture(true, mode === 'other' ? 'huya' : 'douyin');
+    await f.advanceBy(26_000);
+    assert.equal(f.player.reconnectAttempt, 1);
+    Object.assign(f.video, { readyState: 4, paused: false });
+    f.video.dispatchEvent(new Event('playing'));
+    f.emitFrame();
+    const intervals = {
+      gaps: [3000, 500, 3500, 2500],
+      skipped: [2000, 2000, 4000, 2000],
+      long: [2000, 2000, 6000, 2000],
+    }[mode] || [3000, 3000, 3000, 3000];
+    for (const ms of intervals) {
+      await f.advanceBy(ms, { onTick: dt => {
+        if (mode !== 'frozen') f.video.currentTime += dt / 1000;
+      } });
+      if (mode === 'waiting' && f.video.currentTime === 6) f.env.onPlaybackStarved();
+      if (mode === 'jump') f.video.currentTime += 2;
+      if (mode === 'short' && f.video.currentTime >= 9) break;
+      f.emitFrame();
+    }
+    assert.equal(f.player.reconnectAttempt, ['stable', 'skipped'].includes(mode) ? 0 : 1, mode);
+    assert.equal(f.resolveCalls().length, 3, mode);
+    f.stopWatchRoom();
+  }
+});
+
+test('抖音最小化、画面停滞与自动重连均保留当前路由，只有返回目录才拆流', async () => {
+  let minimize;
+  const f = createFixture({
+    livehub: { onMinimized(fn) { minimize = fn; } },
+    onFetch: async url => jsonResponse(url.startsWith('/api/resolve')
+      ? { live: true, streams: [{ type: 'flv', url: '/mock.flv' }] } : {}),
+  });
+  installFakeFlv(f.env);
+  const room = makeRoom('douyin');
+  f.state.rooms = [room];
+  const hash = '#/room/' + encodeURIComponent(room.key);
+  f.env.location.hash = hash;
+  await f.env.handleRoute();
+  await f.flush();
+  Object.assign(f.video, { muted: true, paused: false, readyState: 4 });
+  f.video.dispatchEvent(new Event('playing'));
+  f.emitFrame();
+  minimize(true);
+  await f.advanceBy(15_000);
+  minimize(false);
+  await f.advanceBy(14_000);
+  assert.ok(f.resolveCalls().length > 1);
+  assert.equal(f.env.location.hash, hash);
+  assert.equal(f.state.currentRoom.key, room.key);
+  assert.notEqual(f.player.phase, 'idle');
+  const before = f.player.playSeq;
+  f.env.location.hash = '#/';
+  await f.env.handleRoute();
+  assert.equal(f.player.phase, 'idle');
+  assert.equal(f.player.playSeq, before + 2);
+  assert.equal(f.state.currentRoom, null);
+});
+
+test('恢复窗口后迟到的后台帧不算新画面，也不能延后停帧保护', async () => {
+  const f = await createRecoveryFixture(true);
+  Object.assign(f.video, { readyState: 4, paused: false });
+  f.emitFrame();
+  setHidden(f, true);
+  await f.advanceBy(20000);
+  setHidden(f, false);
+  const st = f.player.stallState;
+  const restoredAt = st.lastFrameAt;
+  await f.advanceBy(300);
+  const callbacks = [...f.frames.values()];
+  f.frames.clear();
+  for (const fn of callbacks) fn(f.now(), { presentationTime: restoredAt - 9500, presentedFrames: 620 });
+  assert.equal(st.lastFrameAt, restoredAt);
+  assert.equal(f.player.frameStats.last, 0);
+  assert.equal(f.frames.size, 1);
+  await f.advanceBy(40);
+  f.emitFrame();
+  assert.equal(st.lastFrameAt, f.now());
+  assert.equal(f.player.frameStats.frames, 0);
+  assert.equal(f.frames.size, 1);
+  f.stopWatchRoom();
+  assert.equal(f.frames.size, 0);
 });

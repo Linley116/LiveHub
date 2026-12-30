@@ -2380,15 +2380,33 @@ function trackMinimizedPlayback(minimized) {
   }
 }
 
+// Chromium 可能在最小化通知前后暂停静音视频。不要等下一次 2.5 秒看门狗，
+// 也不在反复收到 pause 时循环调用 play。真正的暂停和拆流仍由原控制逻辑处理。
+function resumeMinimizedPlayback() {
+  const st = player.stallState;
+  if (!desktopMinimized || !st || st.resumeTried || st.signal.aborted ||
+      st.roomKey !== state.currentRoom?.key || player.phase !== 'playing' ||
+      player.userPaused || player.autoplayBlocked || player.needsReconnect ||
+      player.clearing || player.resolving || player.retryTimer || isBrowserOffline()) return;
+  const v = st.video;
+  if (!v.paused || v.ended || v.error || v.seeking || v.readyState < 3 ||
+      (!v.muted && v.volume > 0)) return;
+  st.resumeTried = true;
+  v.play().catch(() => {});
+}
+
 function bindPlaybackRecovery() {
   window.livehub?.onMinimized?.(minimized => {
     if (desktopMinimized === minimized) return;
     desktopMinimized = minimized;
     trackMinimizedPlayback(minimized);
+    if (minimized) resumeMinimizedPlayback();
+    else if (player.stallState) player.stallState.resumeTried = false;
     handlePlaybackVisibility();
     if (minimized) flushAllRoomPrefs();
     scheduleCatalogRecovery(true);
   });
+  $('#watchVideo').addEventListener('pause', resumeMinimizedPlayback);
   window.addEventListener('offline', handleNetworkOffline);
   window.addEventListener('online', handleNetworkOnline);
   if (typeof document?.addEventListener === 'function') {
@@ -2572,6 +2590,7 @@ function resetStallWindow(now = monotonicNow()) {
   st.recoveryStartAt = null;
   st.recoveryStartTime = currentTime;
   st.recoveryFrames = 0;
+  st.sparseRecovery = null;
   const qf = readRenderedVideoFrames(st.video);
   if (qf !== null) st.lastQualityFrames = qf;
 }
@@ -2589,8 +2608,29 @@ function handlePlaybackVisibility() {
     st.wasHidden = false;
     resetStallWindow();
   }
-  if (probeActive) resumeVisualProbes();
+  if (probeActive) resumeVisualProbes(monotonicNow());
   player.deferredRetry?.();
+}
+
+// 稀疏画面可能几秒才有一帧。仅在重连后用连续四段真实出帧间隔
+// 验证恢复，要求媒体时间同步前进。零星补帧、音频独走或跳播都不算。
+function sustainedSparsePlayback(st, gap, time) {
+  const prev = st.sparseRecovery;
+  if (!st.hasFrameApi || state.currentRoom?.platform !== 'douyin' || !player.flv || st.video.readyState < 3 ||
+      st.video.paused || st.video.seeking || st.video.playbackRate !== 1) {
+    st.sparseRecovery = null;
+    return false;
+  }
+  // 2 秒一帧的流漏呈现一帧可产生约 4 秒间隔，另留半秒采样余量。
+  if (!prev || gap <= STALL_RECOVERY_MAX_GAP_MS || gap > 4500 ||
+      Math.abs((time - prev.time) * 1000 - gap) > 350) {
+    const sample = st.sparseRecovery ??= {};
+    sample.time = time;
+    sample.intervals = 0;
+    return false;
+  }
+  prev.time = time;
+  return ++prev.intervals >= 4;
 }
 
 function markPlaybackHealthy(st, now = monotonicNow()) {
@@ -2617,7 +2657,8 @@ function markPlaybackHealthy(st, now = monotonicNow()) {
     st.recoveryFrames >= STALL_RECOVERY_FRAMES &&
     now - st.recoveryStartAt >= STALL_RECOVERY_MS &&
     currentTime - st.recoveryStartTime >= STALL_RECOVERY_ADVANCE_S;
-  if (sustained) {
+  if (sustained || sustainedSparsePlayback(st, frameGap, currentTime)) {
+    st.sparseRecovery = null;
     player.reconnectAttempt = 0;
     player.awaitingHealthyPlay = false;
     player.stallRetry = false;
@@ -2734,10 +2775,10 @@ function startStallProbe() {
   resumeVisualProbes();
 }
 
-function resumeVisualProbes() {
+function resumeVisualProbes(visibleSince = 0) {
   if (diagTimer != null || isDocumentHidden()) return;
   diagTimer = setInterval(samplePlayback, DIAG_SAMPLE_MS);
-  startFrameProbe();
+  startFrameProbe(visibleSince);
   // 每 60 秒记一条「一切正常」的快照：万一用户说卡但我们没抓到事件，
   // 也能从这些快照看出缓冲是一直很薄还是偶发见底
   diagPeriodic = setInterval(() => reportEvent('periodic'), 60_000);
@@ -2748,7 +2789,7 @@ function resumeVisualProbes() {
  * 而「卡一下」经常只有 100~300ms（掉几帧）。requestVideoFrameCallback
  * 回调可能合并多次提交，按 presentedFrames 增量计数，回调间隔单独记录。
  */
-function startFrameProbe() {
+function startFrameProbe(visibleSince = 0) {
   const video = $('#watchVideo');
   const st = { since: Date.now(), frames: 0, merged: 0, over100: 0, over200: 0, maxGap: 0, last: 0 };
   player.frameStats = st;
@@ -2756,6 +2797,13 @@ function startFrameProbe() {
   if (!video?.requestVideoFrameCallback) return;
   const onFrame = (now, metadata) => {
     if (player.frameStats !== st) return;
+    // macOS 恢复窗口后可能先交付后台已提交的旧帧。回调到达不代表
+    // 画面已恢复。只用本次可见期间提交的帧建立基线和更新停帧保护。
+    if (!st.last && visibleSince && Number.isFinite(metadata?.presentationTime) &&
+        metadata.presentationTime < visibleSince) {
+      diagFrameId = video.requestVideoFrameCallback(onFrame);
+      return;
+    }
     const presented = metadata?.presentedFrames;
     if (st.last) {
       const gap = now - st.last;
@@ -2930,8 +2978,10 @@ function reportEvent(kind, extra = {}) {
 // 用户的原则是「第一优先不卡」，所以不加确认，直接降并提示一次。
 const STARVE_WINDOW = 45_000;
 const STARVE_LIMIT = 3;
+const PARTIAL_WAIT_TTL = 5 * 60_000; // 短停顿仅在同次连续观看内合并，最多保留五分钟
 
 function onPlaybackStarved() {
+  if (player.stallState) player.stallState.sparseRecovery = null;
   const video = $('#watchVideo');
   if (!state.currentRoom || !video) return;
   // 跳转自身也会触发 waiting，不计入弱网降档，也不开启下一轮追帧。
@@ -2943,10 +2993,17 @@ function onPlaybackStarved() {
 
   const st = player.stallState;
   if (st && canTrackLag(st, video) && st.depths?.length >= 3) {
+    // 分散的短等待也会累积。只合并同一播放中仍有多余缓冲的部分，
+    // 不把两次等待之间的正常播放时间计为损失。
+    const partial = st.partialWait;
+    const now = monotonicNow();
+    const reserve = Math.max(4, ...st.depths);
+    const carry = partial && partial.seq === player.playSeq && now - partial.at < PARTIAL_WAIT_TTL
+      ? Math.min(partial.seconds, Math.max(0, reserve - partial.reserve)) : 0;
+    st.partialWait = null;
     // 冻结断流前的缓冲基准，避免恢复后的积压反过来抬高基准。
     st.lag ??= {
-      now: monotonicNow(), time: video.currentTime, seq: player.playSeq,
-      reserve: Math.max(4, ...st.depths),
+      now, time: video.currentTime, seq: player.playSeq, carry, reserve: reserve - carry,
     };
     st.lag.playingAt = null;
     st.lag.steady = null;
@@ -2973,6 +3030,7 @@ function resetRecoveredLag() {
   if (!st) return;
   st.lag = null;
   st.depths = null;
+  st.partialWait = null;
 }
 
 function onPlaybackRecovered() {
@@ -2987,6 +3045,13 @@ function trackRecoveredLag(video, depth) {
   if (!canTrackLag(st, video)) return resetRecoveredLag();
   const lag = st.lag;
   if (!lag) {
+    const partial = st.partialWait;
+    if (partial) {
+      if (depth > partial.reserve) partial.low = 0;
+      else partial.low++;
+      if (partial.seq !== player.playSeq || monotonicNow() - partial.at >= PARTIAL_WAIT_TTL ||
+          partial.low >= 8) st.partialWait = null;
+    }
     if (depth > 0 && Number.isFinite(depth) && video.readyState >= 3) {
       const depths = st.depths ??= [];
       depths.push(depth);
@@ -2999,7 +3064,9 @@ function trackRecoveredLag(video, depth) {
   if (lag.playingAt == null) return;
   // 若又在消耗缓冲或中间有断点，先保播放。短期内再次 waiting 会重新计时。
   const time = video.currentTime;
-  if (video.readyState < 3 || depth < lag.reserve + 1.5 || !Number.isFinite(depth) ||
+  const lost = (now - lag.now) / 1000 - (time - lag.time) + lag.carry;
+  if (video.readyState < 3 || depth <= lag.reserve || !Number.isFinite(depth) ||
+      (lost >= 1.5 && depth < lag.reserve + 1.5) ||
       !video.buffered.length || video.buffered.start(video.buffered.length - 1) > time) {
     lag.steady = null;
     return;
@@ -3012,10 +3079,19 @@ function trackRecoveredLag(video, depth) {
   }
   Object.assign(prev, { now, time, depth });
   if (now - lag.playingAt < 15000 || now - prev.since < 3000) return;
-  const lost = (now - lag.now) / 1000 - (time - lag.time);
   const advance = Math.min(lost, depth - lag.reserve);
+  if (advance < 1.5) {
+    st.lag = null;
+    st.depths = [depth];
+    // 记录媒体时钟的损失上限。下次等待时再用最近的缓冲样本限幅，
+    // 避免恰好在分片到达前采样，把这一次的低谷永久当作上限。
+    if (lost >= 0.25) {
+      st.partialWait = { at: now, seq: lag.seq, seconds: lost, reserve: lag.reserve, low: 0 };
+    }
+    return;
+  }
   resetRecoveredLag();
-  if (advance < 1.5 || time <= lag.time) return;
+  if (time <= lag.time) return;
   st.ignoreWaitUntil = now + 1000;
   video.currentTime = time + advance;
   player.lastTime = video.currentTime;
@@ -3234,10 +3310,10 @@ function flvLoaderFor(engineSignal, onProcessingError) {
   };
 }
 
-// 虎牙桌面端静音起播先等可播，再对齐窗口刷新。遮挡或未收到
+// 虎牙、B 站桌面端 FLV 静音起播先等可播，再对齐窗口刷新。遮挡或未收到
 // canplay 时仍按有界等待启动，避免在后台依赖 rAF。
-function alignHuyaStart(video, signal, ready) {
-  if (!IS_DESKTOP || state.currentRoom?.platform !== 'huya' || !video.muted ||
+function alignDesktopFlvStart(video, signal, ready) {
+  if (!IS_DESKTOP || !['huya', 'bilibili'].includes(state.currentRoom?.platform) || !video.muted ||
       isDocumentHidden() || typeof cancelAnimationFrame !== 'function') return ready;
 
   const autoplay = video.autoplay;
@@ -3415,7 +3491,7 @@ function attachStream(stream, video, signal) {
       liveBufferLatencyChasing: false,
     });
     player.flv = flv;
-    flv.on(mpegts.Events.MEDIA_INFO, alignHuyaStart(video, signal, ready));
+    flv.on(mpegts.Events.MEDIA_INFO, alignDesktopFlvStart(video, signal, ready));
     flv.on(mpegts.Events.ERROR, (errorType, errorDetail) => {
       if (signal.aborted || player.userPaused) return;
       const networkType = mpegts.ErrorTypes?.NETWORK_ERROR || 'NetworkError';
