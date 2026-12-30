@@ -18,7 +18,7 @@ window.hubMotion = (() => {
   }
   reduced.addEventListener('change', () => {
     stop();
-    document.getElementById('danmakuOverlay')?.replaceChildren();
+    window.clearDanmakuOverlay?.();
   });
   document.addEventListener('visibilitychange', stop);
   window.addEventListener('resize', stop);

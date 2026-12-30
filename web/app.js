@@ -1070,7 +1070,7 @@ function stopWatchRoom() {
   player.quality = '';
   player.qualityMode = 'remote';
   state.currentRoom = null;
-  $('#danmakuOverlay').replaceChildren();
+  clearDanmakuOverlay();
   $('#searchInput').value = state.query;
   $('#catalog').hidden = false;
   $('#watchPage').hidden = true;
@@ -1154,7 +1154,7 @@ async function enterWatchRoom(room, routeMeta = null) {
   updateText($('#watchTitle'), roomName(room));
   updateText($('#watchAnchor'), [creatorName(room), room.area].filter(Boolean).join(' · '));
   setWatchAvatar(room);
-  $('#danmakuOverlay').replaceChildren();
+  clearDanmakuOverlay();
   $('#danmakuOverlay').classList.remove('is-visible');
   $('#toggleOverlay').disabled = true;
   setDanmakuOverlay(false);
@@ -1258,6 +1258,28 @@ const SEND_COOLDOWN_MS = 3000;
 
 // 沿用原有上屏容量，满屏后不缓存待播消息。
 const MAX_OVERLAY_NODES = 41;
+const danmakuFlights = createDanmakuFlights();
+let overlayHideTimer = null;
+
+function clearDanmakuOverlay() {
+  clearTimeout(overlayHideTimer);
+  overlayHideTimer = null;
+  danmakuFlights.reset();
+  $('#danmakuOverlay')?.replaceChildren();
+}
+
+// 切换 macOS 全屏 Space 会短暂触发 visibilitychange。仅延后销毁在途文字，
+// 后台停止接收上屏消息和暂停诊断的时机不变。桌面端也会把遮挡报告为最小化，统一等待 1.5 秒；切台和关闭立即清理。
+function syncOverlayVisibility() {
+  clearTimeout(overlayHideTimer);
+  overlayHideTimer = null;
+  if (!isDocumentHidden() || !$('#danmakuOverlay')?.childElementCount) return;
+  overlayHideTimer = setTimeout(() => {
+    overlayHideTimer = null;
+    if (isDocumentHidden()) clearDanmakuOverlay();
+  }, 1500);
+}
+
 const SELF_ECHO_MS = 10_000;
 
 function startDanmaku(room) {
@@ -1284,7 +1306,7 @@ function startDanmaku(room) {
   source.addEventListener('message', (event) => {
     if (danmaku.source !== source || !player.overlay || isDocumentHidden()) return;
     // 满屏时仍需消费刚发送的回声，避免恢复空位后误吞同名消息。
-    if (overlay.childElementCount >= MAX_OVERLAY_NODES) {
+    if (overlay.childElementCount >= MAX_OVERLAY_NODES || danmakuFlights.busy()) {
       const last = danmaku.selfSent.at(-1);
       if (!last || Date.now() - last.at >= SELF_ECHO_MS) return;
     }
@@ -1305,7 +1327,7 @@ function stopDanmaku() {
   danmaku.selfSent = [];
   danmaku.restricted = null;
   clearTimeout(danmaku.cooldownTimer);
-  $('#danmakuOverlay')?.replaceChildren();
+  clearDanmakuOverlay();
   danmaku.sending = false;
 }
 
@@ -1469,7 +1491,7 @@ async function submitDanmaku() {
     // 发送失败：把占位那条和去重记录一起撤掉，别留下幽灵弹幕；
     // 输入框里没有新内容时把刚才那句话还回去，方便直接重试
     if (danmaku.source !== source) return;
-    optimistic?.remove();
+    if (optimistic) danmakuFlights.remove(optimistic);
     danmaku.selfSent = danmaku.selfSent.filter((item) => item !== record);
     // 发言门槛（粉丝牌/等级/禁言…）：记住它，之后的输入框直接显示原因，不再让你白试。
     // 服务端直发（B 站）不带 restricted 码，按文案兜一层
@@ -1544,7 +1566,7 @@ function isDarkColor(color) {
 
 function spawnOverlay(msg) {
   const overlay = $('#danmakuOverlay');
-  if (!overlay || overlay.childElementCount >= MAX_OVERLAY_NODES) return;
+  if (!overlay || overlay.childElementCount >= MAX_OVERLAY_NODES || danmakuFlights.busy()) return;
   const node = document.createElement('span');
   node.className = 'danmaku-float';
   node.textContent = msg.content;
@@ -1567,12 +1589,13 @@ function spawnOverlay(msg) {
     while (lane < lanes && taken.has(`${lane * height}px`)) lane++;
     if (lane === lanes) return;
     node.style.top = `${lane * height}px`;
+  } else if (node.animate && typeof ResizeObserver === 'function') {
+    return danmakuFlights.add(overlay, node, () => danmakuStyle) ? node : null;
   } else {
-    node.style.top = `${(Math.random() * spread).toFixed(1)}%`;
+    node.classList.add('dm-fallback');
+    node.style.top = Math.random() * spread + '%';
+    node.style.animationDuration = (15 - danmakuStyle.speed * .5) + 's';
   }
-  // 速度值越大飞得越快：20 约 5s，5 约 12.5s；加一点随机避免整排同步
-  const duration = 15 - danmakuStyle.speed * 0.5;
-  node.style.animationDuration = `${(duration + Math.random() * 2).toFixed(1)}s`;
   overlay.appendChild(node);
   node.addEventListener('animationend', () => node.remove(), { once: true });
   return node;
@@ -1745,6 +1768,7 @@ function applyDanmakuStyle() {
   if (!overlay) return;
   overlay.style.setProperty('--dm-opacity', String(danmakuStyle.opacity / 100));
   overlay.style.setProperty('--dm-size', `${danmakuStyle.fontSize}px`);
+  danmakuFlights.refresh(overlay, danmakuStyle);
 }
 
 /**
@@ -2542,14 +2566,12 @@ function resetStallWindow(now = monotonicNow()) {
 }
 
 function handlePlaybackVisibility() {
+  syncOverlayVisibility();
   const st = player.stallState;
   if (isDocumentHidden()) {
     resetRecoveredLag();
     if (st) st.wasHidden = true;
-    if (probeActive) {
-      pauseVisualProbes();
-      $('#danmakuOverlay')?.replaceChildren();
-    }
+    if (probeActive) pauseVisualProbes();
     return;
   }
   if (st?.wasHidden) {
@@ -3410,7 +3432,7 @@ function setDanmakuOverlay(enabled) {
   $('#danmakuOverlay').classList.toggle('is-visible', enabled);
   $('#toggleOverlay').setAttribute('aria-pressed', String(enabled));
   $('#toggleOverlay').title = enabled ? '关闭悬浮弹幕' : '开启悬浮弹幕';
-  if (!enabled) $('#danmakuOverlay').replaceChildren();
+  if (!enabled) clearDanmakuOverlay();
 }
 
 /* ---------------- 控制条弹出层 ---------------- */
