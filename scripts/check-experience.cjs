@@ -109,6 +109,28 @@ async function check(url) {
   await run("window.nextRoom = searchResults.children[1].hash; key('Enter')");
   await expect("location.hash === nextRoom && searchResults.hidden && state.currentRoom.key === 'huya:1'");
   await expect('!toggleOverlay.disabled && player.overlay');
+  // 用实际布局命中测试，覆盖加载提示、错误提示和控制栏内的图标。
+  await run("showPlayerMessage('正在连接直播流…'); bumpPlayerBar()");
+  await expect("playerMessage.getBoundingClientRect().width > 0 && getComputedStyle(playerMessage).visibility === 'visible'");
+  const targets = await run(`(() => {
+    const hit = (el, fraction = 0.5) => {
+      const r = el.getBoundingClientRect();
+      const target = document.elementFromPoint(r.x + r.width * fraction, r.y + r.height * fraction);
+      return target?.closest('button')?.id || target?.id;
+    };
+    const result = [hit(playerMessage, 0.3), hit(playerMessageText), hit(playerMessage.querySelector('.loading-mark'))];
+    showPlayerMessage('正在自动重连…', 'error');
+    const errorText = hit(playerMessageText);
+    showQualityHint('正在切换线路');
+    // 线路提示与控制栏有重叠，比较同一坐标显示和隐藏提示时的实际目标。
+    const box = qualityHint.getBoundingClientRect();
+    const underHint = () => document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+    const visibleTarget = underHint();
+    showQualityHint('');
+    return [...result, errorText, visibleTarget === underHint(), hit(togglePlay), hit(toggleFullscreen)];
+  })()`);
+  assert.deepEqual(targets.slice(0, 4), Array(4).fill('watchVideo'));
+  assert.deepEqual(targets.slice(4), [true, 'togglePlay', 'toggleFullscreen']);
   await run("window.overlayBefore = player.overlay; search('d'); key('d'); key('Escape')");
   await expect("overlayBefore === player.overlay && !searchInput.value");
   await run("searchInput.blur(); key('d')");
