@@ -74,6 +74,7 @@ function emitMessage(session, msg) {
   if (!item.content) return;
   // 仅用于本地 EventSource 续传，不发送平台消息 ID。
   if (session.streamId) item.eventId = session.streamId + '.' + (++session.sequence);
+  session.lastMessageAt = Date.now();
   session.backlog.push(item);
   if (session.backlog.length > BACKLOG_MAX) session.backlog.shift();
   for (const send of session.subscribers) send('message', item);
@@ -90,22 +91,44 @@ function scheduleRetry(session, reason) {
   );
   clearTimeout(session.retryTimer);
   session.retryTimer = setTimeout(() => {
+    session.retryTimer = null;
     session.handle = null;
-    start(session);
+    if (session.subscribers.size) start(session);
   }, delay);
+}
+
+// 保留 SSE 订阅和回放游标，只唤醒在看的房间。恢复期间旧连接也可能迟到。
+export function recoverDanmaku(platform, roomId) {
+  if (typeof platform !== 'string' || typeof roomId !== 'string' || platform === 'douyin') return;
+  const session = sessions.get(platform + ':' + roomId);
+  if (!session?.subscribers.size || session.closed || session.state === 'error') return;
+  const now = Date.now();
+  if (now - session.lastWakeAt < 5000) return;
+  if (!session.retryTimer && now - Math.max(session.updatedAt, session.lastMessageAt) < 5000) return;
+  session.lastWakeAt = now;
+  session.attempt = null;
+  clearTimeout(session.retryTimer);
+  session.retryTimer = null;
+  session.handle?.close?.();
+  session.handle = null;
+  session.retry = 0;
+  start(session);
 }
 
 async function start(session) {
   if (session.closed) return;
+  const attempt = session.attempt = Symbol();
+  const current = () => !session.closed && session.attempt === attempt;
   const connector = CONNECTORS[session.platform];
   emitStatus(session, 'connecting', `正在连接${connector.meta.name}弹幕…`);
   try {
     const handle = await inSession(session.platform, () => connector.connect({
       roomId: session.roomId,
-      onMessage: (msg) => emitMessage(session, msg),
-      onStatus: (state, message) => emitStatus(session, state, message),
+      onMessage: (msg) => current() && emitMessage(session, msg),
+      onStatus: (state, message) => current() && emitStatus(session, state, message),
       onClose: (err) => {
-        if (session.closed) return;
+        if (!current()) return;
+        session.attempt = null;
         if (err?.fatal) {
           emitStatus(session, 'error', err.message);
           return;
@@ -114,14 +137,15 @@ async function start(session) {
       },
     }), handle => handle?.close?.());
     // 建连可能跨过空闲回收时刻，此时 teardown 还没有拿到可关闭的句柄。
-    if (session.closed) {
+    if (!current()) {
       handle?.close?.();
       return;
     }
     session.handle = handle;
     session.retry = 0;
   } catch (err) {
-    if (session.closed) return;
+    if (!current()) return;
+    session.attempt = null;
     console.error(`[danmaku] ${session.platform}:${session.roomId} 连接失败:`, err.message);
     if (err.fatal) {
       emitStatus(session, 'error', err.message);
@@ -143,6 +167,8 @@ function createSession(platform, roomId) {
     message: '正在准备弹幕通道…',
     updatedAt: Date.now(),
     closed: false,
+    lastWakeAt: 0,
+    lastMessageAt: 0,
     retry: 0,
     handle: null,
     retryTimer: null,
@@ -179,6 +205,8 @@ export function subscribe(platform, roomId, send, lastEventId = '') {
   }
   clearTimeout(session.idleTimer);
   session.idleTimer = null;
+  // 等待重连期间离开房间不再后台发请求。空闲期内回来再接续。
+  if (session.state === 'reconnecting' && !session.retryTimer) start(session);
   session.subscribers.add(send);
 
   if (session.streamId) {

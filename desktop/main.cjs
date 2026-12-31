@@ -4,7 +4,7 @@
 const path = require('node:path');
 const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
-const { app, BrowserWindow, ipcMain, shell, session, nativeImage, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, session, nativeImage, screen, powerMonitor } = require('electron');
 const shadow = require('./shadow.cjs');
 
 /** 数据目录：打包后指到 userData，开发时是仓库里的 data/ */
@@ -575,6 +575,13 @@ app.whenReady().then(async () => {
     });
     const { ingestPush } = await import('../server/danmaku/douyin.js');
     registerIpc(ingestPush);
+    const { recoverDanmaku } = await import('../server/danmaku/hub.js');
+    ipcMain.on('livehub:recover-chat', (event, platform, roomId) => {
+      if (event.sender === mainWindow?.webContents) recoverDanmaku(platform, roomId);
+    });
+    powerMonitor.on('resume', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('livehub:resume');
+    });
     await createWindow(serverPort, initialWindow);
     // 上次登录留下的 cookie 再推一次，保证服务端和 session 一致
     syncAllAccounts().catch(() => {});

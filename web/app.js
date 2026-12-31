@@ -186,9 +186,13 @@ function reconcileNetwork(previous) {
   }
 }
 
+// 唤醒和重新联网时，观看页也需要同步侧栏。隐藏时只记一次，恢复可见再检查。
+let catalogWakePending = false;
 function refreshDueRooms() {
   if (state.rooms.some(needsRecheck)) scheduleCatalogRecovery();
-  if (isDocumentHidden() || state.currentRoom || isBrowserOffline()) return;
+  if (isDocumentHidden() || isBrowserOffline() || (state.currentRoom && !catalogWakePending)) return;
+  if (state.refreshing || state.manualRefresh) return;
+  catalogWakePending = false;
   const now = Date.now();
   if (state.rooms.some(room => !room.lastChecked || now - room.lastChecked > 60_000)) {
     return refreshRooms({ silent: true });
@@ -320,6 +324,7 @@ async function refreshRooms({ force = false, silent = true, recovery = false } =
     state.refreshing = false;
     updateRefreshUi();
     scheduleCatalogRecovery();
+    if (catalogWakePending) refreshDueRooms();
   }
 }
 
@@ -2316,19 +2321,44 @@ function handleNetworkOffline() {
   updateText($('#watchLiveState'), '网络断开');
 }
 
+function recoverRoomConnections() {
+  catalogWakePending = true;
+  refreshDueRooms();
+  if (state.rooms.some(needsRecheck)) scheduleCatalogRecovery(true);
+  const room = state.currentRoom;
+  if (!room || room.key !== danmaku.roomKey || player.manualRetryRequired || player.hostOffline) return;
+  if (room.platform === 'douyin') {
+    // 重载官方页会更换取流会话，不能使在途解析失效。
+    if (!player.resolving && danmaku.shadowRoom && String(room.roomId) === danmaku.shadowRoom) {
+      window.livehub?.danmaku?.recover?.(danmaku.shadowRoom).catch(() => {});
+    }
+  } else {
+    window.livehub?.danmaku?.recoverChat?.(room.platform, room.roomId);
+  }
+}
+
+function syncMissedOnline() {
+  if (player.networkOffline && navigator.onLine === true) handleNetworkOnline();
+}
+
+function handleSystemResume() {
+  if (navigator.onLine === false) return handleNetworkOffline();
+  if (player.networkOffline) return handleNetworkOnline();
+  recoverRoomConnections();
+  // 网络接口切换时浏览器可能始终在线，仅提前执行已有的重试。
+  if (player.phase === 'retry' && !player.userPaused && !isDocumentHidden()) {
+    player.reconnectAttempt++;
+    reconnectLiveStream('正在恢复播放…', { fromRetry: true });
+  }
+}
+
 function handleNetworkOnline() {
   const wasOffline = player.networkOffline;
   player.networkOffline = false;
-  if (wasOffline) {
-    if (state.rooms.some(needsRecheck)) scheduleCatalogRecovery(true);
-    else if (!state.currentRoom) refreshDueRooms();
-  }
-  // 只消费一次离线到在线的转换，重复 online 不能绕过失败退避。
-  if (!wasOffline || !player.needsReconnect || player.hostOffline || player.manualRetryRequired) return;
-  if (danmaku.shadowRoom && state.currentRoom?.platform === 'douyin' &&
-      String(state.currentRoom.roomId) === danmaku.shadowRoom) {
-    window.livehub?.danmaku?.recover?.(danmaku.shadowRoom).catch(() => {});
-  }
+  // 重复 online 不得绕过退避或重载弹幕窗口。
+  if (!wasOffline) return;
+  recoverRoomConnections();
+  if (!player.needsReconnect || player.hostOffline || player.manualRetryRequired) return;
   if (player.userPaused) {
     updateText($('#watchLiveState'), '已暂停');
     showPlayerMessage('网络已恢复，点击播放继续');
@@ -2396,6 +2426,8 @@ function resumeMinimizedPlayback() {
 }
 
 function bindPlaybackRecovery() {
+  // 启动前就断网时不会再收到 offline 事件。
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) player.networkOffline = true;
   window.livehub?.onMinimized?.(minimized => {
     if (desktopMinimized === minimized) return;
     desktopMinimized = minimized;
@@ -2407,6 +2439,8 @@ function bindPlaybackRecovery() {
     scheduleCatalogRecovery(true);
   });
   $('#watchVideo').addEventListener('pause', resumeMinimizedPlayback);
+  window.livehub?.onResume?.(handleSystemResume);
+  window.addEventListener('focus', syncMissedOnline);
   window.addEventListener('offline', handleNetworkOffline);
   window.addEventListener('online', handleNetworkOnline);
   if (typeof document?.addEventListener === 'function') {
@@ -2604,6 +2638,8 @@ function handlePlaybackVisibility() {
     if (probeActive) pauseVisualProbes();
     return;
   }
+  syncMissedOnline();
+  if (catalogWakePending) refreshDueRooms();
   if (st?.wasHidden) {
     st.wasHidden = false;
     resetStallWindow();
