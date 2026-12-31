@@ -13,14 +13,15 @@
     "desktop:dev": "electron desktop/main.cjs --remote-debugging-port=9333",
     "dist": "electron-builder --mac",
     "dist:mac": "electron-builder --mac",
-    "dist:win": "electron-builder --win",
+    "dist:win": "electron-builder --win nsis --x64 && npm run check:win",
     "dist:linux": "electron-builder --linux",
     "dist:dir": "electron-builder --mac --dir",
     "dist:all": "electron-builder --mac --win --linux",
     "sync:app": "node scripts/sync-app.mjs",
     "sync:app:diff": "node scripts/sync-app.mjs --diff",
     "typecheck": "tsc -p tsconfig.json",
-    "check:mac": "node scripts/mac-bundle.mjs"
+    "check:mac": "node scripts/mac-bundle.mjs",
+    "check:win": "node scripts/windows-bundle.mjs"
   },
   "dependencies": {
     "express": "^4.21.2",
@@ -102,7 +103,14 @@
         }
       ],
       "files": [
-        "seed/rooms.json"
+        "package.json",
+        "!node_modules/{hls.js,mpegts.js}/{src,types}/**",
+        "!node_modules/hls.js/dist/!(hls.min.js)",
+        "!node_modules/mpegts.js/dist/!(mpegts.js|mpegts.js.LICENSE.txt)",
+        "!node_modules/mpegts.js/{tsconfig.json,webpack.config.js}",
+        "!node_modules/**/*.map",
+        "!node_modules/**/{HISTORY,History,CHANGELOG,README_*}.md",
+        "!node_modules/**/.airtap.yml"
       ]
     },
     "linux": {
@@ -125,6 +133,15 @@
       "files": [
         "seed/rooms.json"
       ]
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "deleteAppDataOnUninstall": false,
+      "artifactName": "LiveHub-Setup-${version}-${arch}.${ext}"
+    },
+    "toolsets": {
+      "nsis": "1.2.1"
     }
   },
   "author": "LiveHub",

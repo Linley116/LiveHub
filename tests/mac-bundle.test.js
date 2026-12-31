@@ -27,3 +27,13 @@ test('Mac 构建与同步不携带预置房间、账号、诊断文件或调试�
   // 独立的 files 组只含排除项时，打包器可能补入全目录通配符。
   assert.deepEqual(config.mac.files.filter(p => !p.startsWith('!')), ['package.json']);
 });
+
+test('Windows 反斜杠路径受同一运行文件清单约束，安装包不携带种子或个人数据', () => {
+  assert.ok(isRuntimeSource('desktop\\main.cjs'));
+  assert.ok(isRuntimeSource('server\\danmaku\\hub.js'));
+  assert.equal(isRuntimeSource('server\\danmaku\\probe.js'), false);
+  assert.equal(isRuntimeSource('data\\rooms.json'), false);
+  assert.deepEqual(config.win.files, config.mac.files);
+  assert.deepEqual(config.win.target, [{ target: 'nsis', arch: ['x64'] }]);
+  assert.equal(config.nsis.deleteAppDataOnUninstall, false);
+});

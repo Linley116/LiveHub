@@ -104,14 +104,22 @@ npm run bench  # 复测写盘和 FLV 拆包
 | 目标平台 | 命令 | 产物 |
 | --- | --- | --- |
 | macOS · Apple Silicon | `npm run dist:mac` | arm64 的 `.dmg` |
-| Windows | `npm run dist:win` | NSIS 安装包 `.exe` |
+| Windows x64 | `npm run dist:win` | `LiveHub-Setup-<版本>-x64.exe` |
 | Linux | `npm run dist:linux` | `.AppImage` 和 `.deb` |
 
 `npm run dist` 默认打包 macOS。只需本地验证 Mac 应用时，可用 `npm run dist:dir` 生成 `.app`。`npm run dist:all` 会尝试构建全部目标，依赖相应的跨平台工具链。
 
 Mac 自用建议执行 `npm run dist:dir`，然后用 `npm run check:mac` 核对本地签名、依赖版本及运行文件。新用户首次启动时主播库为空，已有列表和登录配置仍保存在应用数据目录。仅修改运行代码时，可先用 `npm run sync:app:diff` 查看差异，再用 `npm run sync:app` 更新本地构建副本。依赖或打包规则变化后请重新构建。上述命令均不会替换已安装的客户端。
 
-[Mac 构建体积与验证结果](docs/PERFORMANCE.md#事项-462--mac-应用体积与构建内容)包含两种播放引擎的本地出帧验证。Windows 和 Linux 安装包尚未完成本轮验证。
+[Mac 构建体积与验证结果](docs/PERFORMANCE.md#事项-462--mac-应用体积与构建内容)包含两种播放引擎的本地出帧验证。Linux 沿用原有构建配置，本轮未验证。
+
+### Windows x64
+
+运行 `npm run dist:win` 生成当前用户安装包，自动检查主程序、媒体库、运行依赖和文件清单。可用 `npm run check:win` 单独复查。安装包未签名，Windows 可能显示未知发布者提示。
+
+首次使用时主播库为空。登录、房间和偏好保存在用户的 `%APPDATA%\LiveHub\data` 目录，卸载默认保留。再次启动会唤回已有主窗口。Windows 使用系统标题栏和窗口贴靠，登录窗口随所在显示器的可用区域调整。按 `Ctrl+K` 聚焦搜索框。
+
+Windows CI 在临时环境中验证安装、启动、媒体资源、二次启动、偏好持久化和卸载。真实平台登录、弹幕发送、显卡硬件解码及跨屏缩放仍需实机验收。
 
 ## 数据与隐私
 
