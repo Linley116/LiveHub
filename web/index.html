@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#101216" />
   <title>LiveHub · 主播库</title>
   <link rel="stylesheet" href="/hub.css?v=50" />
-  <link rel="stylesheet" href="/layout.css?v=48" />
+  <link rel="stylesheet" href="/layout.css?v=52" />
   <link rel="icon" href="/livehub.svg" />
 </head>
 <body>
@@ -16,9 +16,10 @@
       <div class="lookup">
         <label class="search-box">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-4-4"></path></svg>
-          <input id="searchInput" type="search" placeholder="搜索主播或房间" aria-label="搜索主播或房间" />
+          <input id="searchInput" type="search" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="searchResults" aria-keyshortcuts="Meta+k Control+k" placeholder="搜索主播或房间" aria-label="搜索主播或房间" />
+          <kbd id="searchHint" aria-hidden="true">Ctrl K</kbd>
         </label>
-        <div id="searchResults" hidden></div>
+        <div id="searchResults" role="listbox" aria-label="切换直播间" hidden></div>
       </div>
       <button id="openImport" aria-label="添加直播间" title="添加直播间" aria-haspopup="dialog"><svg viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg><span>添加直播间</span></button>
       <button class="account-pill" id="openAccounts" type="button" title="平台账号" aria-label="平台账号与管理">
@@ -34,7 +35,7 @@
         <label for="addInput">导入直播间</label>
         <div class="import-input">
           <input id="addInput" autofocus placeholder="粘贴链接或输入 平台 房间号" aria-label="直播间链接或平台房间号" spellcheck="false" />
-          <button type="submit" aria-label="导入主播" title="导入主播">+</button>
+          <button type="submit" aria-label="导入主播" title="导入主播">添加</button>
         </div>
         <small>例如：bilibili 12345 · huya 660000</small>
         <div class="form-error" id="addError" aria-live="polite" role="status"></div>
@@ -119,10 +120,11 @@
 
       <section class="room-grid" id="roomGrid" aria-live="polite"></section>
 
-      <section class="catalog-empty" id="catalogEmpty" hidden>
+      <section class="catalog-empty" id="catalogEmpty" aria-live="polite" hidden>
         <div class="empty-icon">✦</div>
         <h2 id="emptyTitle">先导入你喜欢的主播</h2>
         <p id="emptyCopy">粘贴直播间链接，主播会出现在侧栏和这里的房间卡片中。</p>
+        <button id="emptyAction" type="button">添加直播间</button>
       </section>
     </main>
 
@@ -150,7 +152,7 @@
               <p class="quality-hint" id="qualityHint" hidden></p>
               <div class="player-bar is-paused" id="playerBar">
                 <div class="play-tools">
-                  <button class="player-icon" id="togglePlay" type="button" title="播放" aria-label="播放">
+                  <button class="player-icon" id="togglePlay" aria-keyshortcuts="Space" type="button" title="播放" aria-label="播放">
                     <svg class="ico ico-pause" viewBox="0 0 24 24" fill="currentColor"><path d="M7 5h3.6v14H7zM13.4 5H17v14h-3.6z" /></svg>
                     <svg class="ico ico-play" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.2v13.6L18.5 12z" /></svg>
                   </button>
@@ -158,7 +160,7 @@
                     <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20.4 12a8.4 8.4 0 1 1-2.46-5.94" /><path d="M20.4 4.4v4.2h-4.2" /></svg>
                   </button>
                   <div class="player-sound">
-                    <button class="player-icon" id="toggleSound" type="button" title="静音" aria-label="静音">
+                    <button class="player-icon" id="toggleSound" aria-keyshortcuts="M" type="button" title="静音" aria-label="静音">
                       <svg class="ico ico-sound" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5.4 6.6 9H3.6v6h3L11 18.6z" fill="currentColor" stroke="none" /><path d="M14.8 9.6a3.4 3.4 0 0 1 0 4.8" /><path d="M17.4 7.2a7 7 0 0 1 0 9.6" /></svg>
                       <!-- 静音：实心喇叭 + 叉。18px 下斜杠会和喇叭边缘挤在一起（像重影/缺笔画），叉号是通行画法 -->
                       <svg class="ico ico-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5.4 6.6 9H3.6v6h3L11 18.6z" fill="currentColor" stroke="none" /><path d="M14.6 9.2 20 14.8M20 9.2 14.6 14.8" stroke-width="2.1" /></svg>
@@ -187,7 +189,7 @@
                     </div>
                   </div>
 
-                  <button class="player-icon" id="toggleOverlay" aria-pressed="false" type="button" title="悬浮弹幕" aria-label="悬浮弹幕" disabled>弹</button>
+                  <button class="player-icon" id="toggleOverlay" aria-keyshortcuts="D" aria-pressed="false" type="button" title="悬浮弹幕" aria-label="悬浮弹幕" disabled>弹</button>
 
                   <div class="player-menu" id="danmakuMenu">
                     <button class="player-icon is-settings" id="openDanmakuSettings" type="button" title="弹幕设置" aria-label="弹幕设置" aria-haspopup="true" aria-expanded="false">
@@ -219,7 +221,7 @@
                       <button type="button" data-fit="cover">铺满<small>填满窗口，可能裁掉画面边缘</small></button>
                     </div>
                   </div>
-                  <button class="player-icon" id="toggleFullscreen" type="button" title="全屏" aria-label="全屏">
+                  <button class="player-icon" id="toggleFullscreen" aria-keyshortcuts="F" type="button" title="全屏" aria-label="全屏">
                     <svg class="ico ico-expand" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5V4.5h5M20 9.5V4.5h-5M4 14.5v5h5M20 14.5v5h-5" /></svg>
                     <svg class="ico ico-shrink" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v6H3m12-6v6h6M3 15h6v6m6 0v-6h6"/></svg>
                   </button>
@@ -250,7 +252,7 @@
         </div>
       <div class="account-list" id="accountList"></div>
       <footer class="account-foot">
-        <span id="accountFootNote">Cookie 只保存在本机 data/accounts.json，不会上传。</span>
+        <span id="accountFootNote" role="status">登录信息仅保存在本机。</span>
         <button class="text-action" id="refreshAccounts" type="button">重新检测</button>
       </footer>
     </section>
@@ -259,7 +261,7 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <div class="modal-overlay" id="confirmModal" hidden>
-    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle" aria-describedby="modalText">
       <h3 id="modalTitle">确认操作</h3>
       <p id="modalText"></p>
       <div class="modal-actions">
@@ -272,6 +274,6 @@
   <script src="/motion.js?v=50"></script>
   <script src="/playback-session.js?v=40"></script>
   <script src="/danmaku-flight.js?v=50"></script>
-  <script src="/app.js?v=50"></script>
+  <script src="/app.js?v=52"></script>
 </body>
 </html>

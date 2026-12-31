@@ -11,6 +11,7 @@ const PLATFORM = {
 const IS_DESKTOP = !!window.livehub?.isDesktop;
 
 const state = {
+  libraryError: false,
   rooms: [],
   platform: 'all',
   query: '',
@@ -681,6 +682,7 @@ function showRailTip(button) {
 function renderPlatformFilters() {
   const counts = new Map();
   for (const room of state.rooms) counts.set(room.platform, (counts.get(room.platform) || 0) + 1);
+  if (state.platform !== 'all' && !counts.has(state.platform)) state.platform = 'all';
   const platformIds = Object.keys(PLATFORM).filter((id) => counts.has(id));
   $('#platformFilters').innerHTML = [
     `<button class="filter-chip ${state.platform === 'all' ? 'is-selected' : ''}" data-platform="all">全部平台</button>`,
@@ -900,13 +902,19 @@ function renderRooms(delta) {
   if (delta) patchCards(grid, rooms, delta);
   else drawCards(grid, rooms);
   if (settle) settle();
+  $('.catalog-tools').hidden = !state.rooms.length;
   $('#catalogEmpty').hidden = rooms.length > 0;
   if (!rooms.length) {
     const libraryEmpty = state.rooms.length === 0;
-    $('#emptyTitle').textContent = libraryEmpty ? '先导入你喜欢的主播' : '没有找到匹配的房间';
-    $('#emptyCopy').textContent = libraryEmpty
-      ? '粘贴直播间链接，主播就会出现在左侧列表和这里的房间卡片中。'
-      : '试试清空搜索词，或切换主播和平台筛选。';
+    const [title, copy, action] = state.libraryError
+      ? ['无法读取本地主播库', '暂时无法显示已保存的房间，请重试。', '重新读取']
+      : libraryEmpty
+        ? ['添加第一个直播间', '粘贴直播间链接，或输入平台和房间号。', '添加直播间']
+        : ['没有匹配的房间', '试试其他关键词，或返回全部平台。', '清除筛选'];
+    $('#emptyTitle').textContent = title;
+    $('#emptyCopy').textContent = copy;
+    $('#emptyAction').textContent = action;
+    if (state.libraryError) $('#catalogSubtitle').textContent = '读取失败';
   }
 }
 
@@ -1740,6 +1748,8 @@ function applyRoomPrefs(room) {
       player.applyingPrefs = false;
     }, 0);
   }
+
+  player.lastVolume = video.volume || 0.25;
 
   // 线路（清晰度要等服务端返回可选档位后再套用，见 loadWatchRoom）
   player.line = Number(prefs.line) || 0;
@@ -3555,7 +3565,7 @@ function setDanmakuOverlay(enabled) {
   player.overlay = enabled;
   $('#danmakuOverlay').classList.toggle('is-visible', enabled);
   $('#toggleOverlay').setAttribute('aria-pressed', String(enabled));
-  $('#toggleOverlay').title = enabled ? '关闭悬浮弹幕' : '开启悬浮弹幕';
+  $('#toggleOverlay').title = enabled ? '关闭悬浮弹幕 (D)' : '开启悬浮弹幕 (D)';
   if (!enabled) clearDanmakuOverlay();
 }
 
@@ -3644,8 +3654,9 @@ function syncFullscreenButton() {
   const button = $('#toggleFullscreen');
   const stage = $('#watchPlayer');
   const active = document.fullscreenElement && document.fullscreenElement === stage;
-  button.title = active ? '退出全屏' : '全屏';
-  button.setAttribute('aria-label', button.title);
+  const label = active ? '退出全屏' : '全屏';
+  button.title = label + ' (F)';
+  button.setAttribute('aria-label', label);
   button.setAttribute('aria-pressed', String(!!active));
 }
 
@@ -3679,7 +3690,7 @@ function syncSoundUI() {
   const silent = video.muted || video.volume === 0;
   // 图标是两套并存，靠控制条上的状态类切换；可读文案放 title/aria
   $('#playerBar').classList.toggle('is-muted', silent);
-  $('#toggleSound').title = silent ? '开启声音' : '静音';
+  $('#toggleSound').title = silent ? '开启声音 (M)' : '静音 (M)';
   $('#toggleSound').setAttribute('aria-label', silent ? '开启声音' : '静音');
   $('#volumeRange').value = String(video.muted ? 0 : video.volume);
   const percent = Math.round(Number($('#volumeRange').value) * 100) + '%';
@@ -3748,7 +3759,7 @@ function bindPlaybackIndicators() {
 function syncPlayUI() {
   const paused = $('#watchVideo').paused;
   $('#playerBar').classList.toggle('is-paused', paused);
-  $('#togglePlay').title = paused ? '播放' : '暂停';
+  $('#togglePlay').title = paused ? '播放 (空格)' : '暂停 (空格)';
   $('#togglePlay').setAttribute('aria-label', paused ? '播放' : '暂停');
   // 状态圆点：播放中转成主题绿，停住时是琥珀色（之前这个类一直没人加，圆点不变色）
   $('#playerBar').querySelector('.player-live-state')?.classList.toggle('is-playing', !paused);
@@ -3820,23 +3831,29 @@ function toast(message) {
  */
 function confirmDialog({ title = '确认操作', text = '', confirmText = '确认' } = {}) {
   const overlay = $('#confirmModal');
-  if (!overlay) return Promise.resolve(false);
+  if (!overlay || !overlay.hidden) return Promise.resolve(false);
   $('#modalTitle').textContent = title;
   $('#modalText').textContent = text;
   $('#modalConfirm').textContent = confirmText;
   const previousFocus = document.activeElement;
   overlay.hidden = false;
-  $('#modalConfirm').focus();
+  const shell = $('.hub-shell');
+  const accounts = $('#accountMask');
+  const wasInert = shell.inert;
+  shell.inert = accounts.inert = true;
+  $('#modalCancel').focus();
 
   return new Promise((resolve) => {
     const close = (result) => {
       overlay.hidden = true;
       overlay.onclick = $('#modalConfirm').onclick = $('#modalCancel').onclick = null;
+      accounts.inert = false;
+      shell.inert = wasInert;
       previousFocus?.focus?.({ preventScroll: true });
       document.removeEventListener('keydown', onKey);
       resolve(result);
     };
-    const onKey = (event) => { if (event.key === 'Escape') close(false); };
+    const onKey = (event) => { if (event.key === 'Escape' && !event.isComposing) close(false); };
     document.addEventListener('keydown', onKey);
     $('#modalConfirm').onclick = () => close(true);
     $('#modalCancel').onclick = () => close(false);
@@ -3846,15 +3863,27 @@ function confirmDialog({ title = '确认操作', text = '', confirmText = '确�
 
 /* ---------------- 平台账号 ---------------- */
 
+let accountRequest = 0;
 async function loadAccounts() {
+  const request = ++accountRequest;
+  const refresh = $('#refreshAccounts');
+  refresh.disabled = true;
   try {
-    state.accounts = await api('/api/accounts');
+    const accounts = await api('/api/accounts');
+    if (!Array.isArray(accounts)) throw new Error('账号列表格式异常');
+    if (request !== accountRequest) return false;
+    state.accounts = accounts;
+    $('#accountFootNote').textContent = '登录信息仅保存在本机。';
     renderAccountEntry();
     if (!$('#accountMask').hidden) renderAccountList();
     // 账号变了，弹幕输入框的可用性也要跟着变（登录/登出都会影响能否发送）
     if (state.currentRoom && danmaku.lastStatus) applySendCapability(state.currentRoom, danmaku.lastStatus);
+    return true;
   } catch {
-    /* 账号接口异常不影响主播库与播放 */
+    if (request === accountRequest) $('#accountFootNote').textContent = '账号状态更新失败，请重新检测。';
+    return false;
+  } finally {
+    if (request === accountRequest) refresh.disabled = false;
   }
 }
 
@@ -3906,14 +3935,16 @@ function renderAccountList() {
 
 function openAccounts() {
   $('#accountMask').hidden = false;
-  if (document.activeElement === $('#openAccounts')) $('#closeAccounts').focus({ preventScroll: true });
+  $('.hub-shell').inert = true;
+  $('#closeAccounts').focus({ preventScroll: true });
   renderAccountList();
   loadAccounts();
 }
 
 function closeAccounts() {
   $('#accountMask').hidden = true;
-  if ($('#accountMask').contains(document.activeElement)) $('#openAccounts').focus({ preventScroll: true });
+  $('.hub-shell').inert = false;
+  $('#openAccounts').focus({ preventScroll: true });
 }
 
 async function accountChanged(platform) {
@@ -3974,6 +4005,7 @@ async function addRoom(input) {
   if (state.adding) return;
   state.adding = true;
   $('#addError').textContent = '';
+  $('#addInput').readOnly = true;
   $('#addForm button').disabled = true;
   try {
     const room = await api('/api/rooms', {
@@ -3985,9 +4017,7 @@ async function addRoom(input) {
     if (index === -1) state.rooms.push(room);
     else state.rooms[index] = room;
     // 导入后返回完整目录，避免先前的查询条件隐藏新房间。
-    state.query = '';
-    $('#searchInput').value = '';
-    state.platform = 'all';
+    resetFilters();
     $('#addInput').value = '';
     $('#importDialog').close?.();
     render();
@@ -4000,6 +4030,7 @@ async function addRoom(input) {
     $('#addError').textContent = error.message;
   } finally {
     state.adding = false;
+    $('#addInput').readOnly = false;
     $('#addForm button').disabled = false;
   }
 }
@@ -4055,6 +4086,13 @@ function setupToolbar() {
   const modal = $('#importDialog');
   const input = $('#searchInput');
   const results = $('#searchResults');
+  $('#emptyAction').addEventListener('click', () => {
+    if (state.libraryError) return loadLibrary();
+    if (!state.rooms.length) return $('#openImport').click();
+    resetFilters();
+    render();
+    input.focus();
+  });
   $('#openImport').addEventListener('click', () => {
     setDrawer(false);
     modal.showModal();
@@ -4084,28 +4122,61 @@ function setupToolbar() {
     finally { button.disabled = false; }
   });
   // 播放时单独搜索整个房间库，返回目录时恢复原筛选。
+  if (/Mac/.test(navigator.platform)) $('#searchHint').textContent = '⌘ K';
+  let active = -1;
+  function selectResult(index) {
+    results.children[active]?.setAttribute('aria-selected', 'false');
+    active = index;
+    const item = results.children[index];
+    if (!item) return input.removeAttribute('aria-activedescendant');
+    item.setAttribute('aria-selected', 'true');
+    input.setAttribute('aria-activedescendant', item.id);
+    item.scrollIntoView({ block: 'nearest' });
+  }
+  function dismiss() {
+    selectResult(-1);
+    results.hidden = true;
+    input.setAttribute('aria-expanded', 'false');
+  }
   input.addEventListener('input', () => {
+    dismiss();
     if (!state.currentRoom) {
       state.query = input.value;
       renderRooms();
       return;
     }
     const query = input.value.trim().toLocaleLowerCase();
-    results.hidden = !query;
     if (!query) return;
-    const links = state.rooms.filter(room => matchesRoom(room, query)).map(room => {
+    const links = state.rooms.filter(room => matchesRoom(room, query)).map((room, i) => {
       const link = document.createElement('a');
+      link.id = 'match-' + i;
+      link.setAttribute('role', 'option');
+      link.tabIndex = -1;
       link.href = '#/room/' + encodeURIComponent(room.key);
       link.textContent = creatorName(room) + ' · ' + platform(room.platform).name + ' · ' + roomName(room);
       return link;
     });
     results.replaceChildren(...links);
     if (!links.length) results.textContent = '没有匹配的房间';
+    results.hidden = false;
+    input.setAttribute('aria-expanded', 'true');
+    if (links.length) selectResult(0);
   });
+  results.addEventListener('click', dismiss);
   input.addEventListener('keydown', event => {
-    if (!event.isComposing && event.key === 'Enter' && !results.hidden) results.firstElementChild?.click();
+    if (event.isComposing || event.keyCode === 229) return;
+    const count = results.childElementCount;
+    if (!results.hidden && count && ['ArrowUp', 'ArrowDown'].includes(event.key)) {
+      event.preventDefault();
+      selectResult((active + (event.key === 'ArrowDown' ? 1 : -1) + count) % count);
+    }
+    if (event.key !== 'Enter' || event.repeat || !input.value.trim()) return;
+    const link = state.currentRoom ? results.children[active] : $('#roomGrid .room-card-link');
+    if (!link) return;
+    event.preventDefault();
+    input.blur();
+    link.click();
   });
-  const dismiss = () => { results.hidden = true; };
   $('.brand').addEventListener('click', () => setDrawer(false));
   $('#openAccounts').addEventListener('click', () => setDrawer(false));
   window.addEventListener('hashchange', dismiss);
@@ -4120,23 +4191,97 @@ function setupToolbar() {
     if (!event.target.closest('.search-box')) dismiss();
   });
   document.addEventListener('keydown', event => {
-    if (modal.open || !$('#accountMask').hidden) return;
-    if (event.key === 'Escape' && !event.isComposing) {
-      if (window.livehub?.isDesktop && !event.repeat && document.fullscreenElement === $('#watchPlayer')) {
-        event.preventDefault();
-        document.exitFullscreen().catch(() => {});
-      }
-      closePlayerPopovers();
-      dismiss();
-      setDrawer(false);
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+        modal.open || !$('#confirmModal').hidden) return;
+    if (!$('#accountMask').hidden) {
+      if (event.key === 'Escape' && !event.repeat) closeAccounts();
+      return;
     }
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+    if (event.key === 'Escape') {
+      if (event.repeat) return;
+      const menu = $('.player-menu.is-open');
+      if (menu) {
+        closePlayerPopovers();
+        menu.querySelector('[aria-haspopup]')?.focus({ preventScroll: true });
+      } else if (!$('#themeMenu').hidden) {
+        toggleThemeMenu(false);
+        $('#themeBtn').focus();
+      } else if (event.target === input) {
+        if (input.value) {
+          input.value = '';
+          input.dispatchEvent(new Event('input'));
+        } else input.blur();
+      } else if ($('.hub-shell').classList.contains('drawer-open')) {
+        setDrawer(false);
+        $('#railToggle').focus();
+      } else if (window.livehub?.isDesktop && document.fullscreenElement === $('#watchPlayer')) {
+        document.exitFullscreen().catch(() => {});
+      } else return;
+      event.preventDefault();
+      return;
+    }
+    if (!document.fullscreenElement && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+      closePlayerPopovers();
+      toggleThemeMenu(false);
       event.preventDefault();
       setDrawer(false);
       input.focus();
       input.select();
+      return;
     }
+    if (!state.currentRoom || $('.hub-shell').classList.contains('drawer-open') ||
+        !$('#themeMenu').hidden || $('.player-menu.is-open')) return;
+    const action = playbackShortcut(event);
+    if (!action) return;
+    event.preventDefault();
+    if (typeof action === 'number') {
+      const range = $('#volumeRange');
+      range.value = String(Math.max(0, Math.min(1, Number(range.value) + action)));
+      range.dispatchEvent(new Event('input'));
+    } else $(action).click();
+    bumpPlayerBar();
   });
+  $('#watchPlayer').addEventListener('dblclick', event => {
+    if (event.button === 0 && event.target.matches('#watchVideo, #watchPlayer, #danmakuOverlay') && state.currentRoom) enterFullscreen();
+  });
+}
+
+function playbackShortcut(event) {
+  if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || event.target.isContentEditable ||
+      event.target.closest('input,textarea,select,[role="textbox"]')) return;
+  if (event.target.closest('a,button') && event.key.startsWith('Arrow')) return;
+  if (event.key === 'ArrowUp') return 0.05;
+  if (event.key === 'ArrowDown') return -0.05;
+  if (event.repeat) return;
+  if (event.key === ' ' && !event.target.closest('button,a,[role="button"]') &&
+      !player.resolving && !player.hostOffline && !player.manualRetryRequired) return '#togglePlay';
+  return ({ m: '#toggleSound', d: '#toggleOverlay', f: '#toggleFullscreen' })[event.key.toLowerCase()];
+}
+
+function resetFilters() {
+  state.platform = 'all';
+  state.query = '';
+  if (!state.currentRoom) $('#searchInput').value = '';
+}
+
+async function loadLibrary() {
+  $('#openImport').disabled = $('#emptyAction').disabled = true;
+  $('#catalogSubtitle').textContent = '正在读取主播库…';
+  try {
+    const rooms = await api('/api/rooms');
+    if (!Array.isArray(rooms)) throw new Error('房间列表格式异常');
+    state.rooms = rooms;
+    state.libraryError = false;
+  } catch {
+    state.libraryError = true;
+  }
+  $('#emptyAction').disabled = false;
+  $('#openImport').disabled = state.libraryError;
+  if (window.livehub && state.rooms.length) void loadRoomPrefs({ preload: true });
+  render();
+  if (state.libraryError) return;
+  handleRoute();
+  refreshDueRooms();
 }
 
 async function init() {
@@ -4165,9 +4310,6 @@ async function init() {
   });
   document.addEventListener('click', (event) => {
     if (!event.target.closest('#themeMenu') && !event.target.closest('#themeBtn')) toggleThemeMenu(false);
-  });
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') toggleThemeMenu(false);
   });
   $('#railToggle').addEventListener('click', () => {
     if (compactLayout.matches) return setDrawer(!$('.hub-shell').classList.contains('drawer-open'));
@@ -4210,10 +4352,15 @@ async function init() {
     const observer = new ResizeObserver(syncPlayerAspect);
     observer.observe(playerColumn);
   }
+  $('#addInput').addEventListener('input', () => { $('#addError').textContent = ''; });
   $('#addForm').addEventListener('submit', (event) => {
     event.preventDefault();
     const value = $('#addInput').value.trim();
     if (value) addRoom(value);
+    else {
+      $('#addError').textContent = '请输入直播间链接，或平台和房间号。';
+      $('#addInput').focus();
+    }
   });
   $('#roomGrid').addEventListener('click', handleRoomGridClick);
   $('#roomGrid').addEventListener('focusin', e => fillCard(e.target.closest('.is-deferred')));
@@ -4273,8 +4420,7 @@ async function init() {
     if (event.target === $('#accountMask')) closeAccounts();
   });
   $('#refreshAccounts').addEventListener('click', async () => {
-    await loadAccounts();
-    toast('已重新检测账号状态');
+    if (await loadAccounts()) toast('已重新检测账号状态');
   });
   $('#accountList').addEventListener('click', (event) => {
     const login = event.target.closest('[data-login]');
@@ -4283,18 +4429,14 @@ async function init() {
     if (logout) return logoutPlatform(logout.dataset.logout);
     return undefined;
   });
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !$('#accountMask').hidden) closeAccounts();
-  });
   // 桌面端登录成功后主进程会广播，这里刷新状态并重连当前房间解锁更高清楚度
   window.livehub?.onAccountError?.(() => toast('账号同步失败，请检查本地存储后重试'));
   window.livehub?.onAccountsChanged?.(accountChanged);
   $('#toggleSound').addEventListener('click', () => {
     const video = $('#watchVideo');
     player.soundUserSet = true;
-    video.muted = !video.muted;
-    // 取消静音时如果用户之前把音量拉到 0，给回一个默认值，不然还是听不见
-    if (!video.muted && video.volume === 0) video.volume = 1;
+    video.muted = !(video.muted || video.volume === 0);
+    if (!video.muted && video.volume === 0) video.volume = player.lastVolume || 0.25;
     syncSoundUI();
     if (!video.muted && !player.userPaused) video.play().catch(() => {});
   });
@@ -4302,6 +4444,7 @@ async function init() {
     const video = $('#watchVideo');
     player.soundUserSet = true;
     const value = Number(event.target.value);
+    if (video.volume > 0) player.lastVolume = video.volume;
     video.volume = value;
     video.muted = value === 0;
     syncSoundUI();
@@ -4355,7 +4498,8 @@ async function init() {
     saveSoundPrefs();
   });
   $('#clearAll').addEventListener('click', async () => {
-    const total = state.rooms.length;
+    const keys = state.rooms.map(room => room.key);
+    const total = keys.length;
     if (!total) return;
     // 和移除单个房间走同一个弹窗（原来用的是系统 confirm，样式完全不搭）
     if (!(await confirmDialog({
@@ -4363,33 +4507,20 @@ async function init() {
       text: `将从主播库移除全部 ${total} 个房间，之后需要重新导入才能找回。`,
       confirmText: '清空',
     }))) return;
-    try {
-      await Promise.all(state.rooms.map((room) => api(`/api/rooms/${encodeURIComponent(room.key)}`, { method: 'DELETE' })));
-      state.rooms = [];
-      if (state.currentRoom) location.hash = '#/';
-      state.platform = 'all';
-      render();
-      toast('已清空房间库');
-    } catch (error) {
-      toast(error.message);
-    }
+    $('#clearAll').disabled = true;
+    const results = await Promise.allSettled(keys.map(key => api('/api/rooms/' + encodeURIComponent(key), { method: 'DELETE' })));
+    const removed = new Set(keys.filter((_, i) => results[i].status === 'fulfilled'));
+    state.rooms = state.rooms.filter(room => !removed.has(room.key));
+    if (removed.has(state.currentRoom?.key)) location.hash = '#/';
+    if (removed.size) resetFilters();
+    render();
+    $('#clearAll').disabled = false;
+    if (removed.size < keys.length) toast(`还有 ${keys.length - removed.size} 个房间未移除，请重试`);
+    else toast(state.rooms.length ? '已移除原有房间' : '已清空房间库');
   });
 
   loadAccounts();
-
-  try {
-    state.rooms = await api('/api/rooms');
-  } catch (error) {
-    $('#emptyTitle').textContent = '无法读取本地主播库';
-    $('#emptyCopy').textContent = error.message;
-  }
-  // 在首批封面占用本地连接前读取偏好。首次进房复用同一请求，不阻塞目录。
-  if (window.livehub && state.rooms.length) void loadRoomPrefs({ preload: true });
-  render();
-  handleRoute();
-
-  // 进页面先把过期的开播状态拉一遍；之后每 3 分钟轮询（页面可见且不在观看页时）
-  refreshDueRooms();
+  await loadLibrary();
   setInterval(refreshDueRooms, REFRESH_INTERVAL_MS);
   document.addEventListener('visibilitychange', () => {
     if (state.rooms.some(needsRecheck)) scheduleCatalogRecovery(true);
