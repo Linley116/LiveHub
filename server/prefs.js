@@ -50,6 +50,7 @@ function sanitize(patch) {
   if (typeof patch.muted === 'boolean') next.muted = patch.muted;
   if (typeof patch.soundUserSet === 'boolean') next.soundUserSet = patch.soundUserSet;
   if (['auto', 'cover', 'contain'].includes(patch.fit)) next.fit = patch.fit;
+  if (['auto', 'flv', 'hls'].includes(patch.douyinProtocol)) next.douyinProtocol = patch.douyinProtocol;
   if (patch.quality !== undefined) next.quality = String(patch.quality).slice(0, 40);
   if (Number.isFinite(Number(patch.line))) next.line = Math.min(20, Math.max(0, Number(patch.line)));
   if (typeof patch.overlay === 'boolean') next.overlay = patch.overlay;

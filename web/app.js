@@ -1216,10 +1216,10 @@ async function enterWatchRoom(room, routeMeta = null) {
   updateText($('#playerMessageText'), '正在连接直播间…');
   updateText($('#playerStatus'), '连接中');
   $('#watchPage').scrollTop = 0;
-  // 抖音桌面端通常首选 FLV。本地引擎与取流并行，不提前连接媒体。
+  // 抖音桌面端按房间协议偏好预读。本地引擎与取流并行，不提前连接媒体。
   // 预读失败会清除缓存，由 playStream 按实际协议重新加载并处理错误。
   if (window.livehub && room.platform === 'douyin' && !isBrowserOffline()) {
-    void loadEngine('flv').catch(() => {});
+    void loadEngine(douyinProtocol() === 'hls' ? 'hls' : 'flv').catch(() => {});
   }
   startDanmaku(room);
   startBufferController();
@@ -1891,6 +1891,40 @@ function currentQualityStreams() {
   return matched.length ? matched : player.streams;
 }
 
+// 旧版只保存序号，换档后同一序号未必对应同一种协议。
+function douyinProtocol() {
+  const value = readRoomPrefs(currentRoomKey())?.douyinProtocol;
+  return value === 'flv' || value === 'hls' ? value : 'auto';
+}
+
+function selectDouyinLine() {
+  const lines = currentQualityStreams();
+  const type = douyinProtocol() === 'hls' ? 'hls' : 'flv';
+  const index = lines.findIndex(s => s.type === type && !s.unavailable);
+  player.line = index >= 0 ? index : Math.max(0, lines.findIndex(s => !s.unavailable));
+}
+
+// 只在本次自动起播失败时切一次。复用已解析的同档地址，不改房间偏好。
+function tryDouyinHls() {
+  if (state.currentRoom?.platform !== 'douyin' || player.phase !== 'starting' ||
+      player.userPaused || player.autoplayBlocked || player.needsReconnect ||
+      isBrowserOffline() || douyinProtocol() !== 'auto') return false;
+  const lines = currentQualityStreams();
+  const primary = lines[player.line];
+  if (primary?.type !== 'flv') return false;
+  const backup = lines.findIndex(s => s.type === 'hls' && !s.unavailable && s.quality === primary.quality);
+  if (backup < 0) return false;
+  player.line = backup;
+  renderQualityControls();
+  showQualityHint('FLV 暂不可用，已切换至 HLS');
+  if (player.firstFrameSession) {
+    player.firstFrameSession.retried = true;
+    player.firstFrameSession.retries++;
+  }
+  playStream(lines[backup]);
+  return true;
+}
+
 function lineLabel(stream, index) {
   const qualityName = player.qualities.find((q) => q.id === player.quality)?.name || '';
   let label = stream.name || `线路 ${index + 1}`;
@@ -1932,10 +1966,16 @@ function renderQualityControls() {
   $('#lineTitle').hidden = lineList.hidden = lines.length < 2;
   btn.title = lines.length > 1 ? '清晰度与线路 · ' + lineLabel(lines[player.line], player.line) : '清晰度';
   btn.ariaLabel = btn.title + ' · ' + btn.textContent;
-  lineList.innerHTML = lines
+  const douyin = state.currentRoom?.platform === 'douyin';
+  const auto = douyin && douyinProtocol() === 'auto';
+  const activeProtocol = lines[player.line]?.type === 'hls' ? 'HLS' : 'FLV';
+  const autoButton = douyin
+    ? `<button type="button" data-line="auto" class="${auto ? 'is-active' : ''}">自动${auto ? ' · ' + activeProtocol : ''}</button>`
+    : '';
+  lineList.innerHTML = autoButton + lines
     .map(
       (stream, index) =>
-        `<button type="button" data-line="${index}" class="${index === player.line ? 'is-active' : ''}">${escapeHTML(lineLabel(stream, index))}</button>`,
+        `<button type="button" data-line="${index}" class="${!auto && index === player.line ? 'is-active' : ''}">${escapeHTML(lineLabel(stream, index))}</button>`,
     )
     .join('');
 }
@@ -2051,6 +2091,8 @@ async function loadWatchRoom(room, options = {}) {
       player.quality = rememberedQuality;
     }
 
+    if (room.platform === 'douyin') selectDouyinLine();
+
     // 主线路直接播放。只有明确记住了备用线路时，才在起播前等候它。
     const savedLine = room.platform === 'douyu' ? readRoomPrefs(room.key)?.line : 0;
     let hint = data.qualityNote || '';
@@ -2146,6 +2188,7 @@ async function changeQuality(quality) {
   if (player.qualityMode === 'local') {
     clearFirstFrameSession();
     player.quality = quality;
+    if (room.platform === 'douyin') selectDouyinLine();
     renderQualityControls();
     playStream(currentQualityStreams()[player.line]);
     return;
@@ -2461,6 +2504,7 @@ function bindPlaybackRecovery() {
     if (!player.engineEvents) return;
     const video = $('#watchVideo');
     if (!player.clearing || video.error?.code === 2) {
+      if (tryDouyinHls()) return;
       reconnectLiveStream('播放出错，正在自动重连…');
     }
   });
@@ -2714,6 +2758,7 @@ function markPlaybackHealthy(st, now = monotonicNow()) {
 function triggerStallRecovery(st, reason) {
   if (!st || st.triggered || st.signal?.aborted) return;
   st.triggered = true;
+  if (!st.hasFrame && tryDouyinHls()) return;
   showPlayerMessage(reason, 'error');
   reconnectLiveStream(reason, { fromStall: true });
 }
@@ -3269,7 +3314,7 @@ async function playStream(stream) {
     if (signal.aborted) return;
     attachStream(stream, video, signal);
   } catch (err) {
-    if (signal.aborted) return;
+    if (signal.aborted || tryDouyinHls()) return;
     clearFirstFrameSession();
     clearPlayerEngine();
     player.phase = 'manual';
@@ -3476,6 +3521,8 @@ function attachStream(stream, video, signal) {
         // 桌面端直接在主线程 demux（1080p 直播足够用）
         enableWorker: !IS_DESKTOP,
         lowLatencyMode: false,
+        // 抖音大分片可边接收边解封装，保留原直播缓冲目标。
+        progressive: state.currentRoom?.platform === 'douyin',
         // 直播以「不卡」为第一优先，延迟稳定即可：留 5 个分片的缓冲（约 15-20s），
         // 网络抖一下也不会把 buffer 吃干净。原来的 3 个分片贴着边缘播，一波动就顿。
         liveSyncDurationCount: 5,
@@ -3515,6 +3562,7 @@ function attachStream(stream, video, signal) {
     const flv = mpegts.createPlayer({ type: 'flv', isLive: true, url: stream.url }, {
       customLoader: flvLoaderFor(signal, () => {
         if (signal.aborted || player.userPaused) return;
+        if (tryDouyinHls()) return;
         console.warn('[flv] 媒体数据处理失败，尝试自动重连');
         showPlayerMessage('FLV 数据处理异常，正在自动重连…', 'error');
         reconnectLiveStream('FLV 数据处理异常，正在自动重连…');
@@ -3540,6 +3588,7 @@ function attachStream(stream, video, signal) {
     flv.on(mpegts.Events.MEDIA_INFO, alignDesktopFlvStart(video, signal, ready));
     flv.on(mpegts.Events.ERROR, (errorType, errorDetail) => {
       if (signal.aborted || player.userPaused) return;
+      if (tryDouyinHls()) return;
       const networkType = mpegts.ErrorTypes?.NETWORK_ERROR || 'NetworkError';
       if (errorType !== networkType) {
         console.warn('[flv] 播放错误:', errorType, errorDetail);
@@ -3555,6 +3604,7 @@ function attachStream(stream, video, signal) {
     armFirstFrameProbe(stream, video, signal);
     armStallMonitor(video, signal);
   } else {
+    if (tryDouyinHls()) return;
     player.stallState = null;
     clearFirstFrameSession();
     showPlayerMessage('当前浏览器不支持平台返回的播放格式', 'error');
@@ -4396,6 +4446,17 @@ async function init() {
     if (!button || player.resolving || player.manualRetryRequired || player.hostOffline) return;
     closePlayerPopovers();
     clearFirstFrameSession();
+    if (state.currentRoom?.platform === 'douyin') {
+      const old = player.line;
+      const protocol = button.dataset.line === 'auto' ? 'auto' : currentQualityStreams()[Number(button.dataset.line)]?.type;
+      if (!protocol) return;
+      patchRoomPrefs(currentRoomKey(), { douyinProtocol: protocol });
+      selectDouyinLine();
+      renderQualityControls();
+      showQualityHint('');
+      if (old !== player.line || player.phase !== 'playing') playStream(currentQualityStreams()[player.line]);
+      return;
+    }
     player.line = Number(button.dataset.line);
     const stream = currentQualityStreams()[player.line];
     patchRoomPrefs(currentRoomKey(), { line: stream?.lineIndex ?? player.line });
