@@ -183,3 +183,36 @@ test('自动刷新先展示快房间，按钮不转圈，迟到结果不能覆�
   assert.equal(state.rooms[0].lastChecked, 3);
   assert.equal(state.rooms[1].live, true);
 });
+
+test('移除筛选平台的最后一个房间后自动返回全部平台', () => {
+  const filters = { querySelectorAll: () => [] };
+  const ui = runInNewContext(source + '\n({state, renderPlatformFilters, getVisibleRooms})', {
+    window: { matchMedia: () => ({}) }, document: { querySelector: () => filters },
+  });
+  ui.state.rooms = [{platform:'huya', key:'huya:1'}];
+  ui.state.platform = 'douyin';
+  ui.renderPlatformFilters();
+  assert.equal(ui.state.platform, 'all');
+  assert.equal(ui.getVisibleRooms().length, 1);
+});
+
+test('播放快捷键不占用输入框、组合键、原生按钮空格或重试中的播放操作', () => {
+  const { playbackShortcut, player } = runInNewContext(source + '\n({playbackShortcut, player})', {
+    window: { matchMedia: () => ({}) },
+  });
+  const press = (key, tag = 'body', props = {}) => playbackShortcut({
+    key, target: {closest: selector => selector.split(',').includes(tag)}, ...props,
+  });
+  assert.equal(press('m'), '#toggleSound');
+  assert.equal(press('f'), '#toggleFullscreen');
+  assert.equal(press('d'), '#toggleOverlay');
+  assert.equal(press('d','input'), undefined);
+  assert.equal(press('f','body',{ctrlKey:true}), undefined);
+  assert.equal(press('m','body',{repeat:true}), undefined);
+  assert.equal(press('ArrowDown','input'), undefined);
+  assert.equal(press('ArrowUp'), 0.05);
+  assert.equal(press(' ','button'), undefined);
+  assert.equal(press(' '), '#togglePlay');
+  player.phase = 'resolving';
+  assert.equal(press(' '), undefined);
+});

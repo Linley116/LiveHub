@@ -315,3 +315,34 @@ html[data-theme="light"] {
   #pinWatching { min-width: 0; font-size: 18px; }
   .lookup .search-box { padding-inline: 6px; gap: 4px; }
 }
+
+/* 搜索、空目录与对话框 */
+#searchHint { flex: none; font: inherit; font-size: 11px; color: var(--text-dim); padding: 2px 5px; border-radius: 5px; border: 1px solid var(--line); }
+.search-box:focus-within #searchHint, #searchInput:not(:placeholder-shown) + #searchHint { display: none; }
+#searchResults [aria-selected="true"] { background: var(--accent-soft); color: var(--accent-text); }
+.catalog-tools[hidden] { display: none; }
+#emptyAction, #importDialog .import-input button {
+  min-width: 68px; width: auto; padding-inline: 14px; height: 38px;
+  background: var(--field); color: var(--text); border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm); font-size: var(--fs-sm); font-weight: 600;
+}
+#emptyAction { margin-top: 16px; }
+#emptyAction:hover, #importDialog .import-input button:hover { background: var(--accent-soft); }
+#importDialog .import-input button:disabled { color: transparent; }
+#importDialog .import-input button:disabled::after { border-color: var(--text-dim); border-top-color: transparent; }
+#importDialog .import-form { grid-template-columns: minmax(0, 1fr); }
+.account-panel { overflow: auto; }
+.account-foot button { flex: none; }
+.toast { z-index: 80; }
+@media (max-height: 500px) {
+  .account-panel { max-height: 94dvh; }
+  .account-list { flex: none; overflow: visible; }
+  .catalog-empty { margin-top: 0; padding-block: 10px; }
+}
+@media (max-width: 680px), (hover: none) { #searchHint { display: none; } }
+@media (max-width: 480px) {
+  #importDialog .import-form { padding: 16px; }
+  .platform-filters { flex-wrap: wrap; }
+  .account-card { flex-wrap: wrap; gap: 8px; }
+  .account-body { min-width: 72px; }
+}
