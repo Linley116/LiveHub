@@ -13,7 +13,7 @@
     "desktop:dev": "electron desktop/main.cjs --remote-debugging-port=9333",
     "dist": "electron-builder --mac",
     "dist:mac": "electron-builder --mac",
-    "dist:win": "electron-builder --win nsis --x64 && npm run check:win",
+    "dist:win": "node scripts/build-windows.mjs && npm run check:win",
     "dist:linux": "electron-builder --linux",
     "dist:dir": "electron-builder --mac --dir",
     "dist:all": "electron-builder --mac --win --linux",
@@ -139,9 +139,6 @@
       "perMachine": false,
       "deleteAppDataOnUninstall": false,
       "artifactName": "LiveHub-Setup-${version}-${arch}.${ext}"
-    },
-    "toolsets": {
-      "nsis": "1.2.1"
     }
   },
   "author": "LiveHub",
