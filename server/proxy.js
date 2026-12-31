@@ -32,6 +32,23 @@ function hostAllowed(hostname) {
   return ALLOW.some((re) => re.test(hostname));
 }
 
+// 抖音部分主列表将子列表和分片委托给共享 CDN。只接受当前会话的
+// 播放列表实际列出的地址，避免把整个共享域名加入通用代理白名单。
+const douyinHlsTargets = new WeakMap();
+function rememberDouyinHls(signal, url) {
+  if (!/^[a-f0-9]{32}\.livehwc4\.com$/.test(url.hostname) ||
+      !/^https?:$/.test(url.protocol) || url.port || url.username || url.password ||
+      !/^\/pull-hls-[a-z0-9-]+\.douyincdn\.com\/media\/[^/]+\.(m3u8|ts)$/.test(url.pathname)) return;
+  let targets = douyinHlsTargets.get(signal);
+  if (!targets) {
+    targets = new Set();
+    douyinHlsTargets.set(signal, targets);
+  }
+  targets.delete(url.href);
+  targets.add(url.href);
+  if (targets.size > 128) targets.delete(targets.values().next().value);
+}
+
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 
 /** 私有/保留网段，禁止代理过去（防 SSRF） */
@@ -152,7 +169,11 @@ async function handleProxy(req, res, opts = {}) {
     return res.status(400).send('bad u');
   }
   if (!/^https?:$/.test(url.protocol)) return res.status(400).send('bad protocol');
-  if (!hostAllowed(url.hostname) && !ipHostAllowed(url)) {
+  const session = req.query.v ? sessionSignal(platform) : null;
+  const delegated = platform === 'douyin' && session && douyinHlsTargets.get(session)?.has(url.href);
+  // 长播时子列表会持续复用，不能被滚动更新的分片逐出。
+  if (delegated) rememberDouyinHls(session, url);
+  if (!delegated && !hostAllowed(url.hostname) && !ipHostAllowed(url)) {
     return res.status(403).send(`host not allowed: ${url.hostname}`);
   }
 
@@ -181,7 +202,6 @@ async function handleProxy(req, res, opts = {}) {
     client.abort(new DOMException('图片请求超时', 'TimeoutError'));
   }, 12000) : null;
   imageTimer?.unref();
-  const session = req.query.v ? sessionSignal(platform) : null;
   const stop = () => { client.abort(); res.destroy(); };
   session?.addEventListener('abort', stop, { once: true });
   res.once('close', () => {
@@ -193,7 +213,7 @@ async function handleProxy(req, res, opts = {}) {
   try {
     upstream = picture
       ? await requestPicture(url, headers, client.signal, req.query.backup === '1', opts.fetchPicture)
-      : await fetch(url.href, { headers, redirect: 'follow', signal: client.signal });
+      : await fetch(url.href, { headers, redirect: delegated ? 'error' : 'follow', signal: client.signal });
   } catch (err) {
     if (res.destroyed || res.writableEnded) return;
     if (timedImage && client.signal.reason?.name === 'TimeoutError') {
@@ -243,7 +263,9 @@ async function handleProxy(req, res, opts = {}) {
       res.destroy();
       return;
     }
-    const rewritten = rewritePlaylist(text, url, platform);
+    if (client.signal.aborted) return;
+    const trustedHls = platform === 'douyin' && (delegated || url.hostname.endsWith('.douyincdn.com'));
+    const rewritten = rewritePlaylist(text, url, platform, trustedHls ? session : null);
     res.set('Content-Type', 'application/vnd.apple.mpegurl');
     return res.send(rewritten);
   }
@@ -1086,10 +1108,12 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
 }
 
 /** 把 m3u8 中的分片、密钥、初始化段全部指向本代理 */
-function rewritePlaylist(text, baseUrl, platform) {
+function rewritePlaylist(text, baseUrl, platform, session) {
   const rewrite = (uri) => {
     try {
-      return proxyURL(platform, new URL(uri, baseUrl).href);
+      const target = new URL(uri, baseUrl);
+      if (session) rememberDouyinHls(session, target);
+      return proxyURL(platform, target.href);
     } catch {
       return uri;
     }

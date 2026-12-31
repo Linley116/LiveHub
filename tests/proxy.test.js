@@ -548,3 +548,51 @@ test('抖音视频代理允许 douyinliving 子域并拒绝相似域名', async 
   }
   assert.equal(upstream.mock.callCount(), 1);
 });
+
+test('抖音 HLS 只代理当前会话播放列表实际委托的子列表和分片', async t => {
+  const { proxyURL } = await import('../server/proxy.js');
+  const { invalidateSession } = await import('../server/lib/session.js');
+  const master = 'https://pull-hls-f96.douyincdn.com/media/mock.m3u8';
+  const edge = 'https://' + 'a'.repeat(32) + '.livehwc4.com/pull-hls-f96.douyincdn.com/media/';
+  const level = edge + 'live.m3u8?test=1';
+  const segment = edge + 'part.ts';
+  const rejected = [
+    level.replace('.com/', '.com.invalid/'), level.replace('.com/', '.com:8080/'),
+    level.replace('pull-hls-f96.douyincdn.com', 'other.invalid'), edge + 'wrong.html',
+  ];
+  let offset = 0;
+  const upstream = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url === master) return new Response(['#EXTM3U', level, ...rejected].join('\n'));
+    assert.equal(options.redirect, 'error');
+    if (url === level) {
+      const parts = Array.from({ length: 8 }, () => 'seg' + offset++ + '.ts');
+      return new Response(['#EXTM3U', 'part.ts', ...parts].join('\n'));
+    }
+    assert.equal(url, segment);
+    return new Response(null, { status: 204 });
+  });
+  async function request(link) {
+    const query = Object.fromEntries(new URL(link, 'http://localhost').searchParams);
+    const res = Object.assign(new EventEmitter(), {
+      code: 200, set() {}, status(code) { this.code = code; return this; },
+      end() {}, send(body) { this.body = body; },
+    });
+    await proxyHandler({ headers: {}, query }, res);
+    res.emit('close');
+    return res;
+  }
+  const link = url => proxyURL('douyin', url);
+  assert.equal((await request(link(level))).code, 403);
+  const [, child, ...blocked] = (await request(link(master))).body.split('\n');
+  for (const path of [...blocked, link(level + 'x'), proxyURL('huya', level), link(level).split('&v=')[0]]) {
+    assert.equal((await request(path)).code, 403);
+  }
+  assert.equal(upstream.mock.callCount(), 1);
+  const [, part, oldest] = (await request(child)).body.split('\n');
+  assert.equal((await request(part)).code, 204);
+  for (let i = 0; i < 20; i++) assert.equal((await request(child)).code, 200);
+  assert.equal((await request(oldest)).code, 403);
+  invalidateSession('douyin');
+  assert.equal((await request(child)).code, 410);
+  assert.equal((await request(link(level))).code, 403);
+});
