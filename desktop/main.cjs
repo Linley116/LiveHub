@@ -473,6 +473,31 @@ function initialWindowSize() {
   return fitWindow(1460, 940, 1120, 720, area);
 }
 
+// 让 HTML 全屏继续管理播放器、弹幕和 Esc，窗口在当前桌面展开，
+// 避开切换 Space 时 AppKit 用静态截图覆盖实时视频的过渡动画。
+function bindPlayerFullscreen(win) {
+  const wc = win.webContents;
+  let expanded = false;
+  win.on('enter-html-full-screen', () => {
+    if (expanded || win.isFullScreen() || win.isSimpleFullScreen()) return;
+    // 当前桌面全屏会延伸到内屏摄像头区域，预留主窗口所在屏幕的顶部安全区。
+    const display = screen.getDisplayMatching(win.getBounds());
+    const top = display.internal ? Math.max(0, display.workArea.y - display.bounds.y) : 0;
+    wc.send('livehub:fullscreen-top', top);
+    win.setSimpleFullScreen(true);
+    expanded = true;
+  });
+  function restore() {
+    if (!expanded || win.isDestroyed()) return;
+    expanded = false;
+    win.setSimpleFullScreen(false);
+    if (!wc.isDestroyed() && !wc.isCrashed()) wc.send('livehub:fullscreen-top', 0);
+  }
+  win.on('leave-html-full-screen', restore);
+  wc.on('did-navigate', restore);
+  wc.on('render-process-gone', restore);
+}
+
 function buildWindow() {
   const iconPath = appIconPath();
   mainWindow = new BrowserWindow({
@@ -489,6 +514,7 @@ function buildWindow() {
     }),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
+      disableHtmlFullscreenWindowResize: process.platform === 'darwin',
       contextIsolation: true,
       nodeIntegration: false,
       webviewTag: false,   // 已移除「平台官方页」内嵌，不再需要 webview 权限
@@ -497,6 +523,7 @@ function buildWindow() {
   });
 
   require('./minimized-playback.cjs').bindMinimizedPlayback(mainWindow);
+  if (process.platform === 'darwin') bindPlayerFullscreen(mainWindow);
   // 主文档重载或崩溃后，旧页面无法再请求关闭后台窗口。页内路由不触发 did-navigate。
   mainWindow.webContents.on('did-navigate', closeRoomWindows);
   mainWindow.webContents.on('render-process-gone', closeRoomWindows);

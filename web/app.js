@@ -3616,16 +3616,20 @@ function holdWindowLayout() {
   shell.style.width = w + 'px';
   shell.style.height = h + 'px';
   let timer;
+  // 退出时可能先收到一串中间尺寸。等窗口真正还原后再解除底层布局。
+  const restored = () => window.innerWidth === w && window.innerHeight === h;
+  const onResize = () => { if (restored()) release(); };
   const release = () => {
-    window.removeEventListener('resize', release);
+    window.removeEventListener('resize', onResize);
     clearTimeout(timer);
     shell.style.width = '';
     shell.style.height = '';
     restoreWindowLayout = null;
   };
   restoreWindowLayout = (force = false) => {
-    if (force || (window.innerWidth === w && window.innerHeight === h)) return release();
-    window.addEventListener('resize', release, { once: true });
+    if (force || restored()) return release();
+    window.addEventListener('resize', onResize);
+    clearTimeout(timer);
     timer = setTimeout(release, 800);
   };
 }

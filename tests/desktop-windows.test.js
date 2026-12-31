@@ -9,7 +9,7 @@ const source = readFileSync(new URL('../desktop/main.cjs', import.meta.url), 'ut
 const require = createRequire(import.meta.url);
 
 // 运行主进程的窗口逻辑。模拟 Electron 生命周期，让 CI 无需图形环境或真实账号。
-function fixture({ platform = 'darwin', primary = true, workAreaSize = { width: 1440, height: 843 } } = {}) {
+function fixture({ display = {}, platform = 'darwin', primary = true, workAreaSize = { width: 1440, height: 843 } } = {}) {
   const windows = [], timers = new Map(), releases = [];
   const app = Object.assign(new EventEmitter(), {
     requestSingleInstanceLock: () => primary,
@@ -40,7 +40,7 @@ function fixture({ platform = 'darwin', primary = true, workAreaSize = { width: 
     }
   }
   const deps = {
-    electron: { app, screen: { getDisplayMatching: () => ({ workAreaSize }), getPrimaryDisplay: () => ({ workAreaSize }) }, BrowserWindow: Window, session: { fromPartition: partition => ({
+    electron: { app, screen: { getDisplayMatching: () => ({ workAreaSize, ...display }), getPrimaryDisplay: () => ({ workAreaSize }) }, BrowserWindow: Window, session: { fromPartition: partition => ({
       clearStorageData: async () => releases.push(partition),
       clearCache: async () => releases.push('cache'),
     }) } },
@@ -293,7 +293,7 @@ test('预加载仅传递主视频静音播放的状态变化，零音量、结�
   const events = new EventEmitter();
   const reports = [];
   const deferred = [];
-  const ipcRenderer = { send: (...args) => reports.push(args) };
+  const ipcRenderer = Object.assign(new EventEmitter(), { send: (...args) => reports.push(args) });
   const contextBridge = { exposeInMainWorld() {} };
   runInNewContext(readFileSync(new URL('../desktop/preload.cjs', import.meta.url), 'utf8'), {
     require: () => ({ ipcRenderer, contextBridge }), process,
@@ -412,4 +412,59 @@ test('Windows 二次启动唤回主窗口，新进程退出，任务栏 ID 与�
   assert.equal(main.focused, true);
   assert.equal(f.windows.length, 1);
   assert.equal(fixture({ platform: 'win32', primary: false }).app.quitting, true);
+});
+
+test('Mac 播放器全屏留在当前桌面，退出、重载和渲染进程异常均归还窗口', () => {
+  const f = fixture({ display: { internal: true, bounds: { y: -956 }, workArea: { y: -923 } } });
+  const win = f.buildWindow();
+  win.webContents.setBackgroundThrottling = () => {};
+  assert.equal(win.options.webPreferences.disableHtmlFullscreenWindowResize, true);
+  const actions = [];
+  let native = false, simple = false;
+  win.isFullScreen = () => native;
+  win.isSimpleFullScreen = () => simple;
+  win.setSimpleFullScreen = value => { simple = value; actions.push(value); };
+  win.webContents.isDestroyed = () => false;
+  win.webContents.isCrashed = () => false;
+  win.webContents.send = (channel, value) => {
+    assert.equal(channel, 'livehub:fullscreen-top');
+    actions.push(value);
+  };
+  for (const event of ['leave-html-full-screen', 'did-navigate', 'render-process-gone']) {
+    win.emit('enter-html-full-screen');
+    win.emit('enter-html-full-screen');
+    (event === 'leave-html-full-screen' ? win : win.webContents).emit(event);
+    win.emit('leave-html-full-screen');
+    assert.deepEqual(actions.splice(0), [33, true, false, 0]);
+  }
+  native = true;
+  win.emit('enter-html-full-screen');
+  win.emit('leave-html-full-screen');
+  assert.deepEqual(actions, []);
+  native = false;
+  simple = true;
+  win.emit('enter-html-full-screen');
+  win.emit('leave-html-full-screen');
+  assert.deepEqual(actions, []);
+  for (const platform of ['win32', 'linux']) {
+    const other = fixture({ platform }).buildWindow();
+    assert.equal(other.options.webPreferences.disableHtmlFullscreenWindowResize, false);
+    assert.equal(other.listenerCount('enter-html-full-screen'), process.platform === 'darwin' ? 1 : 0);
+  }
+});
+
+test('Mac 预加载将全屏安全区传给页面，退出时复位', () => {
+  const ipcRenderer = new EventEmitter();
+  const changes = [];
+  runInNewContext(readFileSync(new URL('../desktop/preload.cjs', import.meta.url), 'utf8'), {
+    process: { platform: 'darwin', versions: {} },
+    require: () => ({ ipcRenderer, contextBridge: { exposeInMainWorld() {} } }),
+    document: {
+      addEventListener() {},
+      documentElement: { style: { setProperty: (...args) => changes.push(args) } },
+    },
+  });
+  ipcRenderer.emit('livehub:fullscreen-top', {}, 33);
+  ipcRenderer.emit('livehub:fullscreen-top', {}, 0);
+  assert.deepEqual(changes, [['--fullscreen-top', '33px'], ['--fullscreen-top', '0px']]);
 });
