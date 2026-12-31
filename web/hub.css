@@ -638,6 +638,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
  * 元素全屏时只有该元素本身进入 top layer，它的兄弟节点（弹幕浮层）会被排除在外渲染不出来。
  */
 .watch-player:fullscreen { max-width: none !important; width: 100vw; height: 100vh; border: 0; border-radius: 0; box-shadow: none; }
+/* 当前桌面全屏时，视频和弹幕的可用高度保持一致。 */
+.watch-player:fullscreen { padding-top: var(--fullscreen-top, 0px); }
+.watch-player:fullscreen .danmaku-overlay { top: var(--fullscreen-top, 0px); max-height: 100cqh; }
 .watch-player:fullscreen .player-message { font-size: var(--fs-sm); }
 
 /* ---------- 侧栏账号入口 ---------- */

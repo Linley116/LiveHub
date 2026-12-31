@@ -1,6 +1,12 @@
 // 桌面端桥：只暴露登录/退出/同步账号这几件事，不开任何 Node 能力。
 const { contextBridge, ipcRenderer } = require('electron');
 
+if (process.platform === 'darwin') {
+  ipcRenderer.on('livehub:fullscreen-top', (_, top) => {
+    document.documentElement?.style.setProperty('--fullscreen-top', top + 'px');
+  });
+}
+
 // 只上报主播放器的静音播放状态，不向页面开放调度控制权限。
 let silentPlayback = false;
 function syncSilentPlayback({ target: video, type }) {

@@ -1117,6 +1117,9 @@ test('Mac 退出全屏在窗口恢复后解除原布局，缺少 resize 时也�
     events.dispatchEvent(new Event('fullscreenchange'));
     assert.equal(shell.style.height, '760px');
     if (resize) {
+      window.innerWidth = 1360;
+      window.dispatchEvent(new Event('resize'));
+      assert.equal(shell.style.width, '1250px');
       window.innerWidth = 1250;
       window.dispatchEvent(new Event('resize'));
     } else await f.advanceBy(900);
