@@ -9,9 +9,13 @@ const source = readFileSync(new URL('../desktop/main.cjs', import.meta.url), 'ut
 const require = createRequire(import.meta.url);
 
 // 运行主进程的窗口逻辑。模拟 Electron 生命周期，让 CI 无需图形环境或真实账号。
-function fixture({ platform = 'darwin', workAreaSize = { width: 1440, height: 843 } } = {}) {
+function fixture({ platform = 'darwin', primary = true, workAreaSize = { width: 1440, height: 843 } } = {}) {
   const windows = [], timers = new Map(), releases = [];
-  const app = Object.assign(new EventEmitter(), { whenReady: () => new Promise(() => {}) });
+  const app = Object.assign(new EventEmitter(), {
+    requestSingleInstanceLock: () => primary,
+    quit() { this.quitting = true; },
+    setAppUserModelId(id) { this.modelId = id; },
+    whenReady: () => new Promise(() => {}) });
   class Window extends EventEmitter {
     constructor(options) {
       super();
@@ -20,6 +24,12 @@ function fixture({ platform = 'darwin', workAreaSize = { width: 1440, height: 84
       windows.push(this);
     }
     destroy() { this.close(); }
+    getBounds() { return this.options; }
+    isMinimized() { return !!this.minimized; }
+    isVisible() { return !!this.shows; }
+    restore() { this.minimized = false; }
+    focus() { this.focused = true; }
+    moveTop() {}
     isDestroyed() { return !!this.closed; }
     close() { this.closed = true; this.emit('closed'); }
     show() { this.shows = (this.shows || 0) + 1; }
@@ -30,7 +40,7 @@ function fixture({ platform = 'darwin', workAreaSize = { width: 1440, height: 84
     }
   }
   const deps = {
-    electron: { app, screen: { getPrimaryDisplay: () => ({ workAreaSize }) }, BrowserWindow: Window, session: { fromPartition: partition => ({
+    electron: { app, screen: { getDisplayMatching: () => ({ workAreaSize }), getPrimaryDisplay: () => ({ workAreaSize }) }, BrowserWindow: Window, session: { fromPartition: partition => ({
       clearStorageData: async () => releases.push(partition),
       clearCache: async () => releases.push('cache'),
     }) } },
@@ -49,7 +59,7 @@ function fixture({ platform = 'darwin', workAreaSize = { width: 1440, height: 84
   env.hasAuthCookie = async () => false;
   env.syncAccount = async () => { syncs++; return { ok: true }; };
   const poll = () => [...timers].find(([, ms]) => ms === 1200)?.[0];
-  return { ...api, env, windows, timers, releases, poll, syncs: () => syncs };
+  return { ...api, app, env, windows, timers, releases, poll, syncs: () => syncs };
 }
 
 test('预建窗口只在服务就绪后导航，首绘只显示一次，关闭后可以重开', async () => {
@@ -375,4 +385,31 @@ test('macOS 全屏过渡忽略瞬时遮挡，真实最小化优先，恢复正�
   wc.emit('render-process-gone');
   assert.equal(timers.size, 0);
   assert.equal(throttle.at(-1), true);
+});
+
+test('Windows 高缩放工作区保留原生窗口控件，登录页也不越过任务栏', async () => {
+  const f = fixture({ platform: 'win32', workAreaSize: { width: 1024, height: 600 } });
+  const main = f.buildWindow().options;
+  assert.deepEqual([main.width, main.height, main.minWidth, main.minHeight], [1024, 600, 800, 520]);
+  assert.equal(main.titleBarStyle, 'default');
+  assert.equal(main.trafficLightPosition, undefined);
+  assert.equal(main.autoHideMenuBar, true);
+  await f.openLogin('douyin');
+  assert.equal(f.windows[1].options.height, 600);
+  assert.equal(f.windows[1].options.autoHideMenuBar, true);
+});
+
+test('Windows 二次启动唤回主窗口，新进程退出，任务栏 ID 与安装器一致', async () => {
+  const f = fixture({ platform: 'win32' });
+  assert.equal(f.app.modelId, require('../package.json').build.appId);
+  f.start();
+  await f.createWindow(1);
+  const main = f.windows[0];
+  main.emit('ready-to-show');
+  main.minimized = true;
+  f.app.emit('second-instance');
+  assert.equal(main.minimized, false);
+  assert.equal(main.focused, true);
+  assert.equal(f.windows.length, 1);
+  assert.equal(fixture({ platform: 'win32', primary: false }).app.quitting, true);
 });

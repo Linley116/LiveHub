@@ -195,3 +195,63 @@ test('同轮弹幕合并写入，续传游标与状态有序，单条消息无�
     t.mock.timers.tick(60000);
   }
 });
+
+test('重新联网立即唤醒弹幕退避，旧连接迟到的关闭和消息不干扰新订阅', async t => {
+  const { recoverDanmaku } = await import('../server/danmaku/hub.js');
+  const calls = [], messages = [];
+  connector(t, opts => {
+    calls.push(opts);
+    return { close: () => opts.onClose(null) };
+  });
+  const leave = subscribe('huya', '41', (type, item) => {
+    if (type === 'message') messages.push(item.content);
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  calls[0].onClose(null);
+  recoverDanmaku('huya', '42');
+  assert.equal(calls.length, 1);
+  recoverDanmaku('huya', '41');
+  recoverDanmaku('huya', '41');
+  await new Promise(resolve => setImmediate(resolve));
+  calls[0].onClose(null);
+  calls[0].onMessage({ content: 'old' });
+  calls[1].onMessage({ content: 'new' });
+  t.mock.timers.tick(30000);
+  assert.deepEqual(messages, ['new']);
+  assert.equal(calls.length, 2);
+  leave();
+  t.mock.timers.tick(60000);
+  assert.equal(getDanmakuStatus('huya').activeRooms, 0);
+});
+
+test('唤醒不重连已退出、被平台拒绝或刚收到消息的弹幕', async t => {
+  const { recoverDanmaku } = await import('../server/danmaku/hub.js');
+  const calls = [];
+  connector(t, opts => { calls.push(opts); return { close() {} }; });
+  const leave = ['51', '52', '53'].map(id => subscribe('huya', id, () => {}));
+  await new Promise(resolve => setImmediate(resolve));
+  calls[0].onClose(null);
+  leave[0]();
+  calls[1].onClose({ fatal: true, message: 'blocked' });
+  calls[2].onMessage({ content: 'ok' });
+  for (const id of ['51', '52', '53']) recoverDanmaku('huya', id);
+  assert.equal(calls.length, 3);
+  leave[1]();
+  leave[2]();
+  t.mock.timers.tick(60000);
+});
+
+test('弹幕退避期间离开不在后台重连，空闲回收前回来只建立一次连接', async t => {
+  const calls = [];
+  connector(t, opts => { calls.push(opts); return { close() {} }; });
+  const leave = subscribe('huya', '61', () => {});
+  await new Promise(resolve => setImmediate(resolve));
+  calls[0].onClose(null);
+  leave();
+  t.mock.timers.tick(5000);
+  assert.equal(calls.length, 1);
+  const back = subscribe('huya', '61', () => {});
+  assert.equal(calls.length, 2);
+  back();
+  t.mock.timers.tick(60000);
+});

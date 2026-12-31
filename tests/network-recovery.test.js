@@ -1223,3 +1223,82 @@ test('斗鱼短停顿恢复时恰逢缓冲低谷，后续连续余量仍能佐�
   // 真实损失约 2 秒，四秒保护线只允许前移 1.68 秒。
   assert.ok(Math.abs(f.video.currentTime - 108.68) < 0.001);
 });
+
+test('休眠漏掉 online 后自动恢复同房播放，重复唤醒不重复取流', async () => {
+  const f = createFixture({ isDesktop: true, onFetch: async url => url === '/api/prefs' ? jsonResponse({}) :
+    jsonResponse({ live: true, streams: [{ type: 'flv', url: '/resume.flv' }] }) });
+  installFakeFlv(f.env);
+  f.state.currentRoom = { platform: 'douyu', roomId: '1', key: 'douyu:1' };
+  f.nav.onLine = false;
+  f.env.handleNetworkOffline();
+  f.env.handleSystemResume();
+  assert.equal(f.resolveCalls().length, 0);
+  f.nav.onLine = true;
+  f.env.handleSystemResume();
+  f.env.handleSystemResume();
+  await f.advanceBy(5000);
+  assert.equal(f.resolveCalls().length, 1);
+  assert.equal(f.player.networkOffline, false);
+});
+
+test('播放中唤醒补查过期侧栏，最小化时推迟，健康视频和用户暂停不受影响', async () => {
+  for (const paused of [true, false]) {
+    const room = { key: 'huya:1', platform: 'huya', roomId: '1', status: 'live', lastChecked: -90000 };
+    const f = createFixture({ onFetch: async () => jsonResponse({ rooms: [{ ...room, status: 'offline', lastChecked: 10000 }] }) });
+    f.state.rooms = [room];
+    f.state.currentRoom = { ...room, key: 'huya:2', roomId: '2' };
+    f.player.phase = 'playing';
+    f.player.userPaused = paused;
+    f.env.renderSidebar = () => {};
+    f.env.document.hidden = true;
+    f.env.handleSystemResume();
+    await f.advanceBy(100);
+    assert.equal(f.state.rooms[0].status, 'live');
+    f.env.document.hidden = false;
+    f.env.handlePlaybackVisibility();
+    await f.advanceBy(100);
+    assert.equal(f.state.rooms[0].status, 'offline');
+    assert.equal(f.player.userPaused, paused);
+    assert.equal(f.resolveCalls().length, 0);
+  }
+});
+
+test('唤醒不重载正在取流的抖音页面，聚焦补收联网事件也不抢播', async () => {
+  const f = createFixture({ isDesktop: true });
+  let reloads = 0;
+  f.win.livehub.danmaku = {
+    open: async () => {}, close: async () => {}, recover: async () => { reloads++; },
+  };
+  const room = f.state.currentRoom = { key: 'douyin:1', roomId: '1', platform: 'douyin' };
+  f.env.startDanmaku(room);
+  f.player.phase = 'resolving';
+  f.env.handleSystemResume();
+  assert.equal(reloads, 0);
+  f.player.userPaused = true;
+  f.env.handleNetworkOffline();
+  f.win.dispatchEvent(new Event('focus'));
+  f.win.dispatchEvent(new Event('focus'));
+  assert.equal(f.player.networkOffline, false);
+  assert.equal(reloads, 1);
+  assert.equal(f.resolveCalls().length, 0);
+});
+
+test('断网启动未收到 offline 事件，首次联网立即更新过期首页和侧栏', async () => {
+  const room = { key: 'huya:1', platform: 'huya', roomId: '1', status: 'offline', lastChecked: -90000 };
+  let requests = 0;
+  const f = createFixture({ online: false, onFetch: async () => {
+    requests++;
+    return jsonResponse({ rooms: [{ ...room, status: 'live', live: true, lastChecked: 10000 }] });
+  } });
+  let cards = 0, sidebar = 0;
+  f.env.renderRooms = () => cards++;
+  f.env.renderSidebar = () => sidebar++;
+  f.state.rooms = [room];
+  f.env.refreshDueRooms();
+  assert.equal(requests, 0);
+  f.nav.onLine = true;
+  f.win.dispatchEvent(new Event('online'));
+  f.win.dispatchEvent(new Event('online'));
+  await f.advanceBy(100);
+  assert.deepEqual([requests, cards, sidebar], [1, 1, 1]);
+});

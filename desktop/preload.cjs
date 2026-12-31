@@ -22,6 +22,11 @@ for (const event of ['play', 'pause', 'volumechange', 'ended', 'emptied', 'error
 }
 
 contextBridge.exposeInMainWorld('livehub', {
+  onResume(handler) {
+    const listener = () => handler();
+    ipcRenderer.on('livehub:resume', listener);
+    return () => ipcRenderer.removeListener('livehub:resume', listener);
+  },
   onMinimized(handler) {
     const listener = (_, value) => handler(value === true);
     ipcRenderer.on('livehub:minimized', listener);
@@ -43,6 +48,7 @@ contextBridge.exposeInMainWorld('livehub', {
    * 页面自己算签名拿弹幕，主进程把响应体回灌给本地服务解码。
    */
   danmaku: {
+    recoverChat: (platform, roomId) => ipcRenderer.send('livehub:recover-chat', String(platform), String(roomId)),
     open: (roomId) => ipcRenderer.invoke('livehub:danmaku-open', String(roomId)),
     recover: (roomId) => ipcRenderer.invoke('livehub:danmaku-recover', String(roomId)),
     close: (roomId) => ipcRenderer.invoke('livehub:danmaku-close', String(roomId)),

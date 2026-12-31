@@ -4,15 +4,17 @@
 const path = require('node:path');
 const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
-const { app, BrowserWindow, ipcMain, shell, session, nativeImage, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, session, nativeImage, screen, powerMonitor } = require('electron');
 const shadow = require('./shadow.cjs');
 
 /** 数据目录：打包后指到 userData，开发时是仓库里的 data/ */
 let dataDir = null;
 const sender = require('./sender.cjs');
+const isWindows = process.platform === 'win32';
 
 const UA =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ' +
+  (isWindows ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ' :
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) ') + 'AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const PLATFORMS = ['bilibili', 'huya', 'douyu', 'douyin'];
@@ -283,10 +285,9 @@ async function openLogin(platform, options = {}) {
   }
 
   const win = new BrowserWindow({
-    width: meta.loginSize?.width || 620,
-    height: meta.loginSize?.height || 780,
-    minWidth: 420,
-    minHeight: 560,
+    ...fitWindow(meta.loginSize?.width || 620, meta.loginSize?.height || 780, 420, 560,
+      isWindows ? windowsWorkArea(mainWindow) : null),
+    ...(isWindows ? { autoHideMenuBar: true } : {}),
     title: `登录 ${meta.name}`,
     parent: mainWindow || undefined,
     backgroundColor: '#ffffff',
@@ -334,7 +335,7 @@ async function openLogin(platform, options = {}) {
       return { action: 'deny' };
     }
     // 自定义协议（各类 App 唤起）交给系统，自己加载会直接失败
-    shell.openExternal(url);
+    if (!isWindows) shell.openExternal(url);
     return { action: 'deny' };
   });
 
@@ -453,13 +454,23 @@ function closeRoomWindows() {
   sender.closeAllSenders();
 }
 
-// macOS 在显示窗口时会把超出工作区的高度压回屏幕内。先按工作区排版，
-// 避免第一帧之后底部控件上移，导致已瞄准的第一次点击落空。
+// Electron 的 workAreaSize 已按系统缩放折算为逻辑像素。登录窗口跟随主窗口所在屏幕。
+function windowsWorkArea(parent) {
+  return (parent ? screen.getDisplayMatching(parent.getBounds()) : screen.getPrimaryDisplay()).workAreaSize;
+}
+
+function fitWindow(width, height, minWidth, minHeight, area) {
+  if (area) {
+    width = Math.min(width, area.width);
+    height = Math.min(height, area.height);
+  }
+  return { width, height, minWidth: Math.min(minWidth, width), minHeight: Math.min(minHeight, height) };
+}
+
 function initialWindowSize() {
+  if (isWindows) return fitWindow(1460, 940, 800, 520, windowsWorkArea());
   const area = process.platform === 'darwin' ? screen.getPrimaryDisplay().workAreaSize : null;
-  const width = Math.min(1460, area?.width ?? 1460);
-  const height = Math.min(940, area?.height ?? 940);
-  return { width, height, minWidth: Math.min(1120, width), minHeight: Math.min(720, height) };
+  return fitWindow(1460, 940, 1120, 720, area);
 }
 
 function buildWindow() {
@@ -471,12 +482,11 @@ function buildWindow() {
     // Windows / Linux 任务栏图标；macOS 的 Dock 图标走下面的 app.dock.setIcon
     ...(iconPath ? { icon: iconPath } : {}),
     show: false,
-    // 接管标题栏：系统的浅灰标题条和页面近黑底色永远是两截，
-    // 看起来像「外面套了个壳」。改成隐藏式标题栏后红绿灯直接浮在侧栏上，
-    // 整窗只剩一块深色画布；顶部 46px 拖拽区在页面里用 .window-bar 提供。
-    titleBarStyle: 'hiddenInset',
-    // 灯组宽 52（12×3 + 8×2），轨道 80 → x=14 时左右各留 14px；y=17 让灯在 46px 顶区上下居中
-    trafficLightPosition: { x: 14, y: 17 },
+    // Windows 保留系统按钮、贴靠布局和原生缩放边框。
+    ...(isWindows ? { titleBarStyle: 'default', autoHideMenuBar: true } : {
+      titleBarStyle: 'hiddenInset',
+      trafficLightPosition: { x: 14, y: 17 },
+    }),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -504,7 +514,9 @@ async function createWindow(port, win = buildWindow()) {
 
   // 站外链接交给系统浏览器，不在应用里乱开窗
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (!url.startsWith(`http://127.0.0.1:${port}`)) shell.openExternal(url);
+    if (/^https?:\/\//i.test(url) && !url.startsWith(`http://127.0.0.1:${port}/`)) {
+      shell.openExternal(url).catch(() => {});
+    }
     return { action: 'deny' };
   });
 
@@ -535,7 +547,17 @@ function prepareDataDir() {
   return dir;
 }
 
-app.whenReady().then(async () => {
+// 第二次启动仅唤回原窗口，避免两个服务同时写同一份主播库。
+const primaryInstance = !isWindows || app.requestSingleInstanceLock();
+if (!primaryInstance) app.quit();
+else if (isWindows) {
+  app.setAppUserModelId('com.livehub.desktop');
+  app.on('second-instance', () => {
+    if (mainWindow && serverPort) revealWindow(mainWindow);
+  });
+}
+
+if (primaryInstance) app.whenReady().then(async () => {
   prepareDataDir();
 
   // macOS：开发模式下 Dock 会显示 Electron 图标，这里换成 LiveHub 图标。
@@ -575,6 +597,13 @@ app.whenReady().then(async () => {
     });
     const { ingestPush } = await import('../server/danmaku/douyin.js');
     registerIpc(ingestPush);
+    const { recoverDanmaku } = await import('../server/danmaku/hub.js');
+    ipcMain.on('livehub:recover-chat', (event, platform, roomId) => {
+      if (event.sender === mainWindow?.webContents) recoverDanmaku(platform, roomId);
+    });
+    powerMonitor.on('resume', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('livehub:resume');
+    });
     await createWindow(serverPort, initialWindow);
     // 上次登录留下的 cookie 再推一次，保证服务端和 session 一致
     syncAllAccounts().catch(() => {});
