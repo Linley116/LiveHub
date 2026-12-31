@@ -226,7 +226,8 @@ function installFakeHls(env) {
   class FakeHls {
     static Events = { ERROR: 'error', MANIFEST_PARSED: 'manifest_parsed' };
     static isSupported() { return true; }
-    constructor() {
+    constructor(config) {
+      this.config = config;
       this.handlers = new Map();
       this.destroyed = false;
       instances.push(this);
@@ -1301,4 +1302,87 @@ test('断网启动未收到 offline 事件，首次联网立即更新过期首�
   f.win.dispatchEvent(new Event('online'));
   await f.advanceBy(100);
   assert.deepEqual([requests, cards, sidebar], [1, 1, 1]);
+});
+
+async function douyinLines(prefs = {}, types = ['flv', 'hls']) {
+  const room = { key: 'douyin:7', platform: 'douyin', roomId: '7' };
+  const streams = types.map(type => ({ type, quality: 'HD', name: type, url: '/' + type }));
+  streams.push({ type: 'hls', quality: 'SD', name: 'SD', url: '/sd' });
+  const f = createFixture({ onFetch: async url => url === '/api/prefs'
+    ? jsonResponse({ [room.key]: prefs })
+    : jsonResponse({ live: true, qualityMode: 'local', quality: 'HD', qualities: [{ id: 'HD' }, { id: 'SD' }], streams }) });
+  const flvs = installFakeFlv(f.env);
+  const hlss = installFakeHls(f.env);
+  f.state.currentRoom = room;
+  await f.loadWatchRoom(room);
+  await f.flush();
+  return { ...f, flvs, hlss };
+}
+
+test('抖音旧序号进入自动模式，同档 FLV 优先且不依赖列表顺序', async () => {
+  for (const types of [['flv', 'hls'], ['hls', 'flv']]) {
+    const f = await douyinLines({ line: types.indexOf('hls') }, types);
+    assert.equal(f.flvs.length, 1);
+    assert.equal(f.hlss.length, 0);
+    assert.match(f.getNode('#lineOptions').innerHTML, /自动 · FLV/);
+  }
+});
+
+test('抖音自动起播 FLV 失败只切一次同档 HLS，不重新解析或覆盖偏好', async () => {
+  const f = await douyinLines();
+  f.flvs[0].emit('error', 'NetworkError');
+  await f.flush();
+  assert.ok(f.flvs[0].destroyed);
+  assert.equal(f.hlss.length, 1);
+  assert.equal(f.player.line, 1);
+  assert.equal(f.hlss[0].config.progressive, true);
+  assert.match(f.getNode('#lineOptions').innerHTML, /自动 · HLS/);
+  f.flvs[0].emit('error', 'NetworkError');
+  await f.flush();
+  assert.equal(f.resolveCalls().length, 1);
+  assert.equal(f.hlss.length, 1);
+  await f.loadWatchRoom(f.state.currentRoom);
+  await f.flush();
+  assert.equal(f.flvs.length, 2);
+});
+
+test('抖音手选协议按名称恢复，换档不串线，只有 HLS 时直接播放', async () => {
+  const f = await douyinLines({ douyinProtocol: 'hls' });
+  assert.ok(f.player.hls);
+  await f.env.changeQuality('SD');
+  await f.flush();
+  assert.equal(f.player.line, 0);
+  await f.env.changeQuality('HD');
+  await f.flush();
+  assert.equal(f.player.line, 1);
+  assert.ok(f.player.hls);
+  assert.ok((await douyinLines({}, ['hls'])).player.hls);
+  const manual = await douyinLines({ douyinProtocol: 'flv' });
+  manual.flvs[0].emit('error', 'NetworkError');
+  await manual.flush();
+  assert.equal(manual.hlss.length, 0);
+});
+
+test('抖音自动回退不跨画质，不打断暂停、离线或已稳定的播放', async () => {
+  for (const mode of ['noBackup', 'paused', 'offline', 'playing']) {
+    const f = await douyinLines({}, mode === 'noBackup' ? ['flv'] : undefined);
+    if (mode === 'paused') f.player.userPaused = true;
+    if (mode === 'offline') f.nav.onLine = false;
+    if (mode === 'playing') f.player.phase = 'playing';
+    f.flvs[0].emit('error', 'NetworkError');
+    await f.flush();
+    assert.equal(f.hlss.length, 0, mode);
+  }
+});
+
+test('抖音 FLV 未出首帧且看门狗超时，尝试已解析的 HLS', async () => {
+  const f = await douyinLines();
+  const st = f.player.stallState;
+  f.env.triggerStallRecovery(st, '未出画');
+  await f.flush();
+  assert.ok(st.signal.aborted);
+  assert.equal(f.hlss.length, 1);
+  assert.equal(f.resolveCalls().length, 1);
+  f.env.triggerStallRecovery(st, '旧事件');
+  assert.equal(f.hlss.length, 1);
 });

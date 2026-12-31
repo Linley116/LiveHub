@@ -98,3 +98,14 @@ test('按房间保存画面模式，拒绝未知值', async t => {
     assert.equal((await (await reload()).listPrefs())['test:' + fit].fit, fit);
   }
 });
+
+test('抖音协议偏好独立持久化，忽略无效值并保留旧线路序号', async t => {
+  const { prefs, reload } = await fixture(t, { 'douyin:1': { line: 1 } });
+  for (const douyinProtocol of ['hls', 'flv', 'auto']) {
+    await prefs.patchPrefs('douyin:1', { douyinProtocol });
+    await prefs.patchPrefs('douyin:1', { douyinProtocol: 'invalid' });
+    const saved = await (await reload()).getPrefs('douyin:1');
+    assert.equal(saved.douyinProtocol, douyinProtocol);
+    assert.equal(saved.line, 1);
+  }
+});
