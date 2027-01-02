@@ -624,11 +624,12 @@ if (primaryInstance) app.whenReady().then(async () => {
     });
     const { ingestPush } = await import('../server/danmaku/douyin.js');
     registerIpc(ingestPush);
-    const { recoverDanmaku } = await import('../server/danmaku/hub.js');
+    const { recoverDanmaku, resumeDouyuChat } = await import('../server/danmaku/hub.js');
     ipcMain.on('livehub:recover-chat', (event, platform, roomId) => {
       if (event.sender === mainWindow?.webContents) recoverDanmaku(platform, roomId);
     });
     powerMonitor.on('resume', () => {
+      resumeDouyuChat();
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('livehub:resume');
     });
     await createWindow(serverPort, initialWindow);

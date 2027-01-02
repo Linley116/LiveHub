@@ -80,7 +80,7 @@ export class CookieJar {
 /**
  * 发起请求并自动带上该平台 cookie。
  * @param {string} url
- * @param {{ jar?: CookieJar, headers?: Record<string,string>, method?: string, body?: any, redirect?: RequestRedirect, timeout?: number }} opts
+ * @param {{ jar?: CookieJar, headers?: Record<string,string>, method?: string, body?: any, redirect?: RequestRedirect, timeout?: number, signal?: AbortSignal, onHeaders?: () => void }} opts
  */
 export async function request(url, opts = {}) {
   const { jar, headers = {}, method = 'GET', body, redirect = 'follow', timeout = 15000 } = opts;
@@ -96,11 +96,14 @@ export async function request(url, opts = {}) {
 
   // 超时覆盖读取响应体的过程，防止只发响应头的节点拖住整个目录刷新。
   const session = currentSignal();
-  const timeoutSignal = AbortSignal.timeout(timeout);
+  const signals = [AbortSignal.timeout(timeout)];
+  if (session) signals.push(session);
+  if (opts.signal) signals.push(opts.signal);
   const res = await fetch(url, {
-    method, headers: h, body, redirect, signal: session ? AbortSignal.any([session, timeoutSignal]) : timeoutSignal,
+    method, headers: h, body, redirect, signal: signals.length === 1 ? signals[0] : AbortSignal.any(signals),
   });
   currentSignal();
+  opts.onHeaders?.();
   if (jar) jar.store(url, res);
   return res;
 }

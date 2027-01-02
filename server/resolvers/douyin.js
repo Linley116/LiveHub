@@ -105,10 +105,10 @@ function requestJar(includeAccount) {
   return reqJar;
 }
 
-async function fetchEnter(rid, includeAccount = true) {
+async function fetchEnter(rid, includeAccount, signal, onHeaders) {
   const qs = new URLSearchParams({ ...ENTER_PARAMS, web_rid: rid });
   const text = await getText(`https://live.douyin.com/webcast/room/web/enter/?${qs}`, {
-    jar: requestJar(includeAccount), redirect: 'manual', expectedStatus: 200,
+    jar: requestJar(includeAccount), signal, onHeaders, redirect: 'manual', expectedStatus: 200,
     headers: {
       Referer: `https://live.douyin.com/${rid}`,
       Accept: 'application/json, text/plain, */*',
@@ -145,6 +145,41 @@ async function fetchEnter(rid, includeAccount = true) {
   return { room, user: data?.user || {} };
 }
 
+// 同房间官方页已有可用流时，避免一直等到网络超时后再重载这个窗口。
+// 收到 HTTP 错误、格式错误、下播或验证提示均走原路径，不用页面覆盖接口结果。
+async function enterWithDeadline(rid, includeAccount, opts) {
+  const page = !opts.metadataOnly && opts.desktopLive;
+  if (!page) return fetchEnter(rid, includeAccount);
+  const controller = new AbortController();
+  const deadline = AbortSignal.timeout(5000);
+  const read = () => {
+    opts.checkAccess?.();
+    const live = page.read();
+    return live && !live.offline && !live.blocked ? desktopResult(rid, live) : null;
+  };
+  const onDeadline = () => {
+    try {
+      if (read()) controller.abort(deadline.reason);
+    } catch (err) {
+      controller.abort(err);
+    }
+  };
+  deadline.addEventListener('abort', onDeadline, { once: true });
+  // 收到响应头后保留原有正文读取预算，避免截断平台的验证信息。
+  const clearDeadline = () => deadline.removeEventListener('abort', onDeadline);
+  try {
+    return await fetchEnter(rid, includeAccount, controller.signal, clearDeadline);
+  } catch (err) {
+    if (err.status || err.retryable === false || (err.name !== 'TimeoutError' &&
+        !['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT'].includes(err.cause?.code))) throw err;
+    const result = read();
+    if (!result) throw err;
+    return { desktop: result };
+  } finally {
+    clearDeadline();
+  }
+}
+
 // 空白和缺字段共用一次重试预算。页面就绪、窗口失效或计时结束均清理监听。
 async function waitForRetry(page, pageBudget, renew) {
   let unsubscribe;
@@ -174,7 +209,8 @@ export async function resolve(roomId, opts = {}) {
   opts.checkAccess?.();
 
   const initialSession = sessionReady;
-  let res = await fetchEnter(rid, includeAccount);
+  let res = await enterWithDeadline(rid, includeAccount, opts);
+  if (res.desktop) return res.desktop;
   const firstEmpty = res.empty;
   let readAfterRetry;
   if (!res.room) {
@@ -216,7 +252,8 @@ export async function resolve(roomId, opts = {}) {
     const late = readLive();
     if (late) return late;
     // 登录态可能让公开房间返回空正文。仅在此时用公开会话完成原有重试。
-    res = await fetchEnter(rid, includeAccount && !firstEmpty);
+    res = firstEmpty ? await enterWithDeadline(rid, false, opts) : await fetchEnter(rid, includeAccount);
+    if (res.desktop) return res.desktop;
     if (page) readAfterRetry = readLive;
   }
   if (firstEmpty && res.empty) fail('DOUYIN_EMPTY_RESPONSE', '抖音未返回房间信息，请稍后手动重试');

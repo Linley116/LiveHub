@@ -420,3 +420,56 @@ test('登录请求空白且页面在退避中就绪，握手返回限流仍停�
   assert.equal(removed, true);
   assert.deepEqual(calls, ['enter', 'delay', 'page']);
 });
+
+test('桌面取流超时只接续同房间最新可播放结果，不重建会话', async t => {
+  const timeout = Object.assign(new TypeError('fetch failed'), { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } });
+  const { calls, open } = await mockDouyin(t, () => { throw timeout; });
+  const ok = await open({ desktopLive: { read: () => pageStream } });
+  assert.equal(ok.streams[0].url, pageStream.flv_pull_url.HD1);
+  assert.deepEqual(calls, single);
+  for (const data of [null, {}, { offline: true }, { blocked: true }]) {
+    await assert.rejects(open({ desktopLive: { read: () => data } }), e => e === timeout);
+  }
+  await assert.rejects(open({ metadataOnly: true, desktopLive: { read: assert.fail } }), e => e === timeout);
+});
+
+test('取流慢时仅在官方页已就绪的情况下取消等待，复核页面代次', async t => {
+  const timer = new AbortController();
+  const native = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', ms => ms === 5000 ? timer.signal : native(ms));
+  let reads = 0;
+  const { open } = await mockDouyin(t, (_, opts) => {
+    timer.abort(new DOMException('timeout', 'TimeoutError'));
+    opts.signal.throwIfAborted();
+    return live();
+  });
+  const result = await open({ desktopLive: { read() { reads++; return pageStream; } } });
+  assert.equal(reads, 2);
+  assert.equal(result.streams[0].url, pageStream.flv_pull_url.HD1);
+});
+
+test('取流超时不能复用已切走的页面或覆盖平台拒绝', async t => {
+  const { open } = await mockDouyin(t, n => {
+    if (n === 1) throw new DOMException('timeout', 'TimeoutError');
+    return new Response('', { status: 403 });
+  });
+  const changed = new Error('changed');
+  await assert.rejects(open({ desktopLive: { read() { throw changed; } } }), e => e === changed);
+  await assert.rejects(open({ desktopLive: { read: assert.fail } }), { code: 'DOUYIN_ACCESS_DENIED' });
+});
+
+test('已收到响应头时继续读取平台验证结果，不被页面超时接续打断', async t => {
+  const timer = new AbortController();
+  const native = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', ms => ms === 5000 ? timer.signal : native(ms));
+  const { open } = await mockDouyin(t, (_, opts) => {
+    const response = new Response('', { status: 403 });
+    response.text = async () => {
+      timer.abort(new DOMException('timeout', 'TimeoutError'));
+      opts.signal.throwIfAborted();
+      return '';
+    };
+    return response;
+  });
+  await assert.rejects(open({ desktopLive: { read: assert.fail } }), { code: 'DOUYIN_ACCESS_DENIED' });
+});
