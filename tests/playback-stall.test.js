@@ -1402,3 +1402,97 @@ test('恢复窗口后迟到的后台帧不算新画面，也不能延后停帧�
   f.stopWatchRoom();
   assert.equal(f.frames.size, 0);
 });
+
+function cadenceFixture() {
+  const f = createFixture({ livehub: { isDesktop: true, platform: 'darwin' } });
+  const { env, player, video, state } = f;
+  state.currentRoom = makeRoom('douyin');
+  Object.assign(player, { flv: {}, phase: 'playing', clearing: false });
+  Object.assign(video, { readyState: 4, buffered: { length: 1, start: () => 0, end: () => 20 } });
+  const controller = new AbortController();
+  env.armStallMonitor(video, controller.signal);
+  const st = { early: 0, late: 0 };
+  let presentedFrames = 0;
+  function sample(i, { merged = false, lost = 4, uneven = true } = {}) {
+    let mediaTime = 3 * i, presentationTime = mediaTime * 1000;
+    for (const [media, display] of [[0,0],[33,17],[17,33],[33,17],[17,33]]) {
+      mediaTime += media / 1000;
+      presentationTime += uneven ? display : media;
+      presentedFrames += merged ? 2 : 1;
+      env.observeDouyinCadence(st, { mediaTime, presentationTime, presentedFrames });
+    }
+    video.currentTime = mediaTime;
+    env.checkDouyinCadence(st, video, { totalVideoFrames: i * 180, droppedVideoFrames: i * lost }, i * 3000);
+  }
+  return { ...f, sample, controller };
+}
+
+test('抖音静音 FLV 连续两段出现选帧错位后只对齐一次，保持倍速与播放位置', async () => {
+  const f = cadenceFixture();
+  f.sample(0);
+  f.sample(1);
+  assert.equal(f.video.paused, false);
+  f.sample(2);
+  assert.equal(f.video.paused, true);
+  const time = f.video.currentTime;
+  await f.advanceBy(8);
+  assert.equal(f.video.paused, false);
+  assert.equal(f.video.playbackRate, 1);
+  assert.equal(f.video.currentTime, time);
+  f.sample(3);
+  f.sample(4);
+  await f.advanceBy(10);
+  assert.equal(f.video.playCalls, 1);
+});
+
+test('合并回调、单纯长帧、没有实际丢帧、有声和低缓冲均不重对齐', () => {
+  for (const opts of [{ merged: true }, { uneven: false }, { lost: 0 }, { audible: true }, { thin: true }]) {
+    const f = cadenceFixture();
+    if (opts.audible) f.video.muted = false;
+    if (opts.thin) f.video.buffered.end = () => f.video.currentTime + 0.5;
+    for (let i = 0; i < 3; i++) f.sample(i, opts);
+    assert.equal(f.video.paused, false);
+  }
+});
+
+test('重对齐不会恢复用户暂停、已切走或中断的流', async () => {
+  for (const cancel of [
+    f => f.getNode('#togglePlay').dispatchEvent(new Event('click')),
+    f => f.controller.abort(),
+    f => { f.player.stallState = null; },
+  ]) {
+    const f = cadenceFixture();
+    for (let i = 0; i < 3; i++) f.sample(i);
+    assert.equal(f.video.paused, true);
+    cancel(f);
+    await f.advanceBy(20);
+    assert.equal(f.video.playCalls, 0);
+  }
+});
+
+test('重对齐后播放遭拒时保留手动播放入口，不重复暂停', async () => {
+  const f = cadenceFixture();
+  f.setPlayRejectError(new DOMException('blocked', 'NotAllowedError'));
+  for (let i = 0; i < 3; i++) f.sample(i);
+  await f.advanceBy(20);
+  assert.equal(f.player.autoplayBlocked, true);
+  assert.equal(f.player.stallState.realigning, false);
+  assert.equal(f.video.playCalls, 1);
+  assert.match(f.messages.at(-1).text, /点击播放/);
+});
+
+test('单段错位、掉帧中断或看播期间切到后台不能拼接成持续错位', async () => {
+  for (const interrupt of [
+    f => f.sample(2, { uneven: false }),
+    f => { f.doc.hidden = true; f.sample(2); f.doc.hidden = false; },
+    f => { f.video.seeking = true; f.sample(2); f.video.seeking = false; },
+  ]) {
+    const f = cadenceFixture();
+    f.sample(0);
+    f.sample(1);
+    interrupt(f);
+    f.sample(3);
+    await f.advanceBy(20);
+    assert.equal(f.video.playCalls, 0);
+  }
+});

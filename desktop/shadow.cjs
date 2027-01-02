@@ -210,16 +210,25 @@ function openShadow(roomId) {
     webPreferences: {
       // 和登录窗口共用分区，页面能拿到登录态，弹幕里的用户名才是全的
       partition: 'persist:douyin',
+      // 辅助页只提供同房取流信息和弹幕，不需要解码图片。
+      images: false,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
       // 隐藏窗口默认会被节流，长轮询过一会儿就断了，必须显式关掉
       backgroundThrottling: false,
+      // 静音只阻止输出，隐藏页的 Web Audio 仍会反复唤醒音频线程。
+      // 仅此辅助窗口要求用户激活后才能自动播放，保留弹幕轮询。
+      autoplayPolicy: 'document-user-activation-required',
       preload: path.join(__dirname, 'shadow-preload.cjs'),
       additionalArguments: [`--livehub-room=${key}`],
     },
   });
   win.webContents.setAudioMuted(true);
+  // 保留布局与脚本定时器，但不合成不可见的直播页面和礼物动画。
+  win.webContents.on('dom-ready', () => {
+    win.webContents.insertCSS(':root { opacity: 0 !important; }').catch(() => {});
+  });
 
   const entry = { win, generation: Symbol(), roomId: key, openedAt: Date.now(), queue: [], timer: null };
   shadowWindows.set(key, entry);

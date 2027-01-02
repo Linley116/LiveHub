@@ -255,3 +255,33 @@ test('弹幕退避期间离开不在后台重连，空闲回收前回来只建�
   back();
   t.mock.timers.tick(60000);
 });
+
+test('斗鱼睡眠后替换刚收到缓存消息的旧连接，忽略迟到数据和重复恢复通知', async t => {
+  const { resumeDouyuChat, recoverDanmaku } = await import('../server/danmaku/hub.js');
+  const original = CONNECTORS.douyu;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.after(() => { CONNECTORS.douyu = original; });
+  const calls = [], closed = [], messages = [];
+  CONNECTORS.douyu = { meta: { name: 'test' }, connect(opts) {
+    calls.push(opts);
+    opts.onStatus('connected', 'ok');
+    return { close() { closed.push(opts.roomId); opts.onClose(null); } };
+  } };
+  const leave = subscribe('douyu', '71', (kind, data) => {
+    if (kind === 'message') messages.push(data.content);
+  });
+  subscribe('douyu', '72', () => {})();
+  await new Promise(resolve => setImmediate(resolve));
+  calls[0].onMessage({ content: 'buffered' });
+  resumeDouyuChat();
+  recoverDanmaku('douyu', '71');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(closed, ['71', '72']);
+  assert.equal(calls.length, 3);
+  calls[0].onMessage({ content: 'late' });
+  calls[2].onMessage({ content: 'fresh' });
+  assert.deepEqual(messages, ['buffered', 'fresh']);
+  leave();
+  t.mock.timers.tick(60000);
+  assert.equal(getDanmakuStatus('douyu').activeRooms, 0);
+});

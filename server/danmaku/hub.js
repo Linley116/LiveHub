@@ -83,7 +83,10 @@ function emitMessage(session, msg) {
 function scheduleRetry(session, reason) {
   if (session.closed) return;
   session.retry += 1;
-  const delay = Math.min(RETRY_BASE_MS * 2 ** (session.retry - 1), RETRY_MAX_MS);
+  const fast = session.lastWakeAt && Date.now() - session.lastWakeAt < 45_000;
+  const attempt = session.retry - 1;
+  const exponent = fast && attempt > 0 ? Math.max(1, attempt - 3) : attempt;
+  const delay = Math.min(RETRY_BASE_MS * 2 ** exponent, RETRY_MAX_MS);
   emitStatus(
     session,
     'reconnecting',
@@ -105,6 +108,23 @@ export function recoverDanmaku(platform, roomId) {
   const now = Date.now();
   if (now - session.lastWakeAt < 5000) return;
   if (!session.retryTimer && now - Math.max(session.updatedAt, session.lastMessageAt) < 5000) return;
+  restartChat(session, now);
+}
+
+// 睡眠期间缓存的数据可能在 resume 前到达，不能用最近一次收包证明旧连接仍可用。
+export function resumeDouyuChat() {
+  for (const [key, session] of sessions) {
+    if (session.platform !== 'douyu' || session.state === 'error') continue;
+    if (!session.subscribers.size) {
+      teardown(key, session);
+      continue;
+    }
+    session.backlog.length = 0;
+    restartChat(session, Date.now());
+  }
+}
+
+function restartChat(session, now) {
   session.lastWakeAt = now;
   session.attempt = null;
   clearTimeout(session.retryTimer);

@@ -90,6 +90,10 @@ test('抖音窗口只提取官方同房间的播放档位与公开资料，兼�
 function desktop(onPush, clock = {}) {
   const ipcMain = Object.assign(new EventEmitter(), { handle() {} });
   class BrowserWindow extends EventEmitter {
+    constructor(options) {
+      super();
+      this.options = options;
+    }
     webContents = Object.assign(new EventEmitter(), {
       mainFrame: {}, setAudioMuted() {}, getURL: () => this.url,
     });
@@ -114,6 +118,20 @@ function desktop(onPush, clock = {}) {
     { sender, senderFrame: sender.mainFrame, ...event }, { roomId: '42', data });
   return { shadow, entry, emit, push };
 }
+
+test('抖音隐藏窗口限制自动播放，同时保留弹幕轮询', () => {
+  const { entry, shadow } = desktop();
+  const { show, webPreferences } = entry.win.options;
+  assert.equal(show, false);
+  assert.equal(webPreferences.autoplayPolicy, 'document-user-activation-required');
+  assert.equal(webPreferences.backgroundThrottling, false);
+  assert.equal(webPreferences.images, false);
+  let css;
+  entry.win.webContents.insertCSS = async text => { css = text; };
+  entry.win.webContents.emit('dom-ready');
+  assert.match(css, /opacity: 0/);
+  shadow.closeAllShadows();
+});
 
 test('抖音主进程校验窗口、主框架、房间、CDN、有效期，拒绝迟到响应', async () => {
   const { shadow, entry, emit } = desktop();

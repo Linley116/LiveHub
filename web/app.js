@@ -63,6 +63,7 @@ const player = {
   get manualRetryRequired() { return this.phase === 'manual'; },
   get needsReconnect() { return ['retry', 'network', 'manual', 'interrupted', 'exhausted'].includes(this.phase); },
   networkOffline: false,
+  networkRecoveryUntil: 0,
   awaitingHealthyPlay: false,
   autoplayBlocked: false,
   stallRetry: false,
@@ -1049,6 +1050,7 @@ function clearRetryTimer() {
 
 function cancelWatchRequests() {
   playback.leave();
+  player.networkRecoveryUntil = 0;
   clearRetryTimer();
   clearTimeout(player.degradeTimer);
   player.degradeTimer = null;
@@ -1353,7 +1355,16 @@ function stopDanmaku() {
 
 function applyDanmakuStatus(room, status) {
   // 记住最近一次状态，账号变化时可以只重算发送能力，不用等下一次回推
+  const previous = danmaku.lastStatus?.state;
   danmaku.lastStatus = status;
+  // 仅真实重连成功时提前执行当前房间的一次待重试任务，沿用原有暂停和次数检查。
+  if (status.state === 'connected' && ['connecting', 'reconnecting'].includes(previous) &&
+      state.currentRoom?.key === room.key && player.phase === 'retry' && player.retryTimer &&
+      Date.now() < player.networkRecoveryUntil && !player.userPaused && !isDocumentHidden() && !isBrowserOffline()) {
+    player.networkRecoveryUntil = 0;
+    player.reconnectAttempt++;
+    reconnectLiveStream('弹幕已连接，正在恢复播放…', { fromRetry: true });
+  }
   // 状态可能反复推送，恢复偏好不能把用户手动关闭的弹幕重新打开。
   $('#toggleOverlay').disabled = !status.read;
   setDanmakuOverlay(Boolean(status.read) && (readRoomPrefs(room.key)?.overlay ?? true));
@@ -2343,7 +2354,10 @@ function scheduleReconnectRetry(reason, { delay, minDelay = 0, fromStall = false
     return;
   }
   const attempt = player.reconnectAttempt;
-  const backoff = delay ?? Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * (2 ** attempt));
+  // 网卡上线早于外网恢复。短期缩短前几次等待，保留后续长退避及总次数限制。
+  const fast = Date.now() < player.networkRecoveryUntil;
+  const exponent = fast && attempt > 0 ? Math.max(1, attempt - 3) : attempt;
+  const backoff = delay ?? Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * (2 ** exponent));
   const waitMs = Math.max(backoff, minDelay);
   player.phase = 'retry';
   const requestId = player.requestId;
@@ -2430,6 +2444,7 @@ function handleNetworkOnline() {
     return;
   }
   const reason = '网络已恢复，正在自动重连…';
+  player.networkRecoveryUntil = Date.now() + 45_000;
   const elapsed = Date.now() - lastOnlineReconnectAt;
   if (lastOnlineReconnectAt && elapsed < RECONNECT_THROTTLE_MS) {
     scheduleReconnectRetry(reason, { delay: RECONNECT_THROTTLE_MS - elapsed });
@@ -2522,10 +2537,14 @@ function bindPlaybackRecovery() {
   });
   $('#togglePlay').addEventListener('click', () => {
     const video = $('#watchVideo');
-    player.userPaused = !video.paused;
+    player.userPaused = !!player.stallState?.realigning || !video.paused;
     player.autoplayBlocked = false;
     if (player.userPaused) {
       player.lowBufferSince = 0;
+      if (player.stallState?.realigning) {
+        player.stallState.realigning = false;
+        syncPlayUI();
+      }
       player.playSeq++;
       clearFirstFrameSession();
       clearRetryTimer();
@@ -2899,6 +2918,9 @@ function resumeVisualProbes(visibleSince = 0) {
 function startFrameProbe(visibleSince = 0) {
   const video = $('#watchVideo');
   const st = { since: Date.now(), frames: 0, merged: 0, over100: 0, over200: 0, maxGap: 0, last: 0 };
+  if (IS_DESKTOP && window.livehub.platform === 'darwin' && state.currentRoom?.platform === 'douyin') {
+    st.early = st.late = 0;
+  }
   player.frameStats = st;
   measureFrameWindow(st, playbackQualitySnapshot(video), st.since, false);
   if (!video?.requestVideoFrameCallback) return;
@@ -2922,6 +2944,7 @@ function startFrameProbe(visibleSince = 0) {
       if (gap > 200) st.over200 += 1;
       if (gap > st.maxGap) st.maxGap = Math.round(gap);
     }
+    if (st.early != null && player.flv && !player.stallState?.cadenceTried) observeDouyinCadence(st, metadata);
     st.presented = presented;
     st.last = now;
     const stall = player.stallState;
@@ -2978,6 +3001,67 @@ function measureFrameWindow(st, quality, now, report) {
   return { ms: now - base.now, total: total - base.total, dropped: dropped - base.dropped };
 }
 
+// Mac 60 Hz 实测：选帧落在刷新边界时，媒体时间跨两帧，显示却只过一帧，
+// 或反过来。只统计相邻提交，排除主线程合并回调和普通的长帧。
+function observeDouyinCadence(st, frame) {
+  const prev = st.lastFrame;
+  st.lastFrame = frame;
+  if (!prev || frame?.presentedFrames !== prev.presentedFrames + 1) return;
+  const media = (frame.mediaTime - prev.mediaTime) * 1000;
+  const display = frame.presentationTime - prev.presentationTime;
+  if (media >= 30 && media <= 36 && display >= 12 && display <= 21) st.early++;
+  if (display >= 29 && display <= 38 && media >= 14 && media <= 19) st.late++;
+}
+
+function checkDouyinCadence(st, video, quality, now) {
+  const session = player.stallState;
+  if (!session || session.cadenceTried || !st.lastFrame || !player.flv) return;
+  const total = quality.totalVideoFrames;
+  const dropped = quality.droppedVideoFrames;
+  const last = video.buffered.length - 1;
+  if (!video.muted || video.readyState < 3 || !canTrackLag(session, video) ||
+      player.phase !== 'playing' || session.lag || last < 0 || video.buffered.start(last) > video.currentTime ||
+      video.buffered.end(last) - video.currentTime < 1 || !Number.isSafeInteger(total) || !Number.isSafeInteger(dropped)) {
+    st.cadence = null;
+    st.lastFrame = null;
+    return;
+  }
+  const base = st.cadence;
+  if (base && now >= base.now && now - base.now < 3000 && total >= base.total && dropped >= base.dropped) return;
+  const frames = total - base?.total;
+  const lost = dropped - base?.dropped;
+  const fps = frames * 1000 / (now - base?.now);
+  const bad = !!base && now - base.now <= 4000 && fps >= 56 && fps <= 64 &&
+    lost >= 2 && lost <= frames && st.early >= 2 && st.late >= 2;
+  st.cadence = { total, dropped, now, bad };
+  st.early = st.late = 0;
+  if (!bad || !base.bad) return;
+
+  // 连续两个窗口都掉帧且有相反的时间偏差，才错开约半个刷新周期。
+  // 每次挂流最多一次，保持原速、原画和同一连接。
+  session.cadenceTried = true;
+  session.realigning = true;
+  const seq = player.playSeq;
+  video.pause();
+  setTimeout(async () => {
+    try {
+      if (session !== player.stallState || session.signal.aborted || seq !== player.playSeq ||
+          session.roomKey !== state.currentRoom?.key || player.userPaused || player.needsReconnect ||
+          player.clearing || !video.paused || video.ended || video.error) return;
+      await video.play();
+    } catch {
+      if (session === player.stallState && !session.signal.aborted && seq === player.playSeq &&
+          !player.userPaused && video.paused) {
+        player.autoplayBlocked = true;
+        showPlayerMessage('请点击播放继续观看');
+      }
+    } finally {
+      session.realigning = false;
+      if (session === player.stallState && !session.signal.aborted) syncPlayUI();
+    }
+  }, 8);
+}
+
 function samplePlayback() {
   const video = $('#watchVideo');
   if (!video || !state.currentRoom) return;
@@ -3002,6 +3086,7 @@ function samplePlayback() {
 
   const now = Date.now();
   if (player.frameStats) measureFrameWindow(player.frameStats, quality, now, false);
+  if (player.frameStats?.early != null) checkDouyinCadence(player.frameStats, video, quality, now);
   // 播放头不动 = 画面停住（暂停不算）
   if (!video.paused && prev && Math.abs(row.t - prev.t) < 0.2) {
     if (!player.diagFrozenSince) player.diagFrozenSince = now;
@@ -3435,10 +3520,10 @@ function flvLoaderFor(engineSignal, onProcessingError) {
   };
 }
 
-// 虎牙、B 站桌面端 FLV 静音起播先等可播，再对齐窗口刷新。遮挡或未收到
+// 虎牙、B 站、抖音桌面端 FLV 静音起播先等可播，再对齐窗口刷新。遮挡或未收到
 // canplay 时仍按有界等待启动，避免在后台依赖 rAF。
 function alignDesktopFlvStart(video, signal, ready) {
-  if (!IS_DESKTOP || !['huya', 'bilibili'].includes(state.currentRoom?.platform) || !video.muted ||
+  if (!IS_DESKTOP || !['huya', 'bilibili', 'douyin'].includes(state.currentRoom?.platform) || !video.muted ||
       isDocumentHidden() || typeof cancelAnimationFrame !== 'function') return ready;
 
   const autoplay = video.autoplay;
@@ -3537,6 +3622,11 @@ function attachStream(stream, video, signal) {
   video.addEventListener('playing', () => {
     if (signal.aborted || player.userPaused || player.needsReconnect) return;
     player.phase = 'playing';
+    if (Date.now() < player.networkRecoveryUntil && danmaku.lastStatus?.state === 'reconnecting' &&
+        state.currentRoom?.key === danmaku.roomKey) {
+      window.livehub?.danmaku?.recoverChat?.(state.currentRoom.platform, state.currentRoom.roomId);
+    }
+    player.networkRecoveryUntil = 0;
     player.recoveryWakeUsed = false;
     player.playedInRoom = true;
     player.autoplayBlocked = false;
@@ -3612,8 +3702,8 @@ function attachStream(stream, video, signal) {
       stashInitialSize: STASH_BYTES_BY_PLATFORM[state.currentRoom?.platform] || 3072,
       lazyLoad: false,
       autoCleanupSourceBuffer: true,
-      // B 站切入 FLV 时也限制已播历史。只清播放头后方，不动前向抗抖缓冲。
-      ...(state.currentRoom?.platform === 'bilibili' ? {
+      // 高码率 FLV 的默认历史为 120～180 秒。只清播放头后方，不动前向抗抖缓冲。
+      ...(['bilibili', 'douyin'].includes(state.currentRoom?.platform) ? {
         autoCleanupMaxBackwardDuration: 45,
         autoCleanupMinBackwardDuration: 30,
       } : {}),
@@ -3834,6 +3924,7 @@ function bindPlaybackIndicators() {
   const video = $('#watchVideo');
   for (const event of ['playing', 'pause', 'waiting', 'emptied', 'ended']) {
     video.addEventListener(event, () => {
+      if (event === 'pause' && player.stallState?.realigning) return;
       const playing = event === 'playing' && !!state.currentRoom && !video.paused &&
         !player.userPaused && !player.networkOffline;
       $('#roster').classList.toggle('playing', playing);
@@ -4568,6 +4659,7 @@ async function init() {
   bindPlaybackIndicators();
   for (const event of ['play', 'pause']) {
     $('#watchVideo').addEventListener(event, () => {
+      if (player.stallState?.realigning) return;
       syncPlayUI();
       bumpPlayerBar();
     });

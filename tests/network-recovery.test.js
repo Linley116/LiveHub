@@ -993,7 +993,7 @@ test('暂停、后台、手动切换、跨段缓冲、HLS 和离线不触发恢�
   }
 });
 
-for (const platform of ['huya', 'bilibili']) {
+for (const platform of ['huya', 'bilibili', 'douyin']) {
   test(`${platform} 桌面 FLV 静音起播等可播后对齐一次刷新，超时或切台不重复播放`, async () => {
     for (const mode of ['frame', 'timeout', 'abort', 'no-canplay']) {
       const f = createFixture({ isDesktop: true });
@@ -1320,6 +1320,15 @@ async function douyinLines(prefs = {}, types = ['flv', 'hls']) {
   return { ...f, flvs, hlss };
 }
 
+test('抖音 FLV 清理已播历史，不开启低延迟追帧', async () => {
+  const { flvs } = await douyinLines();
+  const config = flvs[0].config;
+  assert.equal(config.autoCleanupSourceBuffer, true);
+  assert.equal(config.autoCleanupMaxBackwardDuration, 45);
+  assert.equal(config.autoCleanupMinBackwardDuration, 30);
+  assert.equal(config.liveBufferLatencyChasing, false);
+});
+
 test('抖音旧序号进入自动模式，同档 FLV 优先且不依赖列表顺序', async () => {
   for (const types of [['flv', 'hls'], ['hls', 'flv']]) {
     const f = await douyinLines({ line: types.indexOf('hls') }, types);
@@ -1528,4 +1537,49 @@ test('B 站自动 HLS 连续断续先换同画质 FLV，保留手选线路，不
     assert.equal(f.player.quality, '10000');
     assert.equal(f.resolveCalls().length, 1);
   }
+});
+
+test('重新联网后缩短连续失败的等待，弹幕恢复只提前一次同房间重试', async () => {
+  const f = createFixture({ isDesktop: true });
+  const room = f.state.currentRoom = { key: 'douyu:1', platform: 'douyu', roomId: '1' };
+  f.env.handleNetworkOffline();
+  f.env.handleNetworkOnline();
+  await f.advanceBy(0);
+  await f.advanceBy(7600);
+  assert.equal(f.resolveCalls().length, 4);
+  assert.equal(f.timers.get(f.player.retryTimer).ms, 3000);
+  f.env.applySendCapability = f.env.setDanmakuOverlay = () => {};
+  const notify = () => {
+    f.env.applyDanmakuStatus(room, { state: 'connecting' });
+    f.env.applyDanmakuStatus(room, { state: 'connected' });
+  };
+  f.player.userPaused = true;
+  notify();
+  assert.equal(f.resolveCalls().length, 4);
+  f.player.userPaused = false;
+  notify();
+  await f.advanceBy(50);
+  assert.equal(f.resolveCalls().length, 5);
+  notify();
+  await f.advanceBy(3100);
+  assert.equal(f.resolveCalls().length, 5);
+});
+
+test('重新联网后画面先恢复，只提醒同房间仍在等待重试的弹幕一次', async () => {
+  const f = createFixture({ isDesktop: true, onFetch: async url => url === '/api/prefs' ? jsonResponse({}) :
+    jsonResponse({ live: true, streams: [{ type: 'flv', url: '/resume.flv' }] }) });
+  installFakeFlv(f.env);
+  const calls = [];
+  f.win.livehub.danmaku = { recoverChat: (...args) => calls.push(args) };
+  const room = f.state.currentRoom = { platform: 'douyu', roomId: '1', key: 'douyu:1' };
+  f.env.startDanmaku(room);
+  f.env.handleNetworkOffline();
+  f.env.handleNetworkOnline();
+  await f.advanceBy(0);
+  f.env.applySendCapability = f.env.setDanmakuOverlay = () => {};
+  f.env.applyDanmakuStatus(room, { state: 'reconnecting' });
+  assert.equal(calls.length, 1);
+  f.video.dispatchEvent(new Event('playing'));
+  f.video.dispatchEvent(new Event('playing'));
+  assert.deepEqual(calls, [['douyu', '1'], ['douyu', '1']]);
 });
