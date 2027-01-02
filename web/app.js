@@ -23,6 +23,7 @@ const state = {
   refreshSpinning: false,
   lastRefreshAt: 0,
   accounts: [],
+  douyuLoginExpired: false,
   theme: 'follow',   // follow | light | dark
   rail: false,       // 侧栏折叠成 64px 头像轨
   favCollapsed: false, // 特别关注区是否收起
@@ -1007,6 +1008,7 @@ function scheduleOfflineRetry(room) {
 }
 
 function clearPlayerEngine(leaving = false) {
+  player.starveMarks = [];
   player.lowBufferSince = 0;
   const video = $('#watchVideo');
   // 拆流时 removeAttribute('src') + load() 必然触发一次 error 事件，
@@ -2074,10 +2076,18 @@ async function loadWatchRoom(room, options = {}) {
     player.qualities = Array.isArray(data.qualities) ? data.qualities : [];
     player.quality = data.quality || player.qualities[0]?.id || '';
     player.qualityMode = data.qualityMode || 'remote';
+    const previousLine = options.isReconnect ? player.streams[player.line] : null;
     player.streams = Array.isArray(data.streams) ? data.streams : [];
     if (room.platform === 'bilibili') {
       const savedLine = readRoomPrefs(room.key)?.line;
-      const selected = player.streams.findIndex(s => !s.unavailable && s.lineIndex === savedLine);
+      // 重新解析后 CDN 排序可能变化。首次自动恢复保留同档协议，
+      // 原线路不可用或恢复失败时仍允许按新结果回退。
+      let selected = savedLine == null ? -1 :
+        player.streams.findIndex(s => !s.unavailable && s.lineIndex === savedLine);
+      if (selected < 0 && previousLine && !player.reconnectAttempt) {
+        selected = player.streams.findIndex(s => !s.unavailable && s.type === previousLine.type &&
+          String(s.qn) === String(previousLine.qn) && (s.qn == null || String(s.qn) === player.quality));
+      }
       player.line = selected < 0 ? 0 : selected;
     }
     // 抖音这类在前端过滤档位的平台，清晰度参数不会发给服务端，
@@ -2091,6 +2101,7 @@ async function loadWatchRoom(room, options = {}) {
       player.quality = rememberedQuality;
     }
 
+    if (room.platform === 'douyu') setDouyuLoginExpired(false);
     if (room.platform === 'douyin') selectDouyinLine();
 
     // 主线路直接播放。只有明确记住了备用线路时，才在起播前等候它。
@@ -2143,8 +2154,9 @@ async function loadWatchRoom(room, options = {}) {
     updateText($('#watchLiveState'), '连接失败');
     // 服务端已尝试恢复，或平台要求用户操作。停止重连和未开播轮询，保留手动入口。
     if (error.retryable === false) {
+      if (error.code === 'DOUYU_LOGIN_EXPIRED') setDouyuLoginExpired(true);
       const cached = state.rooms.find(item => item.key === room.key);
-      if (cached && error.roomStatus && !['ROOM_CHANGED', 'ROOM_MISMATCH', 'SESSION_CHANGED'].includes(error.code)) {
+      if (cached && error.roomStatus && !['ROOM_CHANGED', 'ROOM_MISMATCH', 'SESSION_CHANGED', 'DOUYU_LOGIN_EXPIRED'].includes(error.code)) {
         Object.assign(cached, { status: error.roomStatus, failure: 'manual', lastError: message, lastChecked: Date.now() });
         renderSidebar();
       }
@@ -2584,7 +2596,11 @@ function tunePlaybackRate() {
   }
 
   trackRecoveredLag(video, depth);
-  if (depth > 0 && depth < BUF_STALL) {
+  // 抖音低延迟 FLV 可长期维持不足 1.2 秒的稳定缓冲。没有真实等待
+  // 时不要仅凭厚度降档。降档冷却期间也不为下一档提前累计时间。
+  const thinFlv = state.currentRoom?.platform === 'douyin' && player.flv;
+  const recentWait = player.starveMarks.some(t => Date.now() - t < STARVE_WINDOW);
+  if (!player.degrading && (!thinFlv || recentWait) && depth > 0 && depth < BUF_STALL) {
     player.lowBufferSince = player.lowBufferSince || Date.now();
     if (Date.now() - player.lowBufferSince > BUF_STALL_MS) {
       player.lowBufferSince = 0;
@@ -3101,6 +3117,10 @@ function onPlaybackStarved() {
   }
   const now = Date.now();
   player.starveMarks = (player.starveMarks || []).filter((t) => now - t < STARVE_WINDOW);
+  // HLS 追赶直播边缘时一次断续可能连续触发多次 waiting。
+  // 仍记录原始事件，只把分开的等待计入降档。
+  if (state.currentRoom.platform === 'bilibili' && player.hls &&
+      now - player.starveMarks.at(-1) < 3000) return;
   player.starveMarks.push(now);
   if (player.starveMarks.length < STARVE_LIMIT) return;
   player.starveMarks = [];
@@ -3192,6 +3212,20 @@ function trackRecoveredLag(video, depth) {
 function degradeQuality() {
   const room = state.currentRoom;
   if (!room || player.degrading || player.userPaused || player.needsReconnect || player.resolving || isBrowserOffline()) return;
+  // 自动选线遇到 HLS 短分片反复断续，先试同档 FLV，不能把单条线路
+  // 的故障直接当成带宽不足。沿用原偏好，切换引擎时清空等待计数。
+  if (room.platform === 'bilibili' && player.hls && readRoomPrefs(room.key)?.line == null) {
+    const current = player.streams[player.line];
+    const backup = player.streams.findIndex(s => s.type === 'flv' && !s.unavailable &&
+      s.qn != null && s.qn === current?.qn && String(s.qn) === player.quality);
+    if (backup >= 0) {
+      player.line = backup;
+      renderQualityControls();
+      showQualityHint('当前线路不稳定，已切换到同画质 FLV');
+      playStream(player.streams[backup]);
+      return;
+    }
+  }
   const list = player.qualities || [];
   const idx = list.findIndex((q) => String(q.id) === String(player.quality));
   if (idx < 0 || idx >= list.length - 1) {
@@ -3578,6 +3612,11 @@ function attachStream(stream, video, signal) {
       stashInitialSize: STASH_BYTES_BY_PLATFORM[state.currentRoom?.platform] || 3072,
       lazyLoad: false,
       autoCleanupSourceBuffer: true,
+      // B 站切入 FLV 时也限制已播历史。只清播放头后方，不动前向抗抖缓冲。
+      ...(state.currentRoom?.platform === 'bilibili' ? {
+        autoCleanupMaxBackwardDuration: 45,
+        autoCleanupMinBackwardDuration: 30,
+      } : {}),
       // 直接关掉 mpegts 自带的追帧：实测它不管把 maxLatency/minRemain 配成多少，
       // 都会把延迟压到 0~3 秒，缓冲薄得没有抗抖动空间，网络一抖就顿。
       // 直播第一优先是「不卡」，延迟稳定即可 —— 交给缓冲自然增长，
@@ -3941,8 +3980,17 @@ async function loadAccounts() {
   }
 }
 
+// 平台明确拒绝旧登录态后，账号列表不能只凭本地 Cookie 仍存在就显示已登录。
+function setDouyuLoginExpired(expired) {
+  if (state.douyuLoginExpired === expired) return;
+  state.douyuLoginExpired = expired;
+  renderAccountEntry();
+  if (!$('#accountMask').hidden) renderAccountList();
+}
+
 function renderAccountEntry() {
-  const logged = state.accounts.filter((account) => account.loggedIn);
+  const logged = state.accounts.filter(account => account.loggedIn &&
+    !(account.platform === 'douyu' && state.douyuLoginExpired));
   const dot = $('#accountDot');
   dot?.classList.toggle('is-on', logged.length > 0);
   dot?.classList.toggle('is-empty', logged.length === 0);
@@ -3962,7 +4010,8 @@ function renderAccountList() {
   const list = $('#accountList');
   list.innerHTML = state.accounts
     .map((account) => {
-      const status = account.loggedIn
+      const expired = account.platform === 'douyu' && state.douyuLoginExpired;
+      const status = expired ? '登录已过期，请重新登录' : account.loggedIn
         ? `${account.nickname ? escapeHTML(account.nickname) : '已登录'}${
             account.cookieCount ? ` · ${account.cookieCount} 项 Cookie` : ''
           }`
@@ -3973,7 +4022,7 @@ function renderAccountList() {
            <button type="button" class="danger" data-logout="${account.platform}">退出</button>`
         : `<button type="button" class="primary" data-login="${account.platform}">登录</button>`;
       return `
-        <div class="account-card ${account.loggedIn ? 'is-on' : ''}">
+        <div class="account-card ${account.loggedIn && !expired ? 'is-on' : ''}">
           <span class="account-badge" style="background:${account.color || '#8b90a0'}">${escapeHTML(
             account.name.slice(0, 1),
           )}</span>
@@ -4002,6 +4051,7 @@ function closeAccounts() {
 }
 
 async function accountChanged(platform) {
+  if (platform === 'douyu') setDouyuLoginExpired(false);
   if (state.currentRoom?.platform === platform && !$('#watchPage').hidden) {
     stopDanmaku();
     startDanmaku(state.currentRoom);

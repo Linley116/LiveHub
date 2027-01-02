@@ -201,9 +201,10 @@ function installFakeFlv(env) {
     ErrorTypes: { NETWORK_ERROR: 'NetworkError', MEDIA_ERROR: 'MediaError', OTHER_ERROR: 'OtherError' },
     Events: { ERROR: 'error', MEDIA_INFO: 'media_info' },
     isSupported: () => true,
-    createPlayer: () => {
+    createPlayer: (_source, config) => {
       const handlers = new Map();
       const inst = {
+        config,
         destroyed: false,
         attachMediaElement() {},
         load() {},
@@ -1385,4 +1386,146 @@ test('抖音 FLV 未出首帧且看门狗超时，尝试已解析的 HLS', async
   assert.equal(f.resolveCalls().length, 1);
   f.env.triggerStallRecovery(st, '旧事件');
   assert.equal(f.hlss.length, 1);
+});
+
+test('抖音 FLV 薄缓冲稳定推进不降档，真实反复等待仍允许降档', async () => {
+  const f = lagFixture(0.9);
+  f.state.currentRoom.platform = 'douyin';
+  let changes = 0;
+  f.env.degradeQuality = () => { changes++; };
+  await f.play(15);
+  assert.equal(changes, 0);
+  await f.wait(200);
+  assert.equal(f.player.starveMarks.length, 1);
+  await f.play(4);
+  await f.wait(200);
+  await f.play(4);
+  await f.wait(200);
+  assert.equal(changes, 1);
+  f.env.clearPlayerEngine();
+  assert.equal(f.player.starveMarks.length, 0);
+});
+
+test('B 站同档重连保留可用协议，再次失败允许回退且限定 FLV 历史缓冲', async () => {
+  const hls = { type: 'hls', qn: 10000, lineIndex: 1, url: '/a' };
+  const flv = { type: 'flv', qn: 10000, lineIndex: 0, url: '/b' };
+  const f = createFixture({ onFetch: async url => url === '/api/prefs' ? jsonResponse({}) :
+    jsonResponse({ live: true, quality: '10000', streams: [flv, hls] }) });
+  const engines = installFakeFlv(f.env);
+  installFakeHls(f.env);
+  const room = f.state.currentRoom = { key: 'bilibili:1', roomId: '1', platform: 'bilibili' };
+  f.player.streams = [hls];
+  await f.loadWatchRoom(room, { isReconnect: true });
+  await f.flush();
+  assert.ok(f.player.hls);
+  assert.equal(f.player.line, 1);
+  f.player.reconnectAttempt = 1;
+  await f.loadWatchRoom(room, { isReconnect: true });
+  await f.flush();
+  assert.ok(f.player.flv);
+  assert.equal(engines[0].config.autoCleanupMaxBackwardDuration, 45);
+  assert.equal(engines[0].config.autoCleanupMinBackwardDuration, 30);
+});
+
+test('斗鱼过期提示不污染开播状态，重新登录后原房恢复', async () => {
+  let expired = true;
+  const f = createFixture({ onFetch: async url => url === '/api/prefs' ? jsonResponse({}) :
+    expired ? jsonResponse({ code: 'DOUYU_LOGIN_EXPIRED', error: '斗鱼登录已过期',
+      retryable: false, roomStatus: 'unknown' }, 502) :
+      jsonResponse({ live: true, streams: [{ type: 'flv', url: '/live' }] }) });
+  installFakeFlv(f.env);
+  const room = f.state.currentRoom = { platform: 'douyu', roomId: '8', key: 'douyu:8', status: 'live' };
+  f.state.rooms = [room];
+  await f.loadWatchRoom(room);
+  await f.advanceBy(100000);
+  assert.equal(f.resolveCalls().length, 1);
+  assert.equal(f.player.phase, 'manual');
+  assert.equal(room.status, 'live');
+  f.state.accounts = [{ platform: 'douyu', name: '斗鱼', loggedIn: true }];
+  f.env.renderAccountList();
+  assert.match(f.getNode('#accountList').innerHTML, /登录已过期/);
+  assert.match(f.getNode('#accountList').innerHTML, /data-relogin/);
+  expired = false;
+  f.env.startDanmaku = f.env.stopDanmaku = f.env.loadAccounts = () => {};
+  await f.env.accountChanged('douyu');
+  await f.flush();
+  assert.equal(f.resolveCalls().length, 2);
+  assert.ok(f.player.flv);
+});
+
+test('B 站 HLS 一次卡顿内重复等待不触发连续降档', async () => {
+  const f = createFixture();
+  f.state.currentRoom = { platform: 'bilibili' };
+  f.player.hls = {};
+  f.video.currentTime = 10;
+  f.env.reportEvent = () => {};
+  let changes = 0;
+  f.env.degradeQuality = () => { changes++; };
+  for (const delay of [0, 300, 900, 3000]) {
+    await f.advanceBy(delay);
+    f.env.onPlaybackStarved();
+  }
+  assert.equal(changes, 0);
+  await f.advanceBy(4000);
+  f.env.onPlaybackStarved();
+  assert.equal(changes, 1);
+});
+
+test('B 站原协议失效时能回退，同档偏好仍优先于自动选择', async () => {
+  for (const saved of [true, false]) {
+    const room = { key: 'bilibili:1', platform: 'bilibili', roomId: '1' };
+    const hls = { type: 'hls', qn: 10000, lineIndex: 1, url: '/a' };
+    const flv = { type: 'flv', qn: 10000, lineIndex: 0, url: '/b' };
+    const f = createFixture({ onFetch: async url => url === '/api/prefs'
+      ? jsonResponse(saved ? { [room.key]: { line: 0 } } : {})
+      : jsonResponse({ live: true, quality: '10000', streams: [flv, { ...hls, unavailable: !saved }] }) });
+    installFakeFlv(f.env);
+    installFakeHls(f.env);
+    f.state.currentRoom = room;
+    f.player.streams = [hls];
+    await f.loadWatchRoom(room, { isReconnect: true });
+    await f.flush();
+    assert.ok(f.player.flv);
+    assert.equal(f.player.line, 0);
+  }
+});
+
+test('抖音降档冷却结束时不得继承冷却期的低缓冲计时', async () => {
+  const f = lagFixture(0.8);
+  f.state.currentRoom.platform = 'douyin';
+  let changes = 0;
+  f.env.degradeQuality = () => { changes++; };
+  await f.wait(100);
+  f.player.degrading = true;
+  await f.play(18);
+  f.player.degrading = false;
+  await f.play(2);
+  assert.equal(changes, 0);
+  await f.play(9);
+  assert.equal(changes, 1);
+});
+
+test('B 站自动 HLS 连续断续先换同画质 FLV，保留手选线路，不误用低档', async () => {
+  for (const mode of ['auto', 'manual', 'unavailable', 'lower']) {
+    const room = { key: 'bilibili:2', platform: 'bilibili', roomId: '2' };
+    const streams = [
+      { type: 'hls', qn: 10000, lineIndex: 0, url: '/live.m3u8' },
+      { type: 'flv', qn: mode === 'lower' ? 400 : 10000, lineIndex: 1,
+        unavailable: mode === 'unavailable', url: '/live.flv' },
+    ];
+    const f = createFixture({ onFetch: async url => url === '/api/prefs'
+      ? jsonResponse(mode === 'manual' ? { [room.key]: { line: 0 } } : {})
+      : jsonResponse({ live: true, quality: '10000', qualities: [{ id: '10000' }], streams }) });
+    installFakeFlv(f.env);
+    installFakeHls(f.env);
+    f.state.currentRoom = room;
+    await f.loadWatchRoom(room);
+    await f.flush();
+    assert.ok(f.player.hls);
+    f.env.degradeQuality();
+    await f.flush();
+    assert.equal(Boolean(f.player.flv), mode === 'auto', mode);
+    assert.equal(f.player.quality, '10000');
+    assert.equal(f.resolveCalls().length, 1);
+  }
 });
