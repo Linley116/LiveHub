@@ -431,8 +431,8 @@ export class FlvTimeline {
     this.dropped = 0;
   }
 
-  segment() {
-    return { baseIn: null, baseOut: null };
+  segment(platform) {
+    return { baseIn: null, baseOut: null, platform };
   }
 
   /** 返回要写给客户端的字节；null 表示这条该丢 */
@@ -454,9 +454,15 @@ export class FlvTimeline {
     }
 
     if (seg.baseIn === null) {
-      // 新连接起点落在老连接已经播过的区间：重复内容丢掉，但最多等 1.5 秒。
-      // 差得更多说明它根本不是同一条时间轴，那就宁可跳一下也别冻住画面。
-      if (this.lastIn >= 0 && tag.ts <= this.lastIn && this.lastIn - tag.ts <= 1500) {
+      // 虎牙断流后 CDN 会突发补送数秒旧数据。区分媒体跨度和实际等待，
+      // 仅在原时钟已足够长、且未归零时扩大去重范围，避免把重播当作新缓冲。
+      const overlap = this.lastIn - tag.ts;
+      if (seg.platform === 'huya' && seg.catchUpUntil == null) {
+        seg.catchUpUntil = this.lastIn > 15000 && overlap > 1500 && overlap <= 15000
+          ? Date.now() + 1500 : 0;
+      }
+      if (overlap >= 0 && (overlap <= 1500 ||
+          (overlap <= 15000 && seg.catchUpUntil && Date.now() < seg.catchUpUntil))) {
         this.dropped += 1;
         return null;
       }
@@ -765,12 +771,44 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
     }
   }, 500);
 
-  const startConn = (body) => {
+  // 虎牙的备用连接可能在一次 read 中越过主线若干帧。只按末尾时间戳
+  // 换线会丢掉这批帧，后续 P/B 帧可能缺少解码依赖。
+  let lastVideo = null;
+  let lastMedia = null;
+  function forward(conn, tags) {
+    for (const tag of tags) {
+      const buf = timeline.accept(conn.seg, tag);
+      if (!buf) continue;
+      if (platform === 'huya' && tag.type !== 18 && !isSequenceHeader(tag)) {
+        lastMedia = tag;
+        if (tag.type === 9) lastVideo = tag;
+      }
+      enqueue(buf, conn.clock);
+    }
+  }
+
+  function bufferStandby(conn, tags) {
+    if (!conn.pending || !lastVideo) return;
+    for (const tag of tags) {
+      if (tag.ts < lastVideo.ts || tag.type === 18 || isSequenceHeader(tag)) continue;
+      // 限制高码率及异常流的预读量，超过上限放弃本次轮换。
+      conn.pendingBytes += tag.buf.length;
+      if (conn.pendingBytes > 2 * 1024 * 1024 || conn.pending.length >= 512) {
+        conn.kill();
+        return;
+      }
+      conn.pending.push(tag);
+    }
+  }
+
+  const startConn = (body, standby = false) => {
     const conn = {
       id: ++seq,
+      pending: standby && platform === 'huya' ? [] : null,
+      pendingBytes: 0,
       startedAt: Date.now(),
       alive: true,
-      seg: timeline.segment(),
+      seg: timeline.segment(platform),
       bytes: 0,
       tags: 0,
       abort: null,
@@ -807,14 +845,14 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
             const metadata = tags.find(tag => tag.type === 18);
             if (metadata) conn.clock = HuyaFrameClock.fromMetadata(metadata.buf, quality);
           }
-          if (conn !== active) continue;   // 还没换上的连接只把 socket 排空，一个字节都不发
+          if (conn !== active) {
+            bufferStandby(conn, tags);
+            continue;
+          }
           lastTagAt = Date.now();
           everTagged = true;
           silentFails = 0;
-          for (const tag of tags) {
-            const buf = timeline.accept(conn.seg, tag);
-            if (buf) enqueue(buf, conn.clock);
-          }
+          forward(conn, tags);
           // 直接暂停上游读取，去掉原先每 8ms 轮询的第二条队列。
           if (blocked || queuedBytes >= FLV_MAX_QUEUE) {
             await new Promise(resolve => { resume = resolve; });
@@ -851,7 +889,7 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
 
   let currentUrl = url;
 
-  const openFresh = async (target = currentUrl) => {
+  const openFresh = async (target = currentUrl, standby = false) => {
     if (closed) return null;
     const ac = new AbortController();
     const timeout = setTimeout(() => ac.abort(), 8000);
@@ -867,7 +905,7 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
       ac.abort();
       return null;
     }
-    const conn = startConn(next.body);
+    const conn = startConn(next.body, standby);
     if (conn) conn.abort = () => ac.abort();
     return conn;
   };
@@ -938,16 +976,39 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
     }
   };
 
-  // 等到新连接的直播时间戳追上当前已播位置（新连接会 burst 一段追上边缘）
-  const waitCaughtUp = async (conn, timeoutMs) => {
-    const t0 = Date.now();
-    for (;;) {
-      if (closed || !conn.alive) return false;
-      if (timeline.lastIn < 0) return true;
-      if (conn.lastTs >= timeline.lastIn) return true;
-      if (Date.now() - t0 > timeoutMs) return conn.lastTs > 0;
+  // 末包可能是音频。先确认同一视频帧，再定位已经转发的最后一个包。
+  function overlapEnd(tags) {
+    if (!lastVideo) return -1;
+    const video = tags.findIndex(tag => tag.type === 9 && tag.ts === lastVideo.ts &&
+      tag.buf.equals(lastVideo.buf));
+    if (video < 0 || lastVideo === lastMedia) return video;
+    return tags.findIndex((tag, i) => i > video && tag.ts === lastMedia.ts &&
+      tag.buf.equals(lastMedia.buf));
+  }
+
+  // 确认重叠、接管和补发必须同步完成，避免其间旧连接继续写入。
+  const switchWhenCaughtUp = async (conn, timeoutMs) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!closed && conn.alive) {
+      if (conn.pending) {
+        const end = overlapEnd(conn.pending);
+        if (end >= 0 && !blocked && queuedBytes < FLV_MAX_QUEUE) {
+          conn.seg = active.seg;
+          active = conn;
+          forward(conn, conn.pending.slice(end + 1));
+          conn.pending = null;
+          lastTagAt = Date.now();
+          return true;
+        }
+      } else if (timeline.lastIn < 0 || conn.lastTs >= timeline.lastIn ||
+                 (Date.now() > deadline && conn.lastTs > 0)) {
+        active = conn;
+        return true;
+      }
+      if (Date.now() > deadline) return false;
       await sleep(30);
     }
+    return false;
   };
 
   // 第一段用已经建立好的连接
@@ -1048,19 +1109,20 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
       try {
         const fresh = takeSpare() || (await refreshUrl());
         if (refreshStopped) continue;
-        const conn = await openFresh(fresh || currentUrl);
+        const conn = await openFresh(fresh || currentUrl, true);
         if (!conn) {
           rotateCooldown = Date.now() + 5000;
           log('rotate_fail', { stage: 'open', age, hadSpare: !!fresh });
           console.error(`[flv] ${platform} 换线失败：新连接建不起来，继续用旧的`);
           continue;
         }
-        const ok = await waitCaughtUp(conn, 1500);
+        const old = active;
+        const ok = await switchWhenCaughtUp(conn, 1500);
         if (!ok) {
           conn.kill();
           rotateCooldown = Date.now() + 5000;
           log('rotate_fail', {
-            stage: 'no-data',
+            stage: conn.pending && conn.tags ? 'no-overlap' : 'no-data',
             age,
             connId: conn.id,
             bytes: conn.bytes,
@@ -1068,11 +1130,9 @@ async function streamFlv({ url, platform, headers, res, upstream, refresh, signa
             oldAlive: !!active.alive,
             waitMs: Date.now() - t0,
           });
-          console.error(`[flv] ${platform} 换线失败：新连接没数据，继续用旧的`);
+          console.error(`[flv] ${platform} 换线失败：新连接未对齐，继续用旧的`);
           continue;
         }
-        const old = active;
-        active = conn;
         old.kill();
         prefetch();   // 立刻补一张备用签名，供这条连接中途意外断掉时用
         log('rotate_ok', {

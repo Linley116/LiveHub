@@ -23,6 +23,14 @@ export const meta = { id: 'douyu', name: '斗鱼', color: '#ff7900' };
 
 const md5 = (s) => crypto.createHash('md5').update(s).digest('hex');
 
+function checkLogin(res) {
+  if (Number(res.error) !== 0 && /登录(?:信息|状态|凭证)?已?(?:过期|失效)|请重新登录/.test(res.msg || '')) {
+    throw Object.assign(Error('斗鱼登录已过期，请在「平台账号」中重新登录'), {
+      code: 'DOUYU_LOGIN_EXPIRED', retryable: false,
+    });
+  }
+}
+
 async function ensureSession() {
   if (!sessionReady) {
     sessionReady = request('https://www.douyu.com/', { jar, headers: HEADERS }).catch(() => null);
@@ -40,6 +48,7 @@ async function getKey(did) {
     `https://www.douyu.com/wgapi/livenc/liveweb/websec/getEncryption?did=${did}`,
     { jar, headers: HEADERS },
   );
+  checkLogin(res);
   if (res.error !== 0 || !res.data?.key) throw new Error(`斗鱼密钥获取失败：${res.msg || res.error}`);
   keyCache = { data: res.data, expire: Number(res.data.expire_at) * 1000 };
   return keyCache.data;
@@ -92,6 +101,7 @@ async function getStream(rid, opts = {}) {
     body,
   });
 
+  checkLogin(res);
   if (Number(res.error) !== 0) throw new Error(`斗鱼取流失败：${res.msg}（code ${res.error}）`);
   return res.data;
 }
@@ -129,7 +139,7 @@ export async function resolve(roomId, opts = {}) {
     data = await getStream(result.roomId, opts);
   } catch (err) {
     // 指定档位拿不到（多半是原画要登录，或该档位已下线）时回退到自动，保证有画面
-    if ([401, 403, 412, 429].includes(err.status)) throw err;
+    if (err.retryable === false || [401, 403, 412, 429].includes(err.status)) throw err;
     if (opts.rate !== undefined && Number(opts.rate) >= 0) {
       data = await getStream(result.roomId, { ...opts, rate: -1 });
       result.qualityFallback = err.message;

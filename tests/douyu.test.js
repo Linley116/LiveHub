@@ -102,3 +102,24 @@ test('斗鱼接口复用主线路缓存，并发补充备用线路不改变起�
   assert.deepEqual(await get(''), primary);
   assert.equal(calls.length, 4);
 });
+
+for (const stage of ['getEncryption', 'getH5PlayV1']) {
+  test('斗鱼登录过期停止换档重试并隐藏平台原始消息 ' + stage, async t => {
+    let failures = 0;
+    t.mock.method(globalThis, 'fetch', async url => {
+      const { pathname } = new URL(url);
+      if (pathname === '/') return Response.json({});
+      if (pathname.startsWith('/betard/')) return Response.json({ room: { room_id: 42, show_status: 1 } });
+      if (pathname.includes(stage)) {
+        failures++;
+        return Response.json({ error: -1, msg: '登录信息已过期，请重新登录 private-marker' });
+      }
+      if (pathname.endsWith('/getEncryption')) return Response.json({ error: 0, data: { key: 'mock', rand_str: 'mock' } });
+      throw Error('意外请求');
+    });
+    await assert.rejects(resolve('42', { rate: 0 }), {
+      code: 'DOUYU_LOGIN_EXPIRED', retryable: false, message: '斗鱼登录已过期，请在「平台账号」中重新登录',
+    });
+    assert.equal(failures, 1);
+  });
+}

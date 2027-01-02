@@ -258,14 +258,22 @@ test('代理按平台、尺寸和画质隔离时钟，544p 时间递增，1080p 
   }
 });
 
-test('虎牙备用连接预热时收到的唯一尺寸包在轮换后仍生效', async t => {
+test('虎牙换线保留预热尺寸和末包后的音视频，连续帧不丢不重', t => checkRotation(t, true));
+test('虎牙备用视频同时间戳但内容不符时保留原连接', t => checkRotation(t, false));
+
+async function checkRotation(t, overlap) {
+  let edge = 0;
+  const audio = ts => packet(8, ts, [0xaf, 1, 0x21, 0x10]).buf;
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 100000 });
   const feeds = [], writes = [];
   t.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream({
     start(controller) {
       feeds.push(controller);
       // 第二条连接随后只发视频，不再重复发送元数据。
-      controller.enqueue(Buffer.concat([header, huyaMetadata(), avc(feeds.length === 1 ? 0 : 200000)]));
+      const media = feeds.length === 1 ? [avc(0)] : [
+        avc(edge, overlap ? 0 : 1), audio(edge), avc(edge + 33), audio(edge + 44), avc(edge + 66),
+      ];
+      controller.enqueue(Buffer.concat([header, huyaMetadata(), ...media]));
     },
   })));
   const res = Object.assign(new EventEmitter(), {
@@ -282,14 +290,25 @@ test('虎牙备用连接预热时收到的唯一尺寸包在轮换后仍生效',
   try {
     await tick(0);
     for (let i = 1; i <= 105 && feeds.length === 1; i++) {
-      feeds[0].enqueue(avc(i * 1000));
+      edge = i * 1000;
+      feeds[0].enqueue(Buffer.concat([avc(edge), audio(edge)]));
       await tick(1000);
     }
     assert.equal(feeds.length, 2);
     await tick(150);
+    if (!overlap) {
+      await tick(1600);
+      feeds[0].enqueue(avc(edge + 100));
+      await tick(100);
+      assert.deepEqual(writes.slice(-3), [avc(edge), audio(edge), avc(edge + 100)]);
+      return;
+    }
+    assert.deepEqual(writes.slice(-5), [
+      avc(edge), audio(edge), avc(edge + 33), audio(edge + 44), avc(edge + 66),
+    ]);
     const start = writes.length;
     const frames = Array.from({ length: 90 }, (_, i) =>
-      avc(200100 + Math.round(i * 1000 / 30) + (i % 2 ? 7 : -7)));
+      avc(edge + 100 + Math.round(i * 1000 / 30) + (i % 2 ? 7 : -7)));
     feeds[1].enqueue(Buffer.concat(frames));
     await tick(100);
     const output = writes.slice(start).map(timestamp);
@@ -302,7 +321,7 @@ test('虎牙备用连接预热时收到的唯一尺寸包在轮换后仍生效',
     res.emit('close');
     await task;
   }
-});
+}
 
 test('斗鱼 FLV 秒断重连时零时间戳配置包不能把旧媒体时钟叠加到新段', () => {
   const audio = ts => packet(8, ts, [0xaf, 1, 0x21, 0x10]);
@@ -595,4 +614,31 @@ test('抖音 HLS 只代理当前会话播放列表实际委托的子列表和分
   invalidateSession('douyin');
   assert.equal((await request(child)).code, 410);
   assert.equal((await request(link(level))).code, 403);
+});
+
+test('虎牙被动重连跳过数秒历史突发包，配置正常输出，新媒体接续原时钟', () => {
+  const timeline = new FlvTimeline();
+  timeline.accept(timeline.segment(), packet(9, 30000, [0x27, 1]));
+  const next = timeline.segment('huya');
+  const accept = (type, ts, data) => timeline.accept(next, packet(type, ts, data));
+  assert.equal(timestamp(accept(9, 0, [0x17, 0])), 30000);
+  assert.equal(accept(9, 24277, [0x17, 1]), null);
+  assert.equal(accept(8, 26000, [0xaf, 1]), null);
+  assert.equal(accept(9, 30000, [0x27, 1]), null);
+  assert.equal(timestamp(accept(9, 30016, [0x27, 1])), 30001);
+  assert.equal(timestamp(accept(8, 30023, [0xaf, 1])), 30008);
+});
+
+test('虎牙去重有实际时间上限，时钟重置和其他平台不扩大去重范围', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  for (const [platform, ts, burst] of [['huya', 24000, true], ['huya', 0, false], ['douyin', 24000, false]]) {
+    const timeline = new FlvTimeline();
+    timeline.accept(timeline.segment(), tag(9, 8, 30000));
+    const seg = timeline.segment(platform);
+    if (burst) {
+      assert.equal(timeline.accept(seg, tag(9, 8, ts)), null);
+      t.mock.timers.tick(1600);
+    }
+    assert.equal(timestamp(timeline.accept(seg, tag(9, 8, ts + 16))), 30001);
+  }
 });
